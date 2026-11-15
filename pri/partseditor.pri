@@ -50,6 +50,7 @@ HEADERS += \
     src/partseditor/peunits.h \
     src/partseditor/petransform.h \
     src/partseditor/peviewlayermap.h \
+    src/partseditor/pealign.h \
     src/partseditor/pesvgeditor.h \
     src/partseditor/pesvgpartloader.h \
     src/partseditor/peprimitivegeom.h \
@@ -93,6 +94,7 @@ SOURCES += \
     src/partseditor/pepath.cpp \
     src/partseditor/peunits.cpp \
     src/partseditor/peviewlayermap.cpp \
+    src/partseditor/pealign.cpp \
     src/partseditor/pesvgeditor.cpp \
     src/partseditor/pesvgpartloader.cpp \
     src/partseditor/peprimitivegeom.cpp \

@@ -27,10 +27,14 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QStringList>
 #include <QPointF>
 #include <QVector>
+#include <QRectF>
+
+#include "pealign.h"
 
 class QGraphicsScene;
 class QGraphicsView;
 class QGraphicsRectItem;
+class QGraphicsLineItem;
 class QLabel;
 class QVBoxLayout;
 
@@ -72,6 +76,21 @@ public:
 	// The unit a newly created editor starts in (the stored preference / mm default). The shells read
 	// this once so they can seed every editor identically.
 	static QString defaultUnits();
+
+	// ---- R3: drag-in alignment guides / snapping ---------------------------------
+	// Whether a drag may snap the element to a neighbouring graphic's edges/centers (and to the optional
+	// grid). This is the real preference (PEAlign::kSnapPreferenceKey, on by default); setSnapEnabled()
+	// persists it for the whole app. A disabled editor drags exactly where the pointer goes -- no
+	// correction, no guide lines, and (importantly) no snap chrome left on screen.
+	bool snapEnabled() const { return m_snapEnabled; }
+	void setSnapEnabled(bool enabled);
+	// The grid pitch in px (SVG user units) a drag may also snap to; 0 == grid snap off. Set from the
+	// mils-based preference. PEAlign consults it only when no graphic matched on that axis.
+	qreal gridPx() const { return m_gridPx; }
+	void setGridPx(qreal px);
+	// The guide lines the CURRENT drag produced (empty when nothing snapped / not dragging). Public so the
+	// snap decision is testable straight off the controller, and so a shell can report "snapped to <id>".
+	QVector<PEAlign::Guide> snapGuides() const { return m_snapGuides; }
 
 	// Interaction entry points -- called by PESvgEditorView with scene-space points. Public so the
 	// selection/move/resize/anchor behavior is directly testable as a controller (the view is a thin forwarder).
@@ -116,6 +135,9 @@ Q_SIGNALS:
 	void cursorMoved(const QPointF & pxPoint, const QString & formatted);
 	// R2: the readout unit changed (the shells re-seed any dependent chrome).
 	void unitsChanged(const QString & unit);
+	// R3: the drag's snap state changed -- the guides it produced, or an empty list when the drag left the
+	// tolerance (or snapping was switched off). A shell can surface "aligned to <id>" from Guide::targetId.
+	void snapGuidesChanged(const QVector<PEAlign::Guide> & guides);
 
 protected:
 	void rebuildScene();
@@ -126,6 +148,22 @@ private:
 
 	QDomElement selectedElement() const;         // element for m_selectedId (null if none)
 	void updateSelectionVisual();                // (re)draw the dashed outline over the selection
+
+	// ---- R3 internals -------------------------------------------------------------
+	// The boxes to snap AGAINST: every planned, editable, visible unit's absolute bounds except the
+	// selected element's own. Built off PEItemPlan so the candidate set is exactly "the graphics the user
+	// can see and select" -- an opaque art group is not a thing you align to (it has no honest id'd box),
+	// and the moving element must never snap to itself.
+	QVector<PEAlign::SnapTarget> snapTargets() const;
+	// (Re)draw the guide lines for m_snapGuides, clearing them when the list is empty. Cosmetic pen, so a
+	// guide stays one screen pixel wide at any zoom, and it sits above the art and the marquee.
+	void updateSnapGuides();
+	// The snap grab distance for the current view scale, in scene (svg user) units.
+	qreal snapTolerance() const;
+	// Offset the selected element's preview item (the mid-drag position), and re-glue the guide lines to it.
+	void movePreviewTo(const QPointF & offset);
+	// Clear the snap state + chrome at the end of a drag (called from handleRelease / setDocument).
+	void clearSnapState();
 
 	// Slice D selection chrome: the 8 marquee grips (4 corners + 4 edge midpoints) around the selected
 	// element's bounds, and (for a <path>) its decoded segment anchors as node grips. All in scene coords
@@ -185,9 +223,20 @@ private:
 	// R2: the readout unit for this editor (never affects stored geometry).
 	QString m_units = defaultUnits();
 
+	// R3: the alignment state. m_snapEnabled/m_gridPx are the preference-backed toggles; m_snapGuides is
+	// the live drag's outcome (also the source of the drawn chrome); m_snapTargets is cached at press so a
+	// drag is measured against where the neighbours were when it started (they cannot move mid-drag, so
+	// this is both cheaper -- no DOM walk per mouse-move -- and steadier than recomputing every event).
+	bool m_snapEnabled = PEAlign::readSnapPreference();
+	qreal m_gridPx = PEAlign::readGridPreference();
+	QVector<PEAlign::Guide> m_snapGuides;
+	QVector<PEAlign::SnapTarget> m_snapTargets;
+	QVector<QGraphicsLineItem *> m_guideItems;    // the visible guide lines (scene chrome)
+
 	// Selection / drag state.
 	QString m_selectedId;
 	bool m_dragging = false;
+	bool m_dragMoved = false;        // R3: did any move event arrive this drag?
 	QPointF m_dragSceneStart;      // scene pos at press
 	QPointF m_dragDeltaScene;      // scene-space delta accumulated during drag
 
@@ -196,6 +245,10 @@ private:
 	bool  m_draggingResize = false;
 	int   m_dragAnchor = -1;       // anchor segment index held, or -1
 	QRectF m_resizeOrigin;         // element bounds (absolute) at resize-drag start
+	// R3: the un-snapped box a resize-drag started from. L/T/R/B are tracked unsnapped through the drag and
+	// only the FINAL box is snapped, so mid-drag snapping can never feed back into the geometry (which
+	// would make the shape sticky/jittery) -- the DOM always receives a single coherent snapped write.
+	qreal m_resizeOriginL = 0, m_resizeOriginT = 0, m_resizeOriginR = 0, m_resizeOriginB = 0;
 	QVector<UndoEntry> m_undo;     // tagged move/resize/anchor history
 	int m_undoPos = 0;             // number of committed edits that can be undone
 	bool m_dirty = false;

@@ -7,11 +7,13 @@
 #include "petransform.h"
 #include "peselfpaintitem.h"
 #include "peunits.h"
+#include "pealign.h"
 #include "../utils/textutils.h"
 
 #include <QGraphicsScene>
 #include <QGraphicsView>
 #include <QGraphicsRectItem>
+#include <QGraphicsLineItem>
 #include <QLabel>
 #include <QVBoxLayout>
 #include <QResizeEvent>
@@ -24,6 +26,11 @@
 // On-screen size (pixels) of a selection grip / node mark square. Zoom-independent: divided by the view
 // scale when placed in scene coords, so it stays this many device px regardless of zoom and is always grabbable.
 static constexpr qreal kGripPx = 7.0;
+
+// R3: how close (in SCREEN pixels, not scene units) a drag has to come to a neighbour's edge/center before
+// it snaps. Expressed on screen and divided by the view scale, so the grab zone feels the same size at every
+// zoom -- a fixed scene-unit tolerance would become unreachable when zoomed out and sloppy when zoomed in.
+static constexpr qreal kSnapPx = 4.0;
 
 // One PESelfPaintItem per planned unit (a leaf with an id, or an opaque art group), each self-painting its
 // own decoded QPainterPath. Per-leaf items -- rather than one item per layer group -- are what let the
@@ -108,6 +115,7 @@ void PESvgEditor::setDocument(const QDomDocument & doc, const QString & svgLabel
 	m_label = svgLabel;
 	m_svgLabel->setText(svgLabel);
 	m_selectedId.clear();
+	clearSnapState();          // R3: a new document invalidates the cached snap targets + any live guides
 	m_undo.clear();
 	m_undoPos = 0;
 	m_dirty = false;
@@ -157,6 +165,124 @@ void PESvgEditor::handleHover(const QPointF & scenePos)
 	emit cursorMoved(scenePos, PEUnits::formatPoint(scenePos, m_units));
 }
 
+// ---- R3: drag-in alignment guides / snapping ---------------------------------------------------------
+
+// The boxes a drag may snap to. Derived from PEItemPlan -- the SAME decision that produced the visible
+// items -- so the candidate set is exactly the graphics the user can see and select in this view:
+//   - only `editable` planned units: an opaque art group paints whole and has no honest per-element box
+//     to align against (its bounds are the whole artwork, and snapping every pad to a breadbody's outer
+//     box would be noise, not help);
+//   - the selected element itself is excluded -- an element must never snap to its own edges;
+//   - bounds come from PEPrimGeom::localBounds of the FLATTENED element, which is absolute scene space
+//     (rebuildScene bakes ancestor transforms at load), so no extra transform math is needed here.
+QVector<PEAlign::SnapTarget> PESvgEditor::snapTargets() const
+{
+	QVector<PEAlign::SnapTarget> out;
+	if (m_doc.isNull()) return out;
+	const QDomElement root = m_doc.documentElement();
+	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(root, m_visibleLayers);
+	for (const PEItemPlan::Planned & p : planned) {
+		if (!p.editable) continue;
+		if (p.id == m_selectedId) continue;
+		const QDomElement el = PEPrimGeom::findById(root, p.id);
+		if (el.isNull()) continue;
+		const QRectF b = PEPrimGeom::localBounds(el);
+		if (!b.isValid()) continue;
+		PEAlign::SnapTarget t;
+		t.box = b;
+		t.id = p.id;
+		out.append(t);
+	}
+	return out;
+}
+
+// R3: switch snapping app-wide and immediately honour it: an off editor must not keep showing the guides
+// of the drag that just finished, and its next drag must not be corrected at all.
+void PESvgEditor::setSnapEnabled(bool enabled)
+{
+	if (m_snapEnabled == enabled) return;
+	m_snapEnabled = enabled;
+	PEAlign::writeSnapPreference(enabled);
+	if (!enabled) clearSnapState();
+}
+
+// R3: the grid pitch (px). Clearing it (0) also drops any grid guide currently on screen.
+void PESvgEditor::setGridPx(qreal px)
+{
+	const qreal g = (px > 0.0) ? px : 0.0;
+	if (g == m_gridPx) return;
+	m_gridPx = g;
+	if (!m_dragging) clearSnapState();
+}
+
+// Draw (or clear) the guide lines for the current drag's snap. Cosmetic pen -> one device pixel wide at
+// any zoom, which is what keeps a guide legible when zoomed far in. The lines are stored as m_guideItems
+// and RE-PARENTED to the selected element's scene item by movePreviewTo() after every rebuild: the move
+// preview is a position OFFSET on that item, so an unparented guide would sit at the un-snapped position
+// while the art is offset to the snapped one -- the guide would visibly lie by exactly the snap delta.
+void PESvgEditor::updateSnapGuides()
+{
+	auto removeItem = [this](QGraphicsItem * it) {
+		if (!it) return;
+		if (it->scene()) it->scene()->removeItem(it);
+		delete it;
+	};
+	for (QGraphicsLineItem * g : m_guideItems) removeItem(g);
+	m_guideItems.clear();
+
+	if (m_snapGuides.isEmpty()) return;
+
+	QPen pen(QColor(0xff, 0x40, 0x40));
+	pen.setWidth(0);
+	pen.setCosmetic(true);
+
+	for (const PEAlign::Guide & g : m_snapGuides) {
+		// Fall back to a short tick when the extent is degenerate (a resize guide, whose perpendicular
+		// span PEAlign cannot know) so the guide is always visible rather than invisible-but-claimed.
+		qreal lo = g.extent.x(), hi = g.extent.y();
+		if (!(hi > lo)) { lo = g.position - kGripPx; hi = g.position + kGripPx; }
+		const QLineF line = (g.orientation == PEAlign::Guide::Orientation::Vertical)
+		                        ? QLineF(g.position, lo, g.position, hi)
+		                        : QLineF(lo, g.position, hi, g.position);
+		QGraphicsLineItem * item = new QGraphicsLineItem(line);
+		item->setPen(pen);
+		item->setZValue(1002);            // above the art (0), the marquee (1000) and the grips (1001)
+		m_scene->addItem(item);
+		m_guideItems.append(item);
+	}
+}
+
+// Move the selected element's scene item to the drag's current (possibly snapped) offset, and keep the
+// guide lines glued to it by giving them the same offset -- they were drawn in absolute scene space, and
+// parenting them to the offset item translates them along with the art.
+void PESvgEditor::movePreviewTo(const QPointF & offset)
+{
+	for (QGraphicsItem * it : m_scene->items()) {
+		if (it->data(0).toString() == m_selectedId) {
+			it->setPos(offset);
+			for (QGraphicsLineItem * g : m_guideItems) {
+				if (g->parentItem() != it) g->setParentItem(it);
+			}
+			return;
+		}
+	}
+	// The item can legitimately be gone mid-drag (a rebuild that dropped it after an edit was refused).
+	// Leave the guides unparented: they still show where the snap WOULD put the element, which is honest.
+	for (QGraphicsLineItem * g : m_guideItems) g->setPos(offset);
+}
+
+// Drop the snap state and its chrome. Called when a drag ends, when a new document is loaded, and when
+// snapping is switched off -- the three moments at which a guide must not remain on screen.
+void PESvgEditor::clearSnapState()
+{
+	m_snapGuides.clear();
+	m_snapTargets.clear();
+	m_resizeOriginL = m_resizeOriginT = m_resizeOriginR = m_resizeOriginB = 0;
+	updateSnapGuides();
+	emit snapGuidesChanged(m_snapGuides);
+}
+
+
 QDomElement PESvgEditor::selectedElement() const
 {
 	if (m_selectedId.isEmpty()) return QDomElement();
@@ -173,9 +299,10 @@ QDomElement PESvgEditor::selectedElement() const
 // top-level layer groups.
 void PESvgEditor::rebuildScene()
 {
-	m_scene->clear();                 // deletes items AND the chrome (marquee + handles) -- they are scene items
+	m_scene->clear();                 // deletes items AND the chrome (marquee + handles + snap guides) -- they are scene items
 	m_selection = nullptr;            // clear() deleted them; drop the dangling pointers so updateSelectionVisual
 	m_handles.clear();                // (called at the end here) never iterates freed items.
+	m_guideItems.clear();             // R3: same reason for the guide lines.
 
 	if (m_doc.isNull()) {
 		return;
@@ -332,6 +459,12 @@ void PESvgEditor::updateSelectionVisual()
 			m_handles.append(ai);
 		}
 	}
+
+	// R3: a mid-drag rebuild (or a live resize write) deletes the scene's items, including the guide lines.
+	// Re-assert them so a guide survives the DOM write it belongs to, and re-glue them to the item that
+	// carries the move preview. No-op (it clears) when there is no snap to show.
+	updateSnapGuides();
+	if (m_dragging && !m_draggingResize && m_dragAnchor < 0) movePreviewTo(m_dragDeltaScene);
 }
 
 void PESvgEditor::fitToWindow()
@@ -373,6 +506,7 @@ void PESvgEditor::handlePress(const QPointF & scenePos)
 			const int a = hitAnchorGrip(scenePos, kGripPx / s);
 			if (a >= 0) {
 				m_dragging = true; m_dragAnchor = a;
+				m_dragMoved = false;
 				m_dragSceneStart = scenePos; m_dragDeltaScene = QPointF(0, 0);
 				return;
 			}
@@ -380,8 +514,19 @@ void PESvgEditor::handlePress(const QPointF & scenePos)
 			const int grip = hitResizeGrip(scenePos);
 			if (grip != GripNone) {
 				m_dragging = true; m_draggingResize = true; m_dragGrip = grip;
+				m_dragMoved = false;
 				m_dragSceneStart = scenePos; m_dragDeltaScene = QPointF(0, 0);
 				m_resizeOrigin = PEPrimGeom::localBounds(sel);
+				// R3: track the grabbed box unsnapped through the drag (L/T/R/B, in the drag's own space) and
+				// freeze the neighbours; only the final box is snapped, so a snap can never feed back into
+				// the geometry mid-drag (which is what makes a snapped resize feel sticky or jittery).
+				m_resizeOriginL = m_resizeOrigin.left();
+				m_resizeOriginT = m_resizeOrigin.top();
+				m_resizeOriginR = m_resizeOrigin.right();
+				m_resizeOriginB = m_resizeOrigin.bottom();
+				m_snapGuides.clear();
+				m_snapTargets = m_snapEnabled ? snapTargets() : QVector<PEAlign::SnapTarget>();
+				updateSnapGuides();
 				return;
 			}
 		}
@@ -398,8 +543,15 @@ void PESvgEditor::handlePress(const QPointF & scenePos)
 
 	m_selectedId = id;
 	m_dragging = true;
+	m_dragMoved = false;         // R3: until a move arrives, the release point is the authority
 	m_dragSceneStart = scenePos;
 	m_dragDeltaScene = QPointF(0, 0);
+
+	// R3: freeze the snap candidates for the duration of this drag. Every neighbour is measured as it was
+	// when the grab started, so a drag is deterministic and the DOM walk happens once, not per mouse-move.
+	m_snapGuides.clear();
+	m_snapTargets = m_snapEnabled ? snapTargets() : QVector<PEAlign::SnapTarget>();
+	updateSnapGuides();
 
 	const QDomElement el = selectedElement();
 	// R2: the bounds are converted+formatted by the pure, golden-tested PEUnits, in the editor's
@@ -412,24 +564,82 @@ void PESvgEditor::handlePress(const QPointF & scenePos)
 	updateSelectionVisual();
 }
 
+// The snap tolerance for this drag, in scene (svg user) units: a constant number of SCREEN pixels divided
+// by the view scale, so the grab zone is the same physical size whether zoomed in or out -- exactly the
+// same trick the grips use (kGripPx / scale), which is why a snap and a grip stay consistent with each other.
+qreal PESvgEditor::snapTolerance() const
+{
+	const qreal s = (m_view && m_view->transform().m11() != 0.0) ? m_view->transform().m11() : 1.0;
+	return kSnapPx / s;
+}
+
 void PESvgEditor::handleMove(const QPointF & scenePos)
 {
 	if (!m_dragging || m_selectedId.isEmpty()) return;
+	m_dragMoved = true;        // R3: a move happened, so the (possibly snapped) preview delta is authoritative
 
 	// A resize-drag RESIZES live: write the new box into the DOM (not a translate) and re-bind, so the shape
 	// grows from the grabbed edge while dragging. m_resizeOrigin is the pre-drag box the point-list kinds scale
 	// from, so a mid-drag recompute against the current (already-resized) geometry stays stable.
 	if (m_draggingResize) {
 		const QPointF delta = scenePos - m_dragSceneStart;
-		qreal L = m_resizeOrigin.left(), R = m_resizeOrigin.right();
-		qreal T = m_resizeOrigin.top(),  B = m_resizeOrigin.bottom();
+		qreal L = m_resizeOriginL, R = m_resizeOriginR;
+		qreal T = m_resizeOriginT, B = m_resizeOriginB;
 		if (m_dragGrip & GripLeft)   L += delta.x();
 		if (m_dragGrip & GripRight)  R += delta.x();
 		if (m_dragGrip & GripTop)    T += delta.y();
 		if (m_dragGrip & GripBottom) B += delta.y();
+
+		// R3: snap ONLY the coordinate this grip owns. The un-snapped L/T/R/B above is what the next mouse
+		// move is measured against, so a snap corrects what is shown/written without ever dragging the
+		// drag's own reference frame around (self-feeding snaps are the classic sticky-resize bug).
+		const qreal tol = m_snapEnabled ? snapTolerance() : 0.0;
+		qreal fixedDelta = 0.0;
+		PEAlign::Guide gMoved, gFixed;
+		if (m_dragGrip & (GripLeft | GripRight)) {
+			const bool grabbedLeft = (m_dragGrip & GripLeft) != 0;
+			const qreal grabbedEdge = grabbedLeft ? L : R;
+			const qreal pinnedEdge  = grabbedLeft ? R : L;
+			const qreal snapped = PEAlign::snapResizeEdge(true, grabbedEdge, pinnedEdge,
+			                                              m_snapEnabled ? m_snapTargets : QVector<PEAlign::SnapTarget>(),
+			                                              tol, m_snapEnabled ? m_gridPx : 0.0,
+			                                              &fixedDelta, &gMoved, &gFixed);
+			if (grabbedLeft) L = snapped; else R = snapped;
+			if (grabbedLeft) R += fixedDelta; else L += fixedDelta;
+		}
+		else {
+			const bool grabbedTop = (m_dragGrip & GripTop) != 0;
+			const qreal grabbedEdge = grabbedTop ? T : B;
+			const qreal pinnedEdge  = grabbedTop ? B : T;
+			const qreal snapped = PEAlign::snapResizeEdge(false, grabbedEdge, pinnedEdge,
+			                                              m_snapEnabled ? m_snapTargets : QVector<PEAlign::SnapTarget>(),
+			                                              tol, m_snapEnabled ? m_gridPx : 0.0,
+			                                              &fixedDelta, &gMoved, &gFixed);
+			if (grabbedTop) T = snapped; else B = snapped;
+			if (grabbedTop) B += fixedDelta; else T += fixedDelta;
+		}
+
+		// Publish the guides for this frame. PEAlign returns a guide only for a snap that happened; a guide
+		// with no target and a zero position is the cleared/empty default, not a snap, so it is skipped (a
+		// grid snap has an empty targetId but a real non-zero position, and IS shown). The perpendicular
+		// extent is the caller's business: PEAlign cannot know the box's span on the axis it is not snapping.
+		const bool verticalGrip = (m_dragGrip & (GripLeft | GripRight)) != 0;
+		const QRectF nb = QRectF(QPointF(L, T), QPointF(R, B)).normalized();
+		const QPointF extent = verticalGrip ? QPointF(nb.top(), nb.bottom()) : QPointF(nb.left(), nb.right());
+		m_snapGuides.clear();
+		const bool movedSnapped = !gMoved.targetId.isEmpty() || gMoved.position != 0.0;
+		if (movedSnapped) {
+			PEAlign::Guide g = gMoved; g.extent = extent;
+			m_snapGuides.append(g);
+		}
+		if (!gFixed.targetId.isEmpty()) {
+			PEAlign::Guide g = gFixed; g.extent = extent;
+			m_snapGuides.append(g);
+		}
+
 		const QRectF live = QRectF(QPointF(L, T), QPointF(R, B)).normalized();
 		QDomElement el = selectedElement();
-		if (el.isNull()) return;
+		if (el.isNull()) { updateSnapGuides(); return; }
 		// Live DOM write: refresh the item's geometry, then refresh the chrome so the marquee + grips track.
 		if (PEPrimGeom::resizeTo(el, m_resizeOrigin, live)) {
 			for (QGraphicsItem * it : m_scene->items()) {
@@ -440,14 +650,36 @@ void PESvgEditor::handleMove(const QPointF & scenePos)
 			}
 			updateSelectionVisual();
 		}
+		else {
+			updateSnapGuides();
+		}
+		emit snapGuidesChanged(m_snapGuides);
 		return;
 	}
 
 	// Body/move preview is a position offset on the item (absolute==scene); the DOM commit happens on release.
+	// R3: ask PEAlign where the neighbours would pull this box, preview THAT, and remember the snapped delta
+	// -- not the raw pointer delta -- as the drag's outcome, so what is drawn mid-drag is exactly what gets
+	// written on release (no "it snapped on the screen then landed somewhere else").
 	m_dragDeltaScene = scenePos - m_dragSceneStart;
-	for (QGraphicsItem * it : m_scene->items()) {
-		if (it->data(0).toString() == m_selectedId) { it->setPos(m_dragDeltaScene); break; }
+	if (m_snapEnabled && !m_snapTargets.isEmpty()) {
+		const QDomElement el = selectedElement();
+		const QRectF cur = PEPrimGeom::localBounds(el);
+		if (cur.isValid()) {
+			const PEAlign::AlignResult r = PEAlign::snapMove(cur, PEAlign::applyDelta(cur, m_dragDeltaScene),
+			                                                 m_snapTargets, snapTolerance(), m_gridPx);
+			m_dragDeltaScene = m_dragDeltaScene + QPointF(r.xDelta, r.yDelta);
+			m_snapGuides = r.guides;
+		}
+		else {
+			m_snapGuides.clear();
+		}
 	}
+	else {
+		m_snapGuides.clear();
+	}
+	movePreviewTo(m_dragDeltaScene);
+	emit snapGuidesChanged(m_snapGuides);
 }
 
 void PESvgEditor::handleRelease(const QPointF & scenePos)
@@ -487,33 +719,64 @@ void PESvgEditor::handleRelease(const QPointF & scenePos)
 		const int grip = m_dragGrip; m_dragGrip = GripNone;
 		const QPointF delta = m_dragDeltaScene;
 		const QRectF cur = PEPrimGeom::localBounds(el);
-		qreal L = m_resizeOrigin.left(), R = m_resizeOrigin.right();
-		qreal T = m_resizeOrigin.top(),  B = m_resizeOrigin.bottom();
+		qreal L = m_resizeOriginL, R = m_resizeOriginR;
+		qreal T = m_resizeOriginT, B = m_resizeOriginB;
 		if (grip & GripLeft)   L += delta.x();
 		if (grip & GripRight)  R += delta.x();
 		if (grip & GripTop)    T += delta.y();
 		if (grip & GripBottom) B += delta.y();
+
+		// R3: apply the SAME snap handleMove applied to the live preview, against the same frozen
+		// neighbours, so the committed box is exactly what was on screen. Recomputing here (rather than
+		// trusting the last preview frame) keeps release authoritative when no move event ever arrived.
+		if (m_snapEnabled) {
+			const qreal tol = snapTolerance();
+			qreal fixedDelta = 0.0;
+			if (grip & (GripLeft | GripRight)) {
+				const bool grabbedLeft = (grip & GripLeft) != 0;
+				const qreal snapped = PEAlign::snapResizeEdge(true, grabbedLeft ? L : R, grabbedLeft ? R : L,
+				                                              m_snapTargets, tol, m_gridPx, &fixedDelta);
+				if (grabbedLeft) { L = snapped; R += fixedDelta; }
+				else             { R = snapped; L += fixedDelta; }
+			}
+			else {
+				const bool grabbedTop = (grip & GripTop) != 0;
+				const qreal snapped = PEAlign::snapResizeEdge(false, grabbedTop ? T : B, grabbedTop ? B : T,
+				                                              m_snapTargets, tol, m_gridPx, &fixedDelta);
+				if (grabbedTop) { T = snapped; B += fixedDelta; }
+				else            { B = snapped; T += fixedDelta; }
+			}
+		}
+
 		const QRectF to = QRectF(QPointF(L, T), QPointF(R, B)).normalized();
 		if (to != cur && PEPrimGeom::resizeTo(el, cur, to)) {
 			UndoEntry e; e.kind = UndoEntry::Kind::Resize; e.id = id; e.from = m_resizeOrigin; e.to = to;
 			pushUndo(e);
 			rebuildScene();
 		}
+		clearSnapState();
 		return;
 	}
 
 	// Body move commit.
+	// R3: m_dragDeltaScene already carries the snap correction handleMove applied to the preview, so the
+	// element lands exactly where it was drawn -- a release must never re-derive the raw pointer position
+	// and overwrite it (that is the "it snapped on screen then landed somewhere else" bug). It is recomputed
+	// ONLY when no move event ever arrived, in which case there was no snap to preserve.
+	if (!m_dragMoved) m_dragDeltaScene = scenePos - m_dragSceneStart;
 	const QPointF userDelta = m_dragDeltaScene;
-	if (qAbs(userDelta.x()) < 1e-6 && qAbs(userDelta.y()) < 1e-6) return;
+	if (qAbs(userDelta.x()) < 1e-6 && qAbs(userDelta.y()) < 1e-6) { clearSnapState(); return; }
 	if (!PEPrimGeom::moveBy(el, userDelta)) {
 		for (QGraphicsItem * it : m_scene->items())
 			if (it->data(0).toString() == id) { it->setPos(QPointF(0, 0)); break; }
 		updateSelectionVisual();
+		clearSnapState();
 		return;
 	}
 	UndoEntry e; e.kind = UndoEntry::Kind::Move; e.id = id; e.delta = userDelta;
 	pushUndo(e);
 	rebuildScene();
+	clearSnapState();          // R3: the drag is over -- a guide line must never outlive it
 }
 
 
