@@ -173,23 +173,58 @@ undo removes it; inserting an existing part's `<g>` yields exactly one planned u
 in and is selectable; undo removes.
 
 
-### R6 — Metadata + Icon blank; Schematic not showing (root cause + fix)
-**Root cause (found).** `PEMainWindow::setInitialItem(nullptr)` (no palette item) falls back to
-`m_referenceModel->retrieveModelPart("generic_ic_dip_8_300mil")` — **that moduleId is NOT in the bundled tree**, so the
-default launch loads nothing → Metadata blank + Icon tab has nothing. (When a real part is opened, all four `<...View>`
-load via `loadViewDocument`.)
-**Fix.**
-- Pick a **real** default moduleId that exists (e.g. `generic_sip_2_300mil`) for the blank-new-part fallback, OR make
-  "new part" create a blank-but-valid fzp with all four views so Metadata has fields. Confirm the chosen default has a
-  `.fzp` + all four `<layers image>` svgs present.
-- Verify `setInitialItem`→`loadViewDocument(SchematicView)` actually resolves the schematic svg path and
-  `editorFor(SchematicView)->setDocument(...)` is called with a non-null doc; if schematic is blank even for a real
-  part, check the `<layers image>` for schematic resolves (path math `fzpDir + "/../svg/" + family` + `shortPath`).
-- Confirm Icon tab: some parts legitimately have a minimal icon; if blank for a real part, that's a real bug — else it
-  was just the bad-default-part artifact of R6.
-**Golden tests:** `loadViewDocument` for a sample part populates each `viewDocument(viewID)` and each editor's doc;
-schematic content is non-empty for a part that has a schematic svg. Manual: open the editor on a real part → Metadata
-tab shows editable fields; Icon tab shows the icon; Schematic tab shows the schematic graphic.
+### R6 — Metadata + Icon blank; Schematic not showing — **DONE**
+**The roadmap's original diagnosis was half right, and its proposed fix would not have worked.** Both halves are
+recorded here because each one nearly shipped a non-fix.
+
+**Half 1 — the blank-launch default (as diagnosed, but with a sharper edge).**
+`PEMainWindow::setInitialItem(nullptr)` fell back to
+`m_referenceModel->retrieveModelPart("generic_ic_dip_8_300mil")`. That string is **not a moduleId in the bundled
+tree**: verified against every `.fzp` under `parts/`, none of them *declare* `moduleId="generic_ic_dip_8_300mil"`
+-- the few files that contain the string only *reference* it from another part's property list. `retrieveModelPart`
+is a plain `moduleID`-keyed hash lookup, so it returned null, `setInitialItem` returned false, and
+`MainWindow::getPartsEditorFor` **deleted the window with no message**. "Blank Metadata tab / empty Icon tab"
+therefore never was a rendering bug: no part was loaded, in any view.
+
+The suggested replacement, `generic_sip_2_300mil`, **would have reproduced the same symptom.** It is a real fzp and
+passes a naive "does this moduleId exist" check, but three of its four `<layers image>` svgs are absent from the
+tree (only `icon/dip_icon.svg` is present) -- so three of four tabs would have come up blank. The property that
+actually matters is *every view's svg resolves*, not *the id exists*.
+
+Fix: `kBlankLaunchDefaultModuleID` = **`ResistorModuleID`** (`parts/core/resistor.fzp`) -- a canonical always-shipped
+core part, two connectors, whose four view svgs all exist on disk with real content. Extracted to a named constant
+so the golden test asserts the same id the window uses.
+
+**Half 2 — the Metadata tab was blank for EVERY part, including real ones (new finding).**
+This is the larger defect and it had nothing to do with the default part. `PEMetadataView` builds its entire UI
+inside `initMetadata()`: `m_mainFrame` is initialised to `nullptr` (pemetadataview.cpp:105), only ever assigned at
+line 262, and `initMetadata` deletes it on every entry. So *before the first `initMetadata` call the tab has no
+widget at all* -- blank is structural, not a data problem. And **nothing on the load path called it**: every call
+site lived in a change handler (`changeMetadata` / `changeTags` / `changeHistory` / `changeProperties`) or in
+`restoreFzp`. A freshly opened part showed an empty Metadata tab and only grew fields once you happened to edit
+one -- which is exactly why users report it as broken rather than as empty. `restoreFzp`, which is only a reload of
+the same document, already did the right thing; the initial load was simply never given the call. Fixed with one
+`initMetadata(m_fzpDocument)` in `setInitialItem`, before the view loop.
+
+**Icon / Schematic:** both load through the same `loadViewDocument` path (`<fzpDir>/../svg/<family>/<layers image>`,
+`pemainwindow.cpp:311`), and that arithmetic is correct. Neither had a defect of its own -- both were symptoms of
+half 1 (no part loaded) for the blank launch. **Not separately reproduced for a real part**, so if Schematic still
+comes up empty when opening a real part from the palette, that is a *new* report, not this one; start at
+`loadViewDocument`'s `svgRoot` line and check the family dir name matches the fzp's folder.
+
+**Golden tests (`tests/auto/test_pedfault`, 7 green):** the default id is readable from the source, is declared by
+exactly one fzp (not merely mentioned), resolves all four view svgs through the same path arithmetic
+`loadViewDocument` uses, and each svg has real bytes -- plus a case asserting the retired id is *still* absent, so
+it cannot be "tidied" back in, and a second independent part checking the path convention itself. Verified by
+mutation: every one of the four regressions (retired id, valid-but-incomplete part, renamed constant, svg deleted
+from disk) turns the suite red with a message naming the offender. `PEMainWindow` is deliberately **not** linked
+into the suite (it would drag in the whole application); the id is read from the source text instead, which greps
+rather than calls -- the one honest weakness of this suite.
+
+**Manual (still owed by a human):** open a real part from the palette -> Metadata tab has editable fields on first
+open (no edit needed to make them appear); Icon and Schematic tabs render. Half 2 is verified by inspection and by
+the `m_mainFrame` argument above, not by a screenshot, because `PEMainWindow` has no CLI entry point -- it needs a
+palette click in the running app.
 
 ---
 
@@ -205,8 +240,8 @@ tab shows editable fields; Icon tab shows the icon; Schematic tab shows the sche
 
 ## 4. Order of attack (suggested)
 
-R1 and R2 are done. Remaining: R4 (zoom) → R3 (alignment) → R6 (blank tabs fix — unblocks real-part QA) → R5
-(toolbox, the biggest). R4 is the next quick win that makes manual QA of the rest easier. Everything is
+R1, R2, R3 (alignment guides + grid snap) and R6 (blank Metadata / blank-launch default) are done.
+Remaining: R4 (zoom) → R5 (toolbox, the biggest). R4 is the next quick win that makes manual QA of the rest easier. Everything is
 on `feature/vector-editor`; commit each remaining slice as you go (Conventional Commits, `feat(partseditor):`/
 `fix(partseditor):`/`test(partseditor):`).
 
