@@ -25,6 +25,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QDomDocument>
 class QLabel;
 class QComboBox;
+class QToolButton;
 
 #include "../mainwindow/mainwindow.h"
 #include "../model/modelpartshared.h"
@@ -153,6 +154,12 @@ protected:
 	// A status-bar readout for the CURRENT tab's editor: the selection's position+size, and the cursor
 	// position -- both in the chosen unit. Built once (idempotent) and shared by all view editors.
 	void initUnitsReadout();
+	// R3: the snap/grid controls. The engine reads both from QSettings at editor construction, but until
+	// this existed nothing outside PESvgEditor itself and the tests could reach setSnapEnabled()/
+	// setGridPx(), so a user had no way to turn snapping off or pick a grid -- the feature was present but
+	// undiscoverable. Lives here rather than in the base menu because the base menu builder is exactly what
+	// the PE's init() override skips.
+	void initSnapControls();
 	// Connect a freshly created editor's selection/cursor readout to the shared status-bar readout, and
 	// seed it with the current unit.
 	void wireEditorUnits(PESvgEditor * editor);
@@ -198,6 +205,8 @@ protected:
 	// m_readoutUnits is the single source of truth here; each editor is seeded from it and re-seeded on
 	// change, so every view tab shows the same unit.
 	QLabel * m_readoutLabel = nullptr;
+	QToolButton * m_snapEnabledBtn = nullptr;
+	QComboBox * m_gridBox = nullptr;
 	QComboBox * m_unitsCombo = nullptr;
 	QString m_readoutUnits;
 };

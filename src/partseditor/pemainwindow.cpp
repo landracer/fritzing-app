@@ -26,6 +26,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "pehistoryentrydialog.h"
 #include "pesvgpartloader.h"
 #include "peunits.h"
+#include "pealign.h"
 #include "peviewwriter.h"
 
 #include "../debugdialog.h"
@@ -45,6 +46,8 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QDir>
 #include <QDate>
 #include <QRegularExpression>
+#include <QComboBox>
+#include <QToolButton>
 
 #include <algorithm>
 #include <limits>
@@ -139,6 +142,7 @@ void PEMainWindow::init(ReferenceModel * referenceModel, bool)
 	// R2: build the shared readout + unit selector once the central tab host exists, then wire it into
 	// the editors that initSketchWidgets just created.
 	initUnitsReadout();
+	initSnapControls();
 	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
 		wireEditorUnits(editorFor(viewID));
 	}
@@ -149,6 +153,62 @@ void PEMainWindow::init(ReferenceModel * referenceModel, bool)
 	m_undoGroup->setActiveStack(m_undoStack);
 
 	setInitialView();
+}
+
+// R3: expose the alignment engine's two settings. Kept in the status bar next to the R2 units readout
+// rather than in a menu: PE's init() override deliberately skips the base menu builder, so a menu action
+// here would mean reaching into the inherited menu plumbing (and the crash-on-close we just fixed is the
+// cautionary tale for assuming inherited members exist). A status-bar pair is self-contained.
+//
+// The grid list is in MILS, matching the preference key's unit and the fork's PCB convention; the value
+// shown to the user is what PEAlign stores, so what the label says and what snaps are the same number.
+void PEMainWindow::initSnapControls()
+{
+	if (m_snapEnabledBtn != nullptr) return;      // idempotent -- called once from init()
+	if (m_statusBar == nullptr) return;
+
+	m_snapEnabledBtn = new QToolButton(this);
+	m_snapEnabledBtn->setText(tr("Snap"));
+	m_snapEnabledBtn->setCheckable(true);
+	m_snapEnabledBtn->setToolTip(tr("Snap dragged graphics to edges and centres of the others"));
+	const bool snapOn = PEAlign::readSnapPreference();
+	m_snapEnabledBtn->setChecked(snapOn);
+	connect(m_snapEnabledBtn, &QToolButton::toggled, this, [this](bool on) {
+		Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder)
+			if (PESvgEditor * e = editorFor(viewID)) e->setSnapEnabled(on);
+	});
+	m_statusBar->addWidget(m_snapEnabledBtn);
+
+	m_gridBox = new QComboBox(this);
+	m_gridBox->setToolTip(tr("Also snap the dragged point to a grid, in mils (0 = off)"));
+	// 0 first, and read back from the preference so a restart does not silently change the pitch.
+	const double curMils = PEAlign::pxToMils(PEAlign::readGridPreference());
+	for (const double mils : { 0.0, 1.0, 5.0, 10.0, 25.4, 50.8 }) {
+		m_gridBox->addItem(mils <= 0.0 ? tr("grid: off")
+		                               : QStringLiteral("grid: %1 mil").arg(mils, 0, 'g', 3), mils);
+	}
+	int idx = 0;
+	for (int i = 0; i < m_gridBox->count(); ++i)
+		if (qAbs(m_gridBox->itemData(i).toDouble() - curMils) < 0.01) { idx = i; break; }
+	m_gridBox->setCurrentIndex(idx);
+	connect(m_gridBox, &QComboBox::currentIndexChanged, this, [this](int) {
+		const double mils = m_gridBox->itemData(m_gridBox->currentIndex()).toDouble();
+		// The setter is what persists the preference, so pushing the value to every view editor is also
+		// what makes the choice survive a restart -- do not add a separate write here.
+		Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder)
+			if (PESvgEditor * e = editorFor(viewID)) e->setGridPx(PEAlign::milsToPx(mils));
+	});
+	m_statusBar->addWidget(m_gridBox);
+
+	// Push the seeded preference into the editors too: they read the settings at construction, but if a
+	// second PE window is opened the preference is already the user's, and leaving one window out of sync
+	// with the shared setting is how "I turned it off in this window and it is on in that one" happens.
+	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
+		if (PESvgEditor * e = editorFor(viewID)) {
+			e->setSnapEnabled(snapOn);
+			e->setGridPx(PEAlign::readGridPreference());
+		}
+	}
 }
 
 void PEMainWindow::closeEvent(QCloseEvent * event)
