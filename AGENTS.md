@@ -195,6 +195,19 @@ make -j"$(nproc)"
   passes in isolation, which hides it. **Fix (now applied to every suite):** drop the `$$files(*.h)`/
   `$$files(*.cpp)` self-globs and list each source with a single `$$absolute_path()` entry (name the
   suite's own `test_*.cpp`(s) explicitly). Verify with a fresh clean `-j` aggregate build, not isolation.
+- **A `MainWindow` subclass that overrides `init()` gets uninitialized inherited members.** `MainWindow`
+  assigns many of its raw pointers inside the menu/action builders (`createEditMenuActions()` and friends)
+  that its own `init()` calls; a subclass that overrides `init()` and skips them never assigns them, but
+  `MainWindow::~MainWindow()` still deletes them. This is how closing any parts-editor window segfaulted:
+  `m_undoShortcut` was created only in `createEditMenuActions()` and deleted unconditionally in the
+  destructor (wild-pointer `delete`). Inherit from `MainWindow` and you must null-initialise every raw
+  pointer you might not construct -- check the destructor's `delete` list against your `init()` path.
+  Diagnose with `coredumpctl list` + `coredumpctl dump <PID> --output=/tmp/x.core`, then
+  `gdb -batch -ex bt <binary> /tmp/x.core` against a build that is not stripped: systemd keeps cores here,
+  so a user-reported crash is usually already on disk with full frames.
+- **`-debug <logfile>` is the only reliable log.** `qWarning()`/`qDebug()` never reach a terminal here (see
+  below), and the DebugDialog console is not capturable headlessly; `./Fritzing -debug /tmp/fz.txt` writes a
+  real file via `DebugDialog::setLogFilename` and is what a user can actually hand you.
 - **QtTest `QVERIFY` / `QVERIFY2` / `QCOMPARE` / `QFAIL` cannot be used in a non-`void` function.** They
   expand to a bare `return;`, so a helper that returns `QDir` / `QString` / `QStringList` fails to compile
   with `error: return-statement with no value, in function returning 'QDir' [-fpermissive]`, reported against
