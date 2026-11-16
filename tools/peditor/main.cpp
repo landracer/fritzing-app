@@ -28,12 +28,58 @@
 #include <QTimer>
 #include <QMessageBox>
 #include <QCloseEvent>
+#include <QGraphicsView>
+#include <QDebug>
 #include "pesvgeditor.h"
 #include "pesvgpartloader.h"
 #include "peunits.h"
+#include <QGraphicsScene>
+#include <QGraphicsItem>
+#include <QFile>
+#include <cstdio>
 
 class EditorWindow : public QMainWindow {
 public:
+    // R3 visual-capture hook (headless; used with PED_SHOT). Drives a press -> move pair through the
+    // controller so an alignment guide is live when the screenshot is taken, and deliberately leaves the
+    // drag OPEN (no release): a guide must not outlive its drag, so the only moment a guide is visible is
+    // mid-drag. It goes through the same handlePress/handleMove the mouse path uses -- not a drawing
+    // shortcut -- so the PNG shows the real snap state. Spec is "dx,dy:dx,dy"; the offsets are what matter
+    // (see driveDrag), and they are SCENE units, where a typical pad is a few units and the snap grab is
+    // kSnapPx / view-scale (order 0.3 units at a pcb fit-zoom).
+    static QPointF parsePoint(const QString & s)
+    {
+        const QStringList xy = s.split(',', Qt::SkipEmptyParts);
+        if (xy.count() != 2) return QPointF();
+        return QPointF(xy.at(0).toDouble(), xy.at(1).toDouble());
+    }
+
+    void driveDrag(const QString & spec)
+    {
+        const QStringList halves = spec.split(':', Qt::SkipEmptyParts);
+        if (halves.count() != 2) return;
+        const QPointF p = parsePoint(halves.at(0));
+        const QPointF m = parsePoint(halves.at(1));
+        if (p.isNull() && m.isNull()) return;
+        // Anchor the offset to a real piece of geometry so one capture spec works across parts; falls back
+        // to the raw spec when the scene is empty.
+        QPointF base = p, dest = m;
+        if (auto * scene = m_editor->findChild<QGraphicsScene *>()) {
+            for (QGraphicsItem * it : scene->items()) {
+                if (!(it->flags() & QGraphicsItem::ItemIsSelectable)) continue;
+                // Grab the CENTRE of the first selectable item: hit-testing is shape-based, so the
+                // item's origin is often outside its own geometry (a pad's bounding box is offset from
+                // its centre), and pressing there selects nothing and the capture silently shows nothing.
+                base = it->mapToScene(it->boundingRect().center());
+                dest = base + (m - p);
+                break;
+            }
+        }
+        m_editor->handlePress(base);
+        m_editor->handleMove(dest);
+
+    }
+
     EditorWindow() {
         m_editor = new PESvgEditor(this);
         setCentralWidget(m_editor);
@@ -333,9 +379,18 @@ int main(int argc, char ** argv) {
 
     // Headless capture hook: when PED_SHOT is set, render the window to that PNG once it has been
     // mapped and painted, then quit. Lets the sole-renderer visual be diffed in CI without a human.
+    //
+    // PED_DRAG="px,py:mx,my" additionally drives one in-progress drag through the controller before the
+    // capture, so the R3 snap guide chrome (a guide line that only exists while a drag is live) can be
+    // eyeballed and diffed too. It goes through the SAME handlePress/handleMove entry points the mouse
+    // path uses -- it is not a drawing shortcut -- so what the PNG shows is the real snap state. Coordinates
+    // are SCENE (svg user) units, which is what the controller speaks; the view's own transform maps them.
     const QString shot = qEnvironmentVariable("PED_SHOT");
     if (!shot.isEmpty()) {
-        QTimer::singleShot(600, [&win, shot]() {
+        const QString drag = qEnvironmentVariable("PED_DRAG");
+
+        QTimer::singleShot(600, [&win, shot, drag]() {
+            if (!drag.isEmpty()) win.driveDrag(drag);
             win.grab().save(shot);
             QCoreApplication::quit();
         });
