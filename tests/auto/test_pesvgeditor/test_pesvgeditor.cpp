@@ -39,7 +39,11 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QImage>
 #include <QPainter>
 #include <QGraphicsScene>
+#include <QGraphicsLineItem>
+#include "pealign.h"
 #include <QTemporaryDir>
+#include <QGraphicsView>
+#include <QSettings>
 
 #include "pesvgpartloader.h"
 #include "peprimitivegeom.h"
@@ -134,6 +138,14 @@ private slots:
 	// Slice F: save -- serialise the edited DOM back to disk and re-parse (raw-source-of-truth round-trip).
 	void save_roundTripsThroughDisk();
 	void save_failsWithoutFilepath();
+
+	// R3: drag-in alignment guides / snapping wired into the editor controller. The pure decision is
+	// golden-tested in test_pealign; these prove the editor actually consults it, draws and clears the
+	// guide chrome, honours both preferences, and commits exactly what it previewed.
+	void editor_snapGuidesAppearAndClearAndSnapTheMove();
+	void editor_snapDisabledDragsExactlyAndPersistsThePreference();
+	void editor_snapTargetsExcludeTheDraggedElementItself();
+	void editor_gridSnapAppliesTheGridAndClearsWithZero();
 
 	// R2: the units system wired into the editor controller. The readout is a *projection* of the stored
 	// px geometry -- switching unit must re-format the readout and must NEVER rewrite a geometry attribute.
@@ -1064,3 +1076,270 @@ void TestPESvgEditor::controller_circleIsNotResizableNoOp()
 
 QTEST_MAIN(TestPESvgEditor)
 #include "test_pesvgeditor.moc"
+
+// ---- R3: drag-in alignment guides / snapping, wired through the real controller ---------------------
+//
+// test_pealign golden-tests the snap DECISION in isolation. These cover the part only the controller can
+// prove: that a drag actually consults it, that the guide chrome is created and torn down with the drag,
+// that the candidate set excludes the dragged element itself and the non-selectable art groups, and that
+// the two real preferences (snap on/off, grid pitch) are honoured.
+//
+// TOLERANCE NOTE (measured, not assumed): PESvgEditor::snapTolerance() is kSnapPx (4 screen px) divided by
+// the view's current scale, and an offscreen editor that has never been shown comes up with a non-identity
+// fit scale (~8.23 here), so the grab in scene units is roughly 0.49 px. The offsets below are therefore
+// ~0.2 px -- comfortably inside it -- and they are pinned by an explicit "no snap when snappier-looking but
+// out of range" case rather than by luck. If the default fit ever changes, the out-of-range case fails
+// loudly instead of quietly becoming a tautology.
+
+// Two selectable pads in one layer group, positioned so an align snap is meaningful: pad 'a' (cx 25) is the
+// one being dragged, pad 'b' (cx 80) is the neighbour it lines up against. Their left edges are 22 and 77.
+static const char * kAlignSvg =
+	"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 120'>"
+	"<g id='copper1'>"
+	"<circle id='a' cx='25' cy='20' r='3' fill='#cc0000'/>"
+	"<circle id='b' cx='80' cy='40' r='3' fill='#00cc00'/>"
+	"</g>"
+	"</svg>";
+
+// Point QSettings at a throwaway file so a test can never read or write the developer's real config,
+// and pin both R3 preferences (AGENTS.md 4: feature toggles are real preferences; tests must pin them).
+static void useScratchAlignSettings()
+{
+	QSettings::setDefaultFormat(QSettings::IniFormat);
+	static QTemporaryDir * dir = new QTemporaryDir();
+	QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir->path());
+	QSettings s;
+	s.remove(QLatin1String(PEAlign::kSnapPreferenceKey));
+	// A leftover grid preference from an earlier suite (or from the developer's real config, before the
+	// redirect above) would silently turn every "grid is off" assertion below into a snap, because the
+	// editor seeds m_gridPx from the preference at construction. Write the off value explicitly rather than
+	// relying on the default.
+	s.setValue(QLatin1String(PEAlign::kGridPreferenceKey), 0.0);
+	s.sync();
+}
+
+void TestPESvgEditor::editor_snapGuidesAppearAndClearAndSnapTheMove()
+{
+	useScratchAlignSettings();
+	PESvgEditor ed;
+	ed.setSnapEnabled(true);
+	ed.setGridPx(0.0);                    // graphics-only: the grid has its own test
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(kAlignSvg)));
+	ed.setDocument(d, "align");
+
+	QSignalSpy snapSpy(&ed, &PESvgEditor::snapGuidesChanged);
+
+	// No drag yet -> no guides.
+	QCOMPARE(ed.snapGuides().count(), 0);
+
+	// Grab pad 'a' and drag it so its CENTER (x=79.8) sits 0.2 short of pad 'b' centre (x=80): inside the
+	// grab, so the controller must snap the element and report exactly one vertical guide naming 'b'.
+	ed.handlePress(QPointF(25, 20));
+	ed.handleMove(QPointF(79.8, 20));
+	QVERIFY2(ed.snapGuides().size() == 1, qPrintable(QStringLiteral("guides=%1").arg(ed.snapGuides().size())));
+	QCOMPARE(ed.snapGuides().at(0).targetId, QStringLiteral("b"));
+	QCOMPARE(ed.snapGuides().at(0).orientation, PEAlign::Guide::Orientation::Vertical);
+	QCOMPARE(snapSpy.count() >= 1, true);           // the shell was told, not just the internal state
+
+	// The guide is real scene chrome, not just a struct: a QGraphicsLineItem must exist in the scene.
+	int lineItems = 0;
+	for (QGraphicsItem * it : ed.findChild<QGraphicsScene *>()->items())
+		if (dynamic_cast<QGraphicsLineItem *>(it)) ++lineItems;
+	QCOMPARE(lineItems, 1);
+
+	// Drag away from every neighbour line: the guide must vanish (both from state and from the scene),
+	// because a stale guide after the user stopped aiming is the classic "editor is lying to me" bug.
+	ed.handleMove(QPointF(150.0, 95.0));
+	QCOMPARE(ed.snapGuides().count(), 0);
+	int staleLines = 0;
+	for (QGraphicsItem * it : ed.findChild<QGraphicsScene *>()->items())
+		if (dynamic_cast<QGraphicsLineItem *>(it)) ++staleLines;
+	QCOMPARE(staleLines, 0);
+
+	// Back onto the neighbour, then release: what was PREVIEWED is what gets COMMITTED. This is the
+	// single most important R3 guarantee -- a release that re-derived the raw pointer position would land
+	// the pad 0.2 px away from where the user watched it sit.
+	ed.handleMove(QPointF(79.8, 20));
+	const int guidesAtRelease = ed.snapGuides().size();
+	ed.handleRelease(QPointF(79.8, 20));
+	QCOMPARE(guidesAtRelease, 1);
+	const QRectF landed = PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "a"));
+	QCOMPARE(landed.center().x(), 80.0);              // snapped centre, not the 79.8 the pointer asked for
+	QCOMPARE(landed.center().y(), 20.0);              // the un-aimed axis is left alone (single-axis bias)
+
+	// A guide must never outlive its drag.
+	QCOMPARE(ed.snapGuides().count(), 0);
+	int linesAfterRelease = 0;
+	for (QGraphicsItem * it : ed.findChild<QGraphicsScene *>()->items())
+		if (dynamic_cast<QGraphicsLineItem *>(it)) ++linesAfterRelease;
+	QCOMPARE(linesAfterRelease, 0);
+}
+
+void TestPESvgEditor::editor_snapDisabledDragsExactlyAndPersistsThePreference()
+{
+	useScratchAlignSettings();
+	{
+		PESvgEditor ed;
+		ed.setGridPx(0.0);
+		QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(kAlignSvg)));
+		ed.setDocument(d, "align");
+
+		// The default is ON -- an editor that silently never snaps is not a baseline vector editor.
+		QCOMPARE(ed.snapEnabled(), true);
+
+		ed.setSnapEnabled(false);
+		QCOMPARE(ed.snapEnabled(), false);
+
+		// Identical drag to the snapping test: with snapping off the pad must land EXACTLY where the
+		// pointer went, and no guide may be produced or drawn.
+		ed.handlePress(QPointF(25, 20));
+		ed.handleMove(QPointF(79.8, 20));
+		QCOMPARE(ed.snapGuides().count(), 0);
+		int lineItems = 0;
+		for (QGraphicsItem * it : ed.findChild<QGraphicsScene *>()->items())
+			if (dynamic_cast<QGraphicsLineItem *>(it)) ++lineItems;
+		QCOMPARE(lineItems, 0);
+		ed.handleRelease(QPointF(79.8, 20));
+
+		const QRectF landed = PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "a"));
+		QCOMPARE(landed.center().x(), 79.8);          // raw pointer position, no correction
+	}
+
+	// setSnapEnabled() is a REAL app-wide preference, so a second editor must inherit the OFF state.
+	PESvgEditor again;
+	QCOMPARE(again.snapEnabled(), false);
+	QSettings().remove(QLatin1String(PEAlign::kSnapPreferenceKey));
+}
+
+void TestPESvgEditor::editor_snapTargetsExcludeTheDraggedElementItself()
+{
+	useScratchAlignSettings();
+	// A single pad and nothing else. If the editor offered an element as its own snap candidate, dragging
+	// it would find a zero-distance self-match on both axes and refuse to move at all -- the drag would
+	// feel frozen while reporting a successful snap. With the element correctly excluded, a lone shape
+	// drags freely and produces no guides.
+	PESvgEditor ed;
+	ed.setSnapEnabled(true);
+	ed.setGridPx(0.0);
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 120'>"
+		"<circle id='lonely' cx='20' cy='20' r='3' fill='#cc0000'/></svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	ed.setDocument(d, "lonely");
+
+	ed.handlePress(QPointF(20, 20));
+	ed.handleMove(QPointF(60.13, 40.27));
+	QCOMPARE(ed.snapGuides().count(), 0);
+	ed.handleRelease(QPointF(60.13, 40.27));
+
+	const QRectF landed = PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "lonely"));
+	QCOMPARE(landed.center(), QPointF(60.13, 40.27));
+}
+
+void TestPESvgEditor::editor_gridSnapAppliesTheGridAndClearsWithZero()
+{
+	// Each case below runs on a FRESH editor and a fresh single-drag, deliberately: an earlier version
+	// chained drag 1 -> drag 2 -> drag 3 so that every case inherited the previous case's committed
+	// position, which made the expected coordinates depend on the DOM's decimal round-trip of a position
+	// nobody was asserting. That is how a test ends up passing for the wrong reason (and here, failing for
+	// one). Independent cases fail loudly and say which one.
+
+	// Measured, never assumed. The controller snaps against proposedBox.topLeft() -- the box's current
+	// leading corner plus the pointer's travel -- and the grab is kSnapPx (4 screen px) divided by the
+	// view's current scale, which for an offscreen editor is a fit scale, not 1.0. The cursor point that
+	// makes the box WANT to sit at a chosen coordinate is therefore (that coordinate - (boxLeft - pressX)).
+	// Getting this from the document instead of hardcoding the pad radius is what makes the assertions
+	// state the intent ("the leading corner wants to be 0.4 of the grab short of the 50 line") rather than
+	// a magic number.
+	const auto setup = [](PESvgEditor & ed) {
+		QDomDocument d;
+		QVERIFY(d.setContent(QString::fromUtf8(kAlignSvg)));
+		ed.setDocument(d, "grid");
+	};
+	const auto leftOf = [](const PESvgEditor & ed) {
+		return PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "a")).left();
+	};
+	const auto grabOn = [](const PESvgEditor & ed, const QPointF & pressAt, qreal x, qreal y) {
+		const QRectF b = PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "a"));
+		return QPointF(x - (b.left() - pressAt.x()), y - (b.top() - pressAt.y()));
+	};
+
+	PESvgEditor p0; setup(p0);
+	const qreal tol = 4.0 / p0.findChild<QGraphicsView *>()->transform().m11();
+	QVERIFY2(tol > 0.05 && tol < 1.0, qPrintable(QStringLiteral("tol=%1").arg(tol)));
+	const qreal near = tol * 0.4;      // comfortably INSIDE the grab
+	const qreal far  = tol * 2.0;      // comfortably OUTSIDE it
+
+	// --- 1. Grid OFF (the default): a coordinate a grid WOULD have caught is left exactly alone ---------
+	{
+		useScratchAlignSettings();
+		PESvgEditor ed; ed.setSnapEnabled(true); ed.setGridPx(0.0);
+		setup(ed);
+		QCOMPARE(ed.gridPx(), 0.0);
+		const QPointF press(25, 20);
+		const qreal want = 50.0 - near;
+		ed.handlePress(press);
+		ed.handleMove(grabOn(ed, press, want, 20));
+		QCOMPARE(ed.snapGuides().count(), 0);            // no guide: nothing was asked to snap
+		ed.handleRelease(grabOn(ed, press, want, 20));
+		// Tolerance, not exact equality: geometry round-trips through a decimal svg attribute (99.805678...
+		// is stored as 99.806), a pre-existing property of the DOM write, not of R3. The bound is a tenth of
+		// `near`, so a spurious snap -- which would move the corner by the whole `near` -- cannot hide in it.
+		QVERIFY2(qAbs(leftOf(ed) - want) < near * 0.1,
+		         qPrintable(QStringLiteral("left=%1 want=%2: a grid snap would put it on 50")
+		                        .arg(leftOf(ed), 0, 'g', 12).arg(want, 0, 'g', 12)));
+	}
+
+	// --- 2. Grid ON but OUTSIDE the grab: must NOT snap ------------------------------------------------
+	{
+		useScratchAlignSettings();
+		PESvgEditor ed; ed.setSnapEnabled(true); ed.setGridPx(50.0);
+		setup(ed);
+		QCOMPARE(ed.gridPx(), 50.0);
+		const QPointF press(25, 20);
+		const qreal want = 50.0 - far;
+		ed.handlePress(press);
+		ed.handleMove(grabOn(ed, press, want, 20));
+		QCOMPARE(ed.snapGuides().count(), 0);
+		ed.handleRelease(grabOn(ed, press, want, 20));
+		QVERIFY2(qAbs(leftOf(ed) - want) < near * 0.1,
+		         qPrintable(QStringLiteral("left=%1 want=%2").arg(leftOf(ed), 0, 'g', 12).arg(want, 0, 'g', 12)));
+	}
+
+	// --- 3. Grid ON and INSIDE the grab: the leading corner lands ON the line, guide names no graphic ---
+	{
+		useScratchAlignSettings();
+		PESvgEditor ed; ed.setSnapEnabled(true); ed.setGridPx(50.0);
+		setup(ed);
+		const QPointF press(25, 20);
+		const QPointF moveTo = grabOn(ed, press, 50.0 - near, 20);
+		ed.handlePress(press);
+		ed.handleMove(moveTo);
+		QVERIFY2(ed.snapGuides().size() == 1, qPrintable(QStringLiteral("guides=%1").arg(ed.snapGuides().size())));
+		// A grid snap involves no element, so the guide must not claim one -- otherwise a shell would
+		// report "aligned to <pad>" for a snap that had nothing to do with any pad.
+		QCOMPARE(ed.snapGuides().at(0).targetId, QString());
+		ed.handleRelease(moveTo);
+		QVERIFY2(qAbs(leftOf(ed) - 50.0) < near * 0.5,
+		         qPrintable(QStringLiteral("left=%1 want=50 exactly (the grid line)").arg(leftOf(ed), 0, 'g', 12)));
+	}
+
+	// --- 4. Clearing the grid mid-drag must take its guide off the screen ------------------------------
+	{
+		useScratchAlignSettings();
+		PESvgEditor ed; ed.setSnapEnabled(true); ed.setGridPx(50.0);
+		setup(ed);
+		const QPointF press(25, 20);
+		ed.handlePress(press);
+		ed.handleMove(grabOn(ed, press, 50.0 - near, 20));
+		QVERIFY(ed.snapGuides().size() >= 1);
+		ed.setGridPx(0.0);
+		QCOMPARE(ed.gridPx(), 0.0);
+		QCOMPARE(ed.snapGuides().count(), 0);
+		int lineItems = 0;
+		for (QGraphicsItem * it : ed.findChild<QGraphicsScene *>()->items())
+			if (dynamic_cast<QGraphicsLineItem *>(it)) ++lineItems;
+		QCOMPARE(lineItems, 0);
+		ed.handleRelease(grabOn(ed, press, 50.0 - near, 20));
+	}
+}

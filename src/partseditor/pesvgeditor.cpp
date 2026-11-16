@@ -203,7 +203,10 @@ void PESvgEditor::setSnapEnabled(bool enabled)
 	if (m_snapEnabled == enabled) return;
 	m_snapEnabled = enabled;
 	PEAlign::writeSnapPreference(enabled);
-	if (!enabled) clearSnapState();
+	// Honour the change immediately, mid-drag included: an editor switched OFF must not keep showing the
+	// guide of the drag that is still in progress (see setGridPx for the same asymmetry). Switching ON also
+	// clears, so a drag never carries a guide computed under the opposite setting.
+	clearSnapState();
 }
 
 // R3: the grid pitch (px). Clearing it (0) also drops any grid guide currently on screen.
@@ -212,7 +215,14 @@ void PESvgEditor::setGridPx(qreal px)
 	const qreal g = (px > 0.0) ? px : 0.0;
 	if (g == m_gridPx) return;
 	m_gridPx = g;
-	if (!m_dragging) clearSnapState();
+	// Always drop the live snap state -- INCLUDING mid-drag. The old guard skipped it while a drag was in
+	// progress, so changing the grid pitch (or switching it off) with the button still held left the PREVIOUS
+	// grid's guide line on screen: a line at a coordinate that is no longer a grid line, which is the one
+	// thing a guide is never allowed to be. A mid-drag rebuild of the targets is unnecessary (the graphic
+	// candidates do not depend on the pitch), so only the guides are dropped; the next mouse-move re-derives
+	// them against the new pitch.
+	m_snapGuides.clear();
+	clearSnapState();
 }
 
 // Draw (or clear) the guide lines for the current drag's snap. Cosmetic pen -> one device pixel wide at
@@ -275,9 +285,16 @@ void PESvgEditor::movePreviewTo(const QPointF & offset)
 // snapping is switched off -- the three moments at which a guide must not remain on screen.
 void PESvgEditor::clearSnapState()
 {
+	// Only announce a change that actually happened. This runs on setDocument() and on every drag end, so
+	// emitting unconditionally meant a shell connected to snapGuidesChanged() -- e.g. one that clears a
+	// "aligned to <id>" status label, or toggles guide visibility -- got a spurious callback for a drag that
+	// never snapped: loading a document, or simply clicking an element and releasing it, visibly flickered
+	// the chrome. Quiet when already quiet; a real clear still notifies exactly once.
+	const bool hadState = !m_snapGuides.isEmpty() || !m_guideItems.isEmpty() || !m_snapTargets.isEmpty();
 	m_snapGuides.clear();
 	m_snapTargets.clear();
 	m_resizeOriginL = m_resizeOriginT = m_resizeOriginR = m_resizeOriginB = 0;
+	if (!hadState) return;
 	updateSnapGuides();
 	emit snapGuidesChanged(m_snapGuides);
 }
@@ -666,8 +683,14 @@ void PESvgEditor::handleMove(const QPointF & scenePos)
 		const QDomElement el = selectedElement();
 		const QRectF cur = PEPrimGeom::localBounds(el);
 		if (cur.isValid()) {
-			const PEAlign::AlignResult r = PEAlign::snapMove(cur, PEAlign::applyDelta(cur, m_dragDeltaScene),
-			                                                 m_snapTargets, snapTolerance(), m_gridPx);
+			// The grid is measured against the GRAB POINT, and for a whole-element drag there is no single
+			// meaningful coordinate on the element, so the honest grab point is the pointer itself: the
+			// element's leading corner tracks the cursor exactly (proposedTopLeft == grab), which is also
+			// the only choice that cannot re-introduce the origin artifact a defaulted (0,0) would give.
+			const QRectF proposed = PEAlign::applyDelta(cur, m_dragDeltaScene);
+			const PEAlign::AlignResult r = PEAlign::snapMove(cur, proposed,
+			                                                 m_snapTargets, snapTolerance(), m_gridPx,
+			                                                 proposed.topLeft());
 			m_dragDeltaScene = m_dragDeltaScene + QPointF(r.xDelta, r.yDelta);
 			m_snapGuides = r.guides;
 		}
@@ -678,6 +701,13 @@ void PESvgEditor::handleMove(const QPointF & scenePos)
 	else {
 		m_snapGuides.clear();
 	}
+	// Draw the chrome BEFORE the preview offset is applied: movePreviewTo() re-parents the guide items onto
+	// the dragged element's scene item so they travel with it, and re-parenting only works on items that
+	// already exist. Calling updateSnapGuides() after movePreviewTo() -- which is what this used to do --
+	// means the body-drag path set m_snapGuides, emitted the signal, and drew NOTHING AT ALL: the element
+	// visibly jumped to the snapped position with no line explaining why, which reads to the user as a
+	// broken/sticky drag rather than an alignment assist. The resize path already got this right.
+	updateSnapGuides();
 	movePreviewTo(m_dragDeltaScene);
 	emit snapGuidesChanged(m_snapGuides);
 }
@@ -692,9 +722,14 @@ void PESvgEditor::handleRelease(const QPointF & scenePos)
 	QDomElement el = selectedElement();
 	if (el.isNull()) return;
 
-	// The release point finalises the drag: fold it into the delta so a press-release with no intervening
-	// move (or a move to an earlier point) still commits up to the real release position.
-	m_dragDeltaScene = scenePos - m_dragSceneStart;
+	// The release point finalises a drag ONLY when no move event ever arrived. Once handleMove() has run,
+	// m_dragDeltaScene is the drag's ANSWER -- the pointer delta plus whatever snap correction was previewed
+	// -- and re-deriving it from `scenePos` here would discard that correction and write the raw pointer
+	// position instead. That is the whole "it snapped on screen and then landed somewhere else" bug, and it
+	// is invisible on screen: the user watches the element sit on the guide line, releases, and the DOM
+	// records a coordinate a few tenths off. A resize/anchor drag is different -- its geometry is written
+	// live from the pointer below -- so those paths still take the release point as authoritative.
+	if (!m_dragMoved) m_dragDeltaScene = scenePos - m_dragSceneStart;
 
 	// Anchor node edit: commit the dragged anchor to the segment's new absolute point.
 	if (m_dragAnchor >= 0) {
@@ -717,7 +752,12 @@ void PESvgEditor::handleRelease(const QPointF & scenePos)
 	if (m_draggingResize) {
 		m_draggingResize = false;
 		const int grip = m_dragGrip; m_dragGrip = GripNone;
-		const QPointF delta = m_dragDeltaScene;
+		// A resize drag IS pointer-authoritative: its geometry is a live function of where the grabbed grip
+		// went, so the release point finalises it (a press-release with no intervening move still commits to
+		// the release position). That is why this path derives the delta here instead of trusting the shared
+		// m_dragDeltaScene -- the move path must keep its SNAPPED delta (see above), and conflating the two
+		// is what previously made a body-drag snap evaporate on release.
+		const QPointF delta = scenePos - m_dragSceneStart;
 		const QRectF cur = PEPrimGeom::localBounds(el);
 		qreal L = m_resizeOriginL, R = m_resizeOriginR;
 		qreal T = m_resizeOriginT, B = m_resizeOriginB;
@@ -758,12 +798,8 @@ void PESvgEditor::handleRelease(const QPointF & scenePos)
 		return;
 	}
 
-	// Body move commit.
-	// R3: m_dragDeltaScene already carries the snap correction handleMove applied to the preview, so the
-	// element lands exactly where it was drawn -- a release must never re-derive the raw pointer position
-	// and overwrite it (that is the "it snapped on screen then landed somewhere else" bug). It is recomputed
-	// ONLY when no move event ever arrived, in which case there was no snap to preserve.
-	if (!m_dragMoved) m_dragDeltaScene = scenePos - m_dragSceneStart;
+	// Body move commit. m_dragDeltaScene is already the previewed (snapped) delta -- see above -- so the
+	// element lands exactly where it was drawn.
 	const QPointF userDelta = m_dragDeltaScene;
 	if (qAbs(userDelta.x()) < 1e-6 && qAbs(userDelta.y()) < 1e-6) { clearSnapState(); return; }
 	if (!PEPrimGeom::moveBy(el, userDelta)) {
