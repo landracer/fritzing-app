@@ -91,6 +91,12 @@ static QString bumpedVersion(const QString & current) {
 ////////////////////////////////////////////////////
 // Construction / central tab host
 
+// The moduleId a Parts Editor launched with no palette item opens instead of refusing to open. Kept as a
+// named constant so the golden test can assert the very same id the window uses -- a default that drifts out
+// of the parts library is invisible at compile time and silently reproduces the blank-window bug (see the
+// comment at its use site).
+static const char kBlankLaunchDefaultModuleID[] = "ResistorModuleID";
+
 PEMainWindow::PEMainWindow(ReferenceModel * referenceModel, QWidget * parent)
 	: MainWindow(referenceModel, parent),
 	m_guid(TextUtils::getRandText()),
@@ -365,7 +371,21 @@ void PEMainWindow::setTitle() {
 bool PEMainWindow::setInitialItem(PaletteItem * paletteItem) {
 	ModelPart * originalModelPart = nullptr;
 	if (paletteItem == nullptr) {
-		originalModelPart = m_referenceModel->retrieveModelPart("generic_ic_dip_8_300mil");
+		// The part a blank launch (no palette item) falls back to. It used to be "generic_ic_dip_8_300mil",
+		// which is NOT a moduleId in the bundled tree -- verified against every .fzp under parts/, none of them
+		// DECLARE it; the handful of files that contain the string only reference it from another part's
+		// properties. retrieveModelPart is a plain moduleID hash lookup, so it returned null, setInitialItem
+		// returned false, and MainWindow deleted the window without a word. A "blank Metadata tab / empty Icon
+		// tab" launch therefore never was a rendering bug: the part never loaded, in any view.
+		//
+		// ResistorModuleID (parts/core/resistor.fzp) is the replacement: a canonical, always-shipped core part
+		// whose all four <layers image> svgs exist on disk with real content (icon/breadboard/schematic/pcb).
+		// Note that "is a real part" is NOT sufficient -- the earlier candidate generic_sip_2_300mil has a
+		// valid fzp and would have passed a moduleId-exists check, yet three of its four svgs are absent from
+		// the tree, so it would have reproduced the exact symptom this fix exists to kill, just in three tabs
+		// instead of four. The property that matters is "every view's svg resolves", which is what the golden
+		// test now asserts rather than trusting the id.
+		originalModelPart = m_referenceModel->retrieveModelPart(kBlankLaunchDefaultModuleID);
 	} else {
 		originalModelPart = paletteItem->modelPart();
 	}
@@ -436,6 +456,16 @@ bool PEMainWindow::setInitialItem(PaletteItem * paletteItem) {
 	if (variant.isNull()) {
 		replaceProperty("variant", makeNewVariant(family.text()), properties);
 	}
+
+	// Populate the Metadata tab from the fzp that loadFzp just parsed. The view editors are each handed
+	// their document by loadViewDocument above, but the Metadata tab is a separate widget fed only by
+	// initMetadata() -- and before this, nothing on the LOAD path called it. Every call site lived in a
+	// change handler (changeMetadata / changeTags / changeHistory / changeProperties) or in restoreFzp, so
+	// a freshly opened part showed a blank Metadata tab and only acquired its fields once you happened to
+	// edit one -- which is the entire reason the tab reads as broken rather than merely empty. restoreFzp,
+	// which is just a reload of the same document, already did exactly this; the initial load was simply
+	// never given the call.
+	if (m_metadataView) m_metadataView->initMetadata(m_fzpDocument);
 
 	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
 		loadViewDocument(viewID);
