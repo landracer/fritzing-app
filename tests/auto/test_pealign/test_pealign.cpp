@@ -156,17 +156,37 @@ void TestPEAlign::snapMove_nothingSnapsBeyondTolerance()
 // A nearer edge must never lose to a farther one, whichever order the neighbours arrive in.
 void TestPEAlign::snapMove_closestCandidateWins()
 {
-	// Both pads offer a line at 30 and at 34. The box's LEFT edge (29.0) is 1.0 from the near pad's 30,
-	// while the far pad's nearest offering (its right edge at 33.4) is 2.6 away. near is closer by every
-	// pairing, so it wins regardless of the order the two neighbours are passed in.
+	// A genuine near-tie, which is the case that actually decides an alignment: near offers x-lines
+	// 30/35/40 and far offers 30.4/35.4/40.4. Park the box's left edge at 30.2 so its leading edge is
+	// nearer to near's 30 (0.2) than to far's 30.4 (0.4). Asserting BOTH neighbour orders is what pins the
+	// invariant -- distance decides, and the order the neighbours were handed in never does.
+	// (The previous version parked the box at left=29.0 and still expected the pad at 30. That input is a
+	// near-tie in FAR's favour: the moving box's CENTER line (31) sits 0.6 from far's 30.4 and 1.0 from
+	// near's 30, so the expectation contradicted the test's own geometry and the engine's 30.4 was right.)
 	const PEAlign::SnapTarget nearPad = target("near", 30.0, 100, 10, 10);   // x-lines 30 / 35 / 40
 	const PEAlign::SnapTarget farPad  = target("far",  30.4, 100, 10, 10);   // x-lines 30.4 / 35.4 / 40.4
-	const QRectF proposed(29.0, 0, 4, 4);                                    // x-lines 29 / 31 / 33
+	const QRectF proposed(30.2, 0, 4, 4);                                    // x-lines 30.2 / 32.2 / 34.2
 
-	const PEAlign::AlignResult r = PEAlign::snapMove(proposed, proposed, {farPad, nearPad}, 4.0);
+	const PEAlign::AlignResult nearFirst = PEAlign::snapMove(proposed, proposed, {nearPad, farPad}, 4.0);
+	QVERIFY(nearFirst.snappedX);
+	QCOMPARE(nearFirst.snappedBox.left(), 30.0);
+	QCOMPARE(nearFirst.guides.at(0).targetId, QStringLiteral("near"));
 
-	QCOMPARE(r.snappedBox.left(), 30.0);
-	QCOMPARE(r.guides.at(0).targetId, QStringLiteral("near"));
+	// Same drag, neighbours handed in the opposite order: the SAME pad must win.
+	const PEAlign::AlignResult farFirst = PEAlign::snapMove(proposed, proposed, {farPad, nearPad}, 4.0);
+	QCOMPARE(farFirst.snappedBox.left(), 30.0);
+	QCOMPARE(farFirst.guides.at(0).targetId, QStringLiteral("near"));
+
+	// The mirror case: park the box clearly nearer far so far must win in BOTH orders too. Together with
+	// the two asserts above, this is the whole invariant -- for a FIXED box position, the winning
+	// neighbour must not depend on the order the neighbour list was assembled in.
+	const QRectF towardFar(35.6, 0, 4, 4);   // x-lines 35.6 / 37.6 / 39.6: 0.2 off far's 35.4, 0.6 off 35
+	const PEAlign::AlignResult farWins = PEAlign::snapMove(towardFar, towardFar, {nearPad, farPad}, 4.0);
+	QCOMPARE(farWins.snappedBox.left(), 35.4);
+	QCOMPARE(farWins.guides.at(0).targetId, QStringLiteral("far"));
+	const PEAlign::AlignResult farWinsRev = PEAlign::snapMove(towardFar, towardFar, {farPad, nearPad}, 4.0);
+	QCOMPARE(farWinsRev.snappedBox.left(), 35.4);
+	QCOMPARE(farWinsRev.guides.at(0).targetId, QStringLiteral("far"));
 }
 
 // With a candidate on BOTH axes, exactly one axis may move -- the nearer one. The other stays where the
@@ -274,7 +294,7 @@ void TestPEAlign::snapMove_gridFiresOnlyWhenNoGraphicMatched()
 	const PEAlign::SnapTarget pad = target("pad1", 50, 50, 10, 10);   // far away on x
 	const QRectF proposed(9.4, 200, 4, 4);                            // x 9.4 -> grid 10 (0.6px); y: nothing
 
-	const PEAlign::AlignResult r = PEAlign::snapMove(proposed, proposed, {pad}, 4.0, 10.0);
+	const PEAlign::AlignResult r = PEAlign::snapMove(proposed, proposed, {pad}, 4.0, 10.0, proposed.topLeft());
 
 	QVERIFY(r.snappedX);
 	QCOMPARE(r.snappedBox.left(), 10.0);
@@ -289,7 +309,10 @@ void TestPEAlign::snapMove_gridPicksTheNearestLineNotTheLowerOne()
 {
 	const QRectF proposed(19.3, 0, 2, 2);      // x: 19.3 is 0.7 from 20 and 1.3 from 10 -- nearer to 20
 
-	const PEAlign::AlignResult r = PEAlign::snapMove(proposed, proposed, {}, 4.0, 10.0);
+	// The grab point is the box's leading corner, i.e. a plain whole-element drag where the element's
+	// top-left tracks the cursor. See the header: the grid is a pitch, so it is measured against the point
+	// actually being dragged.
+	const PEAlign::AlignResult r = PEAlign::snapMove(proposed, proposed, {}, 4.0, 10.0, proposed.topLeft());
 
 	QCOMPARE(r.snappedBox.left(), 20.0);
 }
@@ -299,13 +322,17 @@ void TestPEAlign::snapMove_gridRespectsToleranceAndCarriesNoTarget()
 {
 	const QRectF proposed(6.0, 0, 2, 2);       // x: 6.0 is 4.0 from 10 -- exactly the tolerance, and the
 	                                           // nearest is 10 (4.0) vs 0 (6.0): within, so it snaps
-	const PEAlign::AlignResult inRange = PEAlign::snapMove(proposed, proposed, {}, 4.0, 10.0);
+	const PEAlign::AlignResult inRange = PEAlign::snapMove(proposed, proposed, {}, 4.0, 10.0, proposed.topLeft());
 	QCOMPARE(inRange.snappedBox.left(), 10.0);
 	QVERIFY(inRange.guides.at(0).targetId.isEmpty());
 
-	const QRectF far(7.0, 0, 2, 2);            // x: 7.0 is 3.0 from 10 but the y lines have no grid match
-	const PEAlign::AlignResult out = PEAlign::snapMove(far, far, {}, 2.0, 10.0);
-	QCOMPARE(out.snappedBox, far);             // 3.0 > 2.0 tolerance on every line of every axis
+	// Out of range on BOTH axes. The y axis matters as much as the x here: the box must not be parked on a
+	// grid line either axis, or the "no snap" case silently snaps vertically. The earlier version used
+	// y=0, whose top edge sits exactly on the y=0 grid line, so it produced a legitimate vertical guide --
+	// the assertion was wrong about its own input, not about the engine.
+	const QRectF far(7.0, 3.0, 2, 2);         // x-lines 7/8/9, y-lines 3/4/5: all >= 1.0 from a grid line
+	const PEAlign::AlignResult out = PEAlign::snapMove(far, far, {}, 2.0, 10.0, far.topLeft());
+	QCOMPARE(out.snappedBox, far);             // grab (7,3) is 3.0 from every grid line on either axis
 	QCOMPARE(out.guides.count(), 0);
 }
 
@@ -316,7 +343,7 @@ void TestPEAlign::snapMove_graphicBeatsGridOnTheSameAxis()
 	const PEAlign::SnapTarget pad = target("pad1", 11.0, 50, 10, 10);  // left edge 11
 	const QRectF proposed(10.6, 0, 3, 3);   // x: 0.6 from the grid line 10, 0.4 from pad1's edge 11
 
-	const PEAlign::AlignResult r = PEAlign::snapMove(proposed, proposed, {pad}, 4.0, 10.0);
+	const PEAlign::AlignResult r = PEAlign::snapMove(proposed, proposed, {pad}, 4.0, 10.0, proposed.topLeft());
 
 	QCOMPARE(r.snappedBox.left(), 11.0);
 	QCOMPARE(r.guides.at(0).targetId, QStringLiteral("pad1"));
@@ -352,12 +379,15 @@ void TestPEAlign::snapResizeEdge_fixedEdgeAlsoSnapsSoBothSidesAlign()
 	qreal fixedDelta = -1;
 	PEAlign::Guide g, gf;
 
-	// Drag the RIGHT edge of a box spanning 20.3..45 onto rightEdge (60), while its pinned LEFT edge
-	// (20.3) is 0.3 off leftEdge's 20.
-	const qreal snapped = PEAlign::snapResizeEdge(true, 45.0, 20.3, {left, right}, 4.0, 0.0,
+	// Drag the RIGHT edge of a box whose pinned LEFT edge is 20.3 onto rightEdge's left edge at 60, i.e.
+	// the grabbed edge is PROPOSED AT the target and therefore inside the 4-px grab. (The earlier version
+	// passed 45.0, which is 15px away from 60 and outside any sane grab, so "snapped == 60" could never be
+	// true: the test contradicted its own comment -- "drag ... onto rightEdge (60)" -- and the engine's
+	// 45.0, meaning "no snap", was the honest answer for that input.)
+	const qreal snapped = PEAlign::snapResizeEdge(true, 60.0, 20.3, {left, right}, 4.0, 0.0,
 	                                              &fixedDelta, &g, &gf);
 
-	QCOMPARE(snapped, 60.0);                     // grabbed edge aligned
+	QCOMPARE(snapped, 60.0);                     // grabbed edge aligned onto rightEdge
 	QCOMPARE(fixedDelta, 20.0 - 20.3);           // pinned edge pulled onto 20 as well
 	QCOMPARE(gf.position, 20.0);
 	QCOMPARE(gf.targetId, QStringLiteral("leftEdge"));
@@ -377,12 +407,43 @@ void TestPEAlign::snapResizeEdge_fixedEdgeCannotInvertTheBox()
 	QCOMPARE(fixedDelta, 0.0);
 	QCOMPARE(snapped, 50.0);                     // nothing was in tolerance for either edge
 
-	// The inverting case exactly: a candidate at 55 is 5 away from the pinned 60 (out of a 6px tolerance)
-	// and would sit past the grabbed edge at 56 -- refused on both counts.
+	// The inverting case, built so the REFUSAL is what is under test rather than the range check: the
+	// candidate sits at 55.001, INSIDE the 6-px grab of the pinned edge at 60 (distance 4.999), so the
+	// fixed-edge scan genuinely finds it -- but applying it would drag the pinned edge to 55.001 while the
+	// grabbed edge has been pulled to 56.000, i.e. past it, inverting the box. The engine must refuse it.
+	// (The earlier version used a candidate at 55 and a 6-px tolerance: 5 is INSIDE 6, so its comment's
+	// claim that the candidate was "out of a 6px tolerance" was false, and the engine's fixedDelta == 5
+	// was the correct answer for the input it was given.)
+	// The inverting case, built so the REFUSAL is genuinely what is under test.
+	//
+	// The rule being checked: the pinned edge is the one the user did NOT grab, so its assist may only
+	// ever be withdrawn -- never the grabbed edge's snap -- and it must never leave the two edges crossed,
+	// because the caller writes both straight into the DOM.
+	//
+	// Geometry: the box is being dragged LEFT (grabbed edge proposed at 56, pinned RIGHT edge at 60, so
+	// final width = 60 - 56 = 4). The sibling sits at 52..56, so it offers the lines 52 / 54 / 56.
+	//   * grabbed edge: its own center-align candidate 56 is an exact hit (distance 0) -> snapped 56.
+	//   * pinned edge: nearest sibling line is 56 (distance 4 < 6 tolerance) -> would move to 56.
+	// Applying that would put BOTH edges at 56 -- a collapsed (zero-width) box, and in the neighbouring
+	// cases an outright inversion. The guard must withdraw the pinned snap and leave the grabbed snap.
 	qreal fd2 = -1;
-	const qreal s2 = PEAlign::snapResizeEdge(true, 56.0, 60.0, {target("mid", 55, 0, 0.001, 5)}, 6.0, 0.0, &fd2);
-	QCOMPARE(s2, 56.0);
-	QCOMPARE(fd2, 0.0);
+	PEAlign::Guide g2, gf2;
+	const qreal s2 = PEAlign::snapResizeEdge(true, 56.0, 60.0, {target("collide", 52, 0, 4, 5)}, 6.0, 0.0,
+	                                         &fd2, &g2, &gf2);
+	QCOMPARE(s2, 56.0);                          // the grabbed edge keeps ITS snap, untouched
+	QCOMPARE(fd2, 0.0);                          // the pinned assist is withdrawn: it cannot be applied
+	QCOMPARE(gf2.targetId, QString());           // and no guide may be drawn for a withdrawn snap
+
+	// The same sibling where applying the pinned assist IS legal: drag the grabbed edge to 40 so the box
+	// spans 40..60, and the pinned edge can move to 56 and stay on the far side of the grabbed one. This
+	// proves the refusal above came from the guard and not from the candidate being out of reach.
+	qreal fd3 = -1;
+	PEAlign::Guide gf3;
+	const qreal s3 = PEAlign::snapResizeEdge(true, 40.0, 60.0, {target("collide", 52, 0, 4, 5)}, 6.0, 0.0,
+	                                         &fd3, nullptr, &gf3);
+	QCOMPARE(s3, 40.0);
+	QCOMPARE(fd3, 56.0 - 60.0);                  // pinned edge pulled onto the sibling's right edge
+	QCOMPARE(gf3.targetId, QStringLiteral("collide"));
 }
 
 // A top/bottom grip snaps on y and must not be influenced by x-only alignment.

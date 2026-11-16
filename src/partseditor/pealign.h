@@ -113,6 +113,16 @@ double pxToMils(double px);
 //   3. If `gridPx` > 0 and no sibling candidate won on an axis, that axis falls back to the nearest grid
 //      line (again within tolerance), with an empty Guide::targetId.
 //   4. Nothing within tolerance -> the proposed box comes back untouched, with no guides.
+// The grid (gridPx > 0) is measured against `grabPoint`, NOT against the box's three lines, and that is a
+// deliberate model choice rather than an omission: a grid is a manufacturing pitch (this fork stores it in
+// MILS, see kGridPreferenceKey), so the coordinate that must land on it is the point the user is dragging.
+// Snapping a shape's CENTER line to a grid instead slides the shape by half its width -- which can throw a
+// footprint's pad pitch off-grid while appearing to align it, the exact failure mode a grid snap exists to
+// prevent. Element alignment keeps all three lines (edges AND center) because edge-to-edge and
+// center-to-center are both real design intents; the grid is not an intent, it is a pitch.
+// `grabPoint` is the pointer's un-snapped coordinate on THIS axis (the move-drag target); pass the
+// proposed box's top-left for a resize/palette drop. gridPx <= 0 disables it.
+//
 // `movingBox` is the element's current committed box; it is only used to derive its size, so a caller may
 // pass proposedBox for both. Degenerate input (invalid box, tolerance <= 0) yields the proposed box
 // unchanged -- never a fabricated snap.
@@ -120,7 +130,8 @@ AlignResult snapMove(const QRectF & movingBox,
                      const QRectF & proposedBox,
                      const QVector<SnapTarget> & siblings,
                      qreal tolerancePx,
-                     qreal gridPx = 0.0);
+                     qreal gridPx = 0.0,
+                     const QPointF & grabPoint = QPointF());
 
 // The coordinate a resize drag should snap a single edge to. `edgeIsVertical` picks the axis (a left/right
 // grip moves x, a top/bottom grip moves y). `proposedEdge` is where the grabbed edge wants to go, and
