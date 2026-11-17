@@ -62,12 +62,24 @@ State-of-record at the time of writing:
 - **Parts Editor TOOLING roadmap (newest, the active front — read this to continue):** the sole-renderer spine
   (render/select/move/undo/save) is DONE and **committed + pushed** to `feature/vector-editor`; **R1**
   resize-that-actually-resizes is DONE: generic `resizeTo` live-writes the selected box from the grabbed edge, and
-  `<circle>` is intentionally move-only with no resize grips. Remaining roadmap slices: **R2** measurement/units
-  (px↔in/mm/mil via `peunits`; not yet surfaced), **R3** drag-in alignment guides / snapping, **R4** zoom
-  (wheel-at-cursor + slider), **R5** create/toolbox (add rect/circle/ellipse/line/path/text + pull existing library
-  shapes/footprints/parts), **R6** Metadata/Icon blank + Schematic-not-showing (root cause: the no-palette-item fallback
+  `<circle>` is intentionally move-only with no resize grips. **R2** measurement/units is DONE (status-bar
+  readout + px/in/mm/mil selector, persisted as `partsEditorDisplayUnits`). **R3** alignment guides / snapping
+  is DONE *and now visible*: drag-in guides + grid snap, and `PESvgEditorView::drawBackground` paints the grid
+  lattice itself -- previously the grid was a coordinate lattice with nothing drawn, so choosing a pitch changed
+  nothing on screen and read as "the grid doesn't work". Pitch is never scaled up to a comfortable spacing (a
+  grid that snaps at 10 mil but draws at 100 mil would lie about where art lands); it goes quiet below 4 device
+  px of real spacing instead, and `editor_gridPaintsWhenReadableAndStaysSilentWhenNot` pins both halves.
+  The PE window also now has a File/Edit menu (Save / Save As / Close / Undo / Redo) -- it previously had no
+  menu bar and no context menu at all, leaving those slots unreachable.
+  Remaining roadmap slices: **R4** zoom (wheel-at-cursor + slider) -- confirmed still absent: there is no
+  `wheelEvent` and no zoom control, only `fitToWindow()`, which is why small views such as a schematic
+  (`viewBox` ~10 units wide) look blank at fit-zoom rather than being unrendered; **R5** create/toolbox (add
+  rect/circle/ellipse/line/path/text + pull existing library shapes/footprints/parts); **R6** Metadata/Icon
+  blank + Schematic-not-showing (root cause: the no-palette-item fallback
   `retrieveModelPart("generic_ic_dip_8_300mil")` names a moduleId that **does not exist** in the bundled tree → blank
-  default launch).
+  default launch). Note separately that `PESvgPartLoader::View` has **no `IconView`**, so the standalone
+  `tools/peditor` cannot open the icon view at all (the app can: `PEMainWindow` goes through
+  `ViewLayer::IconView`, not that loader) -- don't debug an "icon is blank" report against the tool.
 - **Tests:** all wired test suites build and pass on Qt 6.11.2 (see §5). `test_folderutils` was wired
   into `auto.pro` and the Boost-suite `.pro` files were converted to all-explicit `$$absolute_path()`
   source/headers (the path-keying hazard that made the aggregate `-j` build fail nondeterministically).
