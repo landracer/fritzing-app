@@ -19,6 +19,10 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 ********************************************************************/
 
 #include "pemainwindow.h"
+#include <QMenuBar>
+#include <QMenu>
+#include <QFileDialog>
+#include <QKeySequence>
 
 #include "pemetadataview.h"
 #include "peconnectorsview.h"
@@ -143,6 +147,7 @@ void PEMainWindow::init(ReferenceModel * referenceModel, bool)
 	// the editors that initSketchWidgets just created.
 	initUnitsReadout();
 	initSnapControls();
+	initPeMenu();
 	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
 		wireEditorUnits(editorFor(viewID));
 	}
@@ -162,6 +167,72 @@ void PEMainWindow::init(ReferenceModel * referenceModel, bool)
 //
 // The grid list is in MILS, matching the preference key's unit and the fork's PCB convention; the value
 // shown to the user is what PEAlign stores, so what the label says and what snaps are the same number.
+// Build the PE window's own File/Edit menu. Everything here is created and owned locally -- no
+// createFileMenuActions()/createFileMenu() -- because those base builders assign members (m_undoShortcut
+// and friends) that this init() path otherwise never touches, and MainWindow::~MainWindow() deletes them
+// unconditionally. Owning the actions here keeps the window's lifetime self-contained.
+void PEMainWindow::initPeMenu()
+{
+	QMenu * fileMenu = menuBar()->addMenu(tr("&File"));
+
+	QAction * saveAct = fileMenu->addAction(tr("&Save"), this, [this] { saveCurrentView(); });
+	saveAct->setShortcut(QKeySequence::Save);
+	saveAct->setStatusTip(tr("Write the edited graphics back to the file they were loaded from"));
+
+	QAction * saveAsAct = fileMenu->addAction(tr("Save &As..."), this, [this] { saveCurrentViewAs(); });
+	saveAsAct->setShortcut(QKeySequence::SaveAs);
+
+	fileMenu->addSeparator();
+	QAction * closeAct = fileMenu->addAction(tr("&Close"), this, &QWidget::close);
+	closeAct->setShortcut(QKeySequence::Close);
+
+	QMenu * editMenu = menuBar()->addMenu(tr("&Edit"));
+
+	QAction * undoAct = editMenu->addAction(tr("&Undo"), this, [this] {
+		if (PESvgEditor * e = editorFor(m_currentViewId)) e->undo();
+	});
+	undoAct->setShortcut(QKeySequence::Undo);
+
+	QAction * redoAct = editMenu->addAction(tr("&Redo"), this, [this] {
+		if (PESvgEditor * e = editorFor(m_currentViewId)) e->redo();
+	});
+	redoAct->setShortcut(QKeySequence::Redo);
+
+	// Enablement follows the active editor, so the items grey out instead of sitting there inert.
+	connect(m_undoStack, &QUndoStack::indexChanged, this, [this, undoAct, redoAct] {
+		PESvgEditor * e = editorFor(m_currentViewId);
+		undoAct->setEnabled(e != nullptr && e->canUndo());
+		redoAct->setEnabled(e != nullptr && e->canRedo());
+	});
+	// The initial state is "nothing to undo", which indexChanged will not re-emit on its own.
+	undoAct->setEnabled(false);
+	redoAct->setEnabled(false);
+}
+
+// Save the active view's svg back to the file it came from. The editor owns the raw on-disk bytes, so
+// this is a lossless geometry round-trip; a part loaded from a resource or read-only library simply has
+// no path and falls through to Save As.
+void PEMainWindow::saveCurrentView()
+{
+	PESvgEditor * editor = editorFor(m_currentViewId);
+	if (editor == nullptr) return;
+	if (!editor->saveToPath()) saveCurrentViewAs();
+}
+
+void PEMainWindow::saveCurrentViewAs()
+{
+	PESvgEditor * editor = editorFor(m_currentViewId);
+	if (editor == nullptr) return;
+
+	const QString start = m_originalFzpPath.isEmpty()
+	                      ? QDir::homePath()
+	                      : QFileInfo(m_originalFzpPath).absolutePath();
+	const QString path = QFileDialog::getSaveFileName(this, tr("Save As"), start,
+	                                                  tr("SVG images (*.svg);;All files (*)"));
+	if (path.isEmpty()) return;
+	editor->saveToPath(path);
+}
+
 void PEMainWindow::initSnapControls()
 {
 	if (m_snapEnabledBtn != nullptr) return;      // idempotent -- called once from init()

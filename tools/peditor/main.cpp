@@ -238,6 +238,10 @@ public:
         if (n == "pcb") v = PESvgPartLoader::PcbView;
         else if (n == "breadboard") v = PESvgPartLoader::BreadboardView;
         else if (n == "schematic") v = PESvgPartLoader::SchematicView;
+        // NOTE: no "icon" branch -- PESvgPartLoader::View has no IconView, so the standalone tool cannot
+        // load the icon view at all (the main app can: PEMainWindow goes through ViewLayer::IconView, not
+        // this loader). "icon" therefore leaves the current view unchanged rather than pretending.
+
         m_activeView = v;
         if (!m_currentFzp.isEmpty()) loadFzp(m_currentFzp, v);
     }

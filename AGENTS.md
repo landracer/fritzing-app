@@ -195,6 +195,28 @@ make -j"$(nproc)"
   passes in isolation, which hides it. **Fix (now applied to every suite):** drop the `$$files(*.h)`/
   `$$files(*.cpp)` self-globs and list each source with a single `$$absolute_path()` entry (name the
   suite's own `test_*.cpp`(s) explicitly). Verify with a fresh clean `-j` aggregate build, not isolation.
+- **A standalone tool that uses bare `QSettings()` must call `setOrganizationName`/`setApplicationName`.**
+  `QSettings()` with no arguments resolves against the org/app names, which the *application* sets
+  (`fapplication.cpp` sets `Fritzing`/`Fritzing`). A separate `main()` that never sets them resolves to
+  `~/.config/Unknown Organization/<target>.conf` -- a completely different file, silently. Every preference
+  the app saved is invisible to the tool and vice versa, so a preference-driven feature you just verified
+  end-to-end in the app reads as broken in the tool (and a preference you seeded for the tool does nothing
+  in the app). This produced a false negative on a grid-painting check: the code was correct, the capture
+  tool simply could not see the setting. `tools/peditor/main.cpp` now sets both names. When adding any
+  `tools/*` binary that reads a preference, set the same two names as `fapplication.cpp`, and check
+  `~/.config/Unknown Organization/` exists as the tell that you have hit this.
+- **Do not measure "did it render" with a dark-pixel count.** The desktop theme here paints the canvas a dark
+  grey, so `a.sum(axis=2) < 600` reports the *background* as content and returns ~850k pixels for a blank
+  canvas and for a fully drawn one -- the metric saturates and every comparison is meaningless. It sent a
+  real "schematic renders blank" investigation off the rails until the metric was replaced. Use either
+  (a) an A/B diff against the same scene rendered with the feature off (what `test_pesvgeditor`'s grid test
+  does), or (b) a non-uniform-colour count (`a.std(axis=2) > 8`). An A/B diff is strictly better: artwork,
+  chrome and fit-zoom cancel out, so any remaining difference can only be the thing under test.
+- **`make <suite-name>` is not a target in the `auto.pro` aggregate build; `make sub-<suite-name>` is.**
+  The meta-Makefile generates `sub-<name>`, `sub-<name>-make_first` and `sub-<name>-qmake_all` per
+  subproject -- `make test_pesvgeditor` dies with `No rule to make target`, and there is no
+  `<builddir>/test_<name>/` directory to `cd` into until that `sub-` rule has run its own qmake step. To
+  build one suite: `make sub-<suite-name> -j"$(nproc)"` from the build root.
 - **A `MainWindow` subclass that overrides `init()` gets uninitialized inherited members.** `MainWindow`
   assigns many of its raw pointers inside the menu/action builders (`createEditMenuActions()` and friends)
   that its own `init()` calls; a subclass that overrides `init()` and skips them never assigns them, but
@@ -205,9 +227,16 @@ make -j"$(nproc)"
   Diagnose with `coredumpctl list` + `coredumpctl dump <PID> --output=/tmp/x.core`, then
   `gdb -batch -ex bt <binary> /tmp/x.core` against a build that is not stripped: systemd keeps cores here,
   so a user-reported crash is usually already on disk with full frames.
-- **`-debug <logfile>` is the only reliable log.** `qWarning()`/`qDebug()` never reach a terminal here (see
-  below), and the DebugDialog console is not capturable headlessly; `./Fritzing -debug /tmp/fz.txt` writes a
-  real file via `DebugDialog::setLogFilename` and is what a user can actually hand you.
+- **`-debug <logfile>` is one of TWO reliable logs.** `qWarning()`/`qDebug()` never reach a terminal here (see
+  below), and the DebugDialog console is not capturable headlessly. `./Fritzing -debug /tmp/fz.txt` writes a
+  real file via `DebugDialog::setLogFilename`. **There is also a default route that needs no flag:** with the
+  Help ▸ "Enable debugging log" toggle on (persisted as `enableDebugLog`), `DebugDialog::debug()` derives its
+  own path -- `~/.local/share/Fritzing/Fritzing/debug.txt`, appended, surviving restarts. Do not tell a user
+  "the console is your only option" and do not conclude "no log file exists, therefore no log was written":
+  check that AppData path first. `QStandardPaths::AppDataLocation` is a *directory*, so the file name must be
+  appended to it -- an earlier version of this code set it as the file name, every `open()` failed silently,
+  and all debug output was discarded (fixed; the failure now `qWarning()`s rather than swallowing itself).
+  Note `~/.config/Fritzing/` holds *settings* (`Fritzing.conf`), not the debug log.
 - **QtTest `QVERIFY` / `QVERIFY2` / `QCOMPARE` / `QFAIL` cannot be used in a non-`void` function.** They
   expand to a bare `return;`, so a helper that returns `QDir` / `QString` / `QStringList` fails to compile
   with `error: return-statement with no value, in function returning 'QDir' [-fpermissive]`, reported against

@@ -160,6 +160,14 @@ protected:
 	// undiscoverable. Lives here rather than in the base menu because the base menu builder is exactly what
 	// the PE's init() override skips.
 	void initSnapControls();
+	// A minimal File/Edit menu for the parts-editor window. PEMainWindow::init() deliberately does NOT call
+	// the base menu builders, so before this the window had no menu bar at all: Save, Undo and Redo existed
+	// as editor slots but had no keyboard shortcut and no clickable entry point, and there was no context
+	// menu either. Built from widgets this window owns (see the cpp comment) rather than the inherited
+	// menu plumbing, which is exactly the path that produced the crash-on-close we fixed.
+	void initPeMenu();
+	void saveCurrentView();
+	void saveCurrentViewAs();
 	// Connect a freshly created editor's selection/cursor readout to the shared status-bar readout, and
 	// seed it with the current unit.
 	void wireEditorUnits(PESvgEditor * editor);

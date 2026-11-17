@@ -37,6 +37,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QRectF>
 #include <QPointF>
 #include <QImage>
+#include <QScopedPointer>
 #include <QPainter>
 #include <QGraphicsScene>
 #include <QGraphicsLineItem>
@@ -146,6 +147,12 @@ private slots:
 	void editor_snapDisabledDragsExactlyAndPersistsThePreference();
 	void editor_snapTargetsExcludeTheDraggedElementItself();
 	void editor_gridSnapAppliesTheGridAndClearsWithZero();
+
+	// R3: the grid must be VISIBLE, not merely a snap target. A grid that is only a coordinate lattice is
+	// indistinguishable from one that is broken -- picking a pitch changes nothing on screen -- and that is
+	// exactly how it was reported. These assert on rendered pixels, because "it painted something" is the
+	// whole behaviour under test and no DOM/state assertion can show it.
+	void editor_gridPaintsWhenReadableAndStaysSilentWhenNot();
 
 	// R2: the units system wired into the editor controller. The readout is a *projection* of the stored
 	// px geometry -- switching unit must re-format the readout and must NEVER rewrite a geometry attribute.
@@ -1072,6 +1079,70 @@ void TestPESvgEditor::controller_circleIsNotResizableNoOp()
 	QCOMPARE(pad.attribute("r").toDouble(), 4.0);           // radius UNCHANGED (not resized)
 	QCOMPARE(pad.attribute("cx").toDouble(), 15.0);         // moved right by the drag (10 + 5)
 	QCOMPARE(pad.attribute("cy").toDouble(), 10.0);         // y unchanged
+}
+
+void TestPESvgEditor::editor_gridPaintsWhenReadableAndStaysSilentWhenNot()
+{
+	// Render the editor to a QImage and count pixels that differ from the same editor with the grid off.
+	// The comparison is always against a grid-off capture of the SAME document in the SAME editor, so any
+	// difference can only be the grid -- artwork, chrome and fit-zoom cancel out exactly.
+	auto render = [](PESvgEditor & ed) {
+		QImage img(900, 500, QImage::Format_RGB32);
+		img.fill(Qt::white);
+		QPainter p(&img);
+		ed.render(&p);
+		p.end();
+		return img;
+	};
+	auto diffCount = [](const QImage & a, const QImage & b) {
+		int n = 0;
+		for (int y = 0; y < a.height(); ++y) {
+			for (int x = 0; x < a.width(); ++x) {
+				const QRgb ra = a.pixel(x, y), rb = b.pixel(x, y);
+				if (qAbs(qRed(ra) - qRed(rb)) > 8 || qAbs(qGreen(ra) - qGreen(rb)) > 8
+				    || qAbs(qBlue(ra) - qBlue(rb)) > 8) ++n;
+			}
+		}
+		return n;
+	};
+
+	auto makeEditor = [](qreal gridPx) {
+		auto * ed = new PESvgEditor;
+		QDomDocument d;
+		d.setContent(QStringLiteral(
+			"<svg xmlns='http://www.w3.org/2000/svg' width='400' height='300' viewBox='0 0 400 300'>"
+			"<rect id='r' x='50' y='40' width='180' height='90' fill='#ff0000'/></svg>"));
+		ed->setDocument(d, "pcb");
+		ed->setGridPx(gridPx);
+		ed->resize(900, 500);
+		ed->show();
+		return ed;
+	};
+
+	// --- grid OFF paints nothing ---------------------------------------------------------------
+	QScopedPointer<PESvgEditor> off(makeEditor(0.0));
+	QImage base = render(*off);
+
+	// --- a readable pitch paints a lattice ------------------------------------------------------
+	// 60 px at a 900x500 viewport over a 400x300 scene is a fit scale near 1.5, i.e. ~90 screen px:
+	// unambiguously above the "too fine to resolve" floor, so it MUST be drawn.
+	{
+		QScopedPointer<PESvgEditor> on(makeEditor(60.0));
+		QVERIFY2(on->gridPx() > 0.0, "setGridPx did not take effect");
+		QCOMPARE(off->gridPx(), 0.0);
+		const int n = diffCount(base, render(*on));
+		QVERIFY2(n > 1500, qPrintable(QStringLiteral("a readable grid painted only %1 px").arg(n)));
+	}
+
+	// --- an unresolvable pitch stays deliberately silent ----------------------------------------
+	// 0.05 px cannot be drawn without becoming a grey smear that misrepresents the snap lattice, so the
+	// view says nothing. Asserting the silence is what pins the threshold: without it, a future change
+	// that simply drops the guard would turn an honest blank canvas into a misleading one.
+	{
+		QScopedPointer<PESvgEditor> fine(makeEditor(0.05));
+		const int n = diffCount(base, render(*fine));
+		QVERIFY2(n < 200, qPrintable(QStringLiteral("a sub-pixel grid painted %1 px; it should stay silent").arg(n)));
+	}
 }
 
 QTEST_MAIN(TestPESvgEditor)
