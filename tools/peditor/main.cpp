@@ -364,6 +364,12 @@ private:
 
 int main(int argc, char ** argv) {
     QApplication app(argc, argv);
+    // Match the main application's QSettings scope. PEAlign/PEUnits read bare QSettings(), which resolves
+    // against org/app -- so without this the standalone tool silently used a different settings file from
+    // Fritzing, and any preference seeded for (or saved by) the app appeared to do nothing here. That
+    // confusion is what made a grid-painting check read as a false negative.
+    QCoreApplication::setOrganizationName(QStringLiteral("Fritzing"));
+    QCoreApplication::setApplicationName(QStringLiteral("Fritzing"));
     EditorWindow win;
     win.resize(1100, 800);
     win.show();

@@ -12,6 +12,8 @@
 
 #include <QGraphicsScene>
 #include <QGraphicsView>
+#include <QPainter>
+#include <cmath>
 #include <QGraphicsRectItem>
 #include <QGraphicsLineItem>
 #include <QLabel>
@@ -76,6 +78,49 @@ protected:
 			return;
 		}
 		QGraphicsView::mouseReleaseEvent(ev);
+	}
+
+	// R3: paint the grid the engine snaps to. Without this the grid is a pure snap target -- the user
+	// picks "10 mil" and sees absolutely nothing change, which is indistinguishable from the feature
+	// being broken (and is exactly what it was reported as). Drawn in the BACKGROUND, so it sits under the
+	// art and never intercepts a hit test.
+	//
+	// Lines are emitted in SCENE coordinates on the grid's own lattice (multiples of the pitch from the
+	// origin, which is where PEAlign measures: snapMove rounds grabPoint to a multiple of gridPx), so the
+	// rendered lines and the snapped coordinates agree by construction.
+	//
+	// The pitch is deliberately NOT scaled up to a "comfortable" on-screen spacing: a grid that snaps to
+	// 10 mil but draws at 100 mil would lie about where parts will land. Instead the grid goes quiet when
+	// its real spacing is too fine to resolve, so an unreadable lattice never masquerades as a working one.
+	void drawBackground(QPainter * painter, const QRectF & rect) override
+	{
+		QGraphicsView::drawBackground(painter, rect);
+
+		const qreal step = m_editor->gridPx();
+		if (!(step > 0.0) || !std::isfinite(step)) return;
+
+		const qreal scale = this->transform().m11();
+		if (!(scale > 0.0)) return;
+		// Below ~4 device px of real spacing the lines merge into a smear; say nothing rather than mislead.
+		if (step * scale < 4.0) return;
+
+		QPen pen(QColor(0x88, 0x88, 0x88, 0x66));
+		pen.setCosmetic(true);            // one device px wide at any zoom, like the snap guide
+		painter->setPen(pen);
+		painter->setBrush(Qt::NoBrush);
+
+		const qreal x0 = std::floor(rect.left() / step) * step;
+		const qreal x1 = std::ceil(rect.right() / step) * step;
+		const qreal y0 = std::floor(rect.top() / step) * step;
+		const qreal y1 = std::ceil(rect.bottom() / step) * step;
+
+		// Guard against a pathological pitch producing millions of lines and freezing the paint.
+		const qint64 vlines = qint64((x1 - x0) / step);
+		const qint64 hlines = qint64((y1 - y0) / step);
+		if (vlines > 4000 || hlines > 4000) return;
+
+		for (qreal x = x0; x <= x1; x += step) painter->drawLine(QLineF(x, rect.top(), x, rect.bottom()));
+		for (qreal y = y0; y <= y1; y += step) painter->drawLine(QLineF(rect.left(), y, rect.right(), y));
 	}
 
 private:
