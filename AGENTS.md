@@ -312,6 +312,23 @@ make -j"$(nproc)"
   appended to it -- an earlier version of this code set it as the file name, every `open()` failed silently,
   and all debug output was discarded (fixed; the failure now `qWarning()`s rather than swallowing itself).
   Note `~/.config/Fritzing/` holds *settings* (`Fritzing.conf`), not the debug log.
+- **"Tab X is blank" -- count the planned units before touching zoom, colours, or path math.** Three
+  rounds went to the log, the fzp `<layers image>` path resolution and the fit-zoom scale before one probe
+  that printed what the planner emitted for each view told more than all of them. The one-line diagnostic
+  ("planned=2, of which two are 0.0001-wide rects") is decisive, and it is cheap. Related trap: a blank
+  render has *several* independent causes that must ALL be fixed before ink appears -- here, art dropped by
+  the itemizer and style unresolved off the leaf -- so "still zero" after a plausible fix does **not** mean
+  that fix was wrong. Do not revert a correct fix because the symptom survived it; measure again instead.
+- **A capture tool that silently ignores an argument is worse than one that crashes.** A view-name mapper
+  with no `icon` branch returned quietly and kept the previously-selected view, so every "icon" screenshot
+  was really the PCB view -- plausible-looking output measuring the wrong thing, which is how a wrong
+  conclusion survives several verification passes. Make an unrecognised argument loud (status message,
+  non-zero exit), and when comparing two captures, assert they are *not byte-identical* before drawing any
+  conclusion from their difference.
+- **`QGraphicsScene::render()` installs its own transform, so scaling the `QPainter` you hand it is
+  ignored.** Pass target/source rects (`scene.render(&p, targetRect, sourceRect)`) instead -- sub-pixel
+  strokes otherwise round to zero width and ink nothing, which reads as "the renderer is broken" when it is
+  the test harness.
 - **QtTest `QVERIFY` / `QVERIFY2` / `QCOMPARE` / `QFAIL` cannot be used in a non-`void` function.** They
   expand to a bare `return;`, so a helper that returns `QDir` / `QString` / `QStringList` fails to compile
   with `error: return-statement with no value, in function returning 'QDir' [-fpermissive]`, reported against
