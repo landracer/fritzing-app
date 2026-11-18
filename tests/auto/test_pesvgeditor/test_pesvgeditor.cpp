@@ -36,6 +36,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QDomDocument>
 #include <QRectF>
 #include <QPointF>
+#include <QFile>
 #include <QImage>
 #include <QScopedPointer>
 #include <QPainter>
@@ -108,6 +109,12 @@ private slots:
 
 	// Hybrid itemization (planItems) -- the sole-renderer no-duplication contract.
 	void plan_decomposesGroupWithEditableLeaf_noGroupDup();
+	void plan_idLessArtIsPaintedWhole_notDropped();
+	void plan_topLevelIdLessLeafIsPaintedWhole();
+	void plan_syntheticUnitsAreNotSelectable();
+	void plan_resistorSchematicViewRendersItsBody();
+	void loader_eachViewSelectsItsOwnSvg();
+	void loader_iconViewLoadsTheIconSvg();
 	void plan_opaqueGroupRenderedWholeUneditable();
 	void plan_noIdAppearsTwice();
 
@@ -436,6 +443,200 @@ void TestPESvgEditor::plan_decomposesGroupWithEditableLeaf_noGroupDup()
 	for (const PEItemPlan::Planned & p : planned) QVERIFY2(p.editable, qPrintable(p.id));
 }
 
+static QImage renderItemAlone(const QDomElement & el)
+{
+	QGraphicsScene scene;
+	auto * item = new PESelfPaintItem();
+	item->setElement(el);   // test elements carry absolute coords (no transform)
+	scene.addItem(item);
+	QImage img(40, 40, QImage::Format_ARGB32);
+	img.fill(Qt::white);
+	QPainter p(&img);
+	p.setRenderHint(QPainter::Antialiasing, false);
+	scene.render(&p, QRectF(0, 0, 40, 40), QRectF(0, 0, 40, 40));   // 1:1 scene->image
+	p.end();
+	return img;
+}
+
+void TestPESvgEditor::plan_idLessArtIsPaintedWhole_notDropped()
+{
+	// The schematic-blank bug, minimal. A layer group holding BOTH an id'd editable pin and id-less art
+	// (the zig-zag body, nine id-less <line>s on a real schematic). The old rules descended into the group
+	// because it contained an editable graphic, then emitted only id'd leaves -- so the id-less body fell
+	// through every branch and was never painted. The tab showed only the pin: it read as "the svg failed
+	// to load".
+	//
+	// Required behaviour: the group is rendered WHOLE (one non-editable unit), so every line is painted.
+	// The trade is that the pin inside is not individually selectable -- unavoidable, and chosen on
+	// purpose, because the alternative is invisible artwork.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
+		"<g id='schematic'>"
+		"<line id='connector0pin' x1='2' y1='20' x2='12' y2='20'/>"
+		"<line x1='12' y1='20' x2='16' y2='8'/>"
+		"<line x1='16' y1='8' x2='22' y2='30'/>"
+		"<line x1='22' y1='30' x2='26' y2='10'/>"
+		"<line x1='26' y1='10' x2='34' y2='20'/>"
+		"<rect id='connector0terminal' x='2' y='20' width='0.0001' height='0.0001'/>"
+		"</g>"
+		"</svg>";
+	QDomDocument d;
+	QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
+
+	QCOMPARE(planned.size(), 1);
+	QVERIFY2(!planned.at(0).editable, "mixed art group must be painted whole, not descended");
+	QCOMPARE(planned.at(0).id, QString("schematic"));
+
+	// And it must actually PAINT. Note the fixture's lines carry no stroke attribute, so give the group a
+	// default stroke: an unstyled primitive has nothing to paint, and asserting on that would test the
+	// fixture rather than the planner. Render through the suite's scene->render path.
+	QDomElement grp = d.documentElement().firstChildElement();
+	grp.setAttribute("stroke", "#000000");
+	grp.setAttribute("stroke-width", "2");
+	const QImage img = renderItemAlone(grp);
+	int ink = 0;
+	for (int y = 0; y < img.height(); ++y)
+		for (int x = 0; x < img.width(); ++x)
+			if (img.pixelColor(x, y) != QColor(Qt::white)) ++ink;
+	// The four zig-zag segments are hundreds of px; the two 0.0001-unit terminals ink none of them.
+	QVERIFY2(ink > 100, qPrintable(QStringLiteral("id-less art was not painted (ink=%1)").arg(ink)));
+}
+
+void TestPESvgEditor::plan_topLevelIdLessLeafIsPaintedWhole()
+{
+	// Same discard one level up: a primitive sitting directly under <svg> with no id. A group is not
+	// required for the bug, and a raw-svg open (no part context) hits exactly this. It must still render.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+		"<rect x='1' y='1' width='3' height='3' fill='#ff0000'/>"
+		"<circle id='pad' cx='8' cy='8' r='1'/>"
+		"</svg>";
+	QDomDocument d;
+	QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
+
+	QStringList ids;
+	for (const PEItemPlan::Planned & p : planned) ids << p.id;
+	QCOMPARE(planned.size(), 2);
+	QVERIFY2(ids.contains("pad"), qPrintable(ids.join(",")));
+	QVERIFY2(PEItemPlan::isSyntheticId(ids.value(0)) || PEItemPlan::isSyntheticId(ids.value(1)),
+	         qPrintable(QStringLiteral("id-less top-level leaf was dropped, not given a synthetic unit: %1")
+	                    .arg(ids.join(","))));
+	// The id'd pad stays individually editable.
+	for (const PEItemPlan::Planned & p : planned)
+		if (p.id == "pad") QVERIFY2(p.editable, "id'd leaf must remain selectable next to synthetic art");
+}
+
+void TestPESvgEditor::plan_syntheticUnitsAreNotSelectable()
+{
+	// The marker id is a render handle, never an element id. It must be recognisable as synthetic so no
+	// edit path can try to resolve it, and it must not be reportable as an editable unit.
+	QVERIFY2(PEItemPlan::isSyntheticId(PEItemPlan::syntheticPrefix() + "line"),
+	         "a marker id must be recognised as synthetic");
+	QVERIFY2(!PEItemPlan::isSyntheticId("connector0pad"),
+	         "a genuine element id must not be mistaken for synthetic");
+
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+		"<line x1='1' y1='1' x2='2' y2='2'/>"
+		"</svg>";
+	QDomDocument d;
+	QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	for (const PEItemPlan::Planned & p : PEItemPlan::plan(d.documentElement(), {})) {
+		QVERIFY2(PEItemPlan::isSyntheticId(p.id), qPrintable(p.id));
+		QVERIFY2(!p.editable, "synthetic unit must never be offered as editable");
+		// It must resolve to NOTHING by id: the marker is not in the document.
+		QVERIFY2(PEPrimGeom::findById(d.documentElement(), p.id).isNull(),
+		         "synthetic marker id must not resolve to a document element");
+	}
+}
+
+void TestPESvgEditor::plan_resistorSchematicViewRendersItsBody()
+{
+	// End-to-end against the REAL shipped asset, so this suite fails the moment the planner regresses on
+	// the exact file the user was looking at. The reference resistor's schematic svg draws its body as
+	// id-less <line>s inside <g id='schematic'>; the fzp declares that one layer. Planning it must yield a
+	// painted unit whose ink is the zig-zag -- not the two hairline terminal rects the bug left behind.
+	QFile f(QStringLiteral(SRC_ROOT "/parts/svg/core/schematic/resistor.svg"));
+	if (!f.open(QIODevice::ReadOnly)) QSKIP("shipped schematic svg not found");
+	QDomDocument d;
+	QVERIFY(d.setContent(&f));
+	f.close();
+
+	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {"schematic"});
+	QVERIFY2(!planned.isEmpty(), "schematic view planned nothing -- nothing can render");
+
+	// Bind each planned unit exactly as PESvgEditor::rebuildScene does (synthetic ids resolve through the
+	// layer group they were itemized from), then render the scene and count ink. The two 0.0001-unit
+	// terminal rects the bug left behind ink almost nothing; the resistor body is hundreds of px.
+	QGraphicsScene scene;
+	for (const PEItemPlan::Planned & p : planned) {
+		QDomElement el = PEPrimGeom::findById(d.documentElement(), p.id);
+		if (el.isNull()) el = d.documentElement().firstChildElement();   // synthetic unit -> its layer group
+		PETransform::flatten(el);
+		auto * item = new PESelfPaintItem();
+		item->setElement(el);
+		if (p.editable) item->setData(0, p.id);
+		scene.addItem(item);
+	}
+	QImage img(420, 90, QImage::Format_ARGB32);
+	img.fill(Qt::white);
+	{
+		QPainter p(&img);
+		p.setRenderHint(QPainter::Antialiasing, false);
+		// Map the 10.4 x 2.18 user-unit drawing into the image via scene.render's target/source rects --
+		// the only sanctioned way to scale a scene render (scaling the QPainter as well is ignored).
+		// Without it the ~0.15-unit strokes round to zero width and ink nothing at 1:1.
+		scene.render(&p, QRectF(0, 0, img.width(), img.height()), QRectF(0, 0, 10.4069, 2.1844));
+	}
+	int ink = 0;
+	for (int y = 0; y < img.height(); ++y)
+		for (int x = 0; x < img.width(); ++x)
+			if (img.pixelColor(x, y) != QColor(Qt::white)) ++ink;
+	QVERIFY2(ink > 1000, qPrintable(QStringLiteral("resistor schematic rendered empty (ink=%1)").arg(ink)));
+}
+
+void TestPESvgEditor::loader_eachViewSelectsItsOwnSvg()
+{
+	// Each View must resolve to a DIFFERENT svg of the same part. The view-tag selection used to be a
+	// ternary chain with no IconView arm, so an icon request fell through to schematicView: the app's Icon
+	// tab was labelled "Icon" and showed the schematic. Four views, four distinct files -- an assertion on
+	// distinctness is what catches a fallthrough; asserting only that icon "loads" would pass on the
+	// schematic's own svg.
+	const QString fzp = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QString svgRoot = QStringLiteral(SRC_ROOT "/parts/svg/core");
+	QStringList seen;
+	for (PESvgPartLoader::View v : { PESvgPartLoader::PcbView, PESvgPartLoader::BreadboardView,
+	                                 PESvgPartLoader::SchematicView, PESvgPartLoader::IconView }) {
+		const auto r = PESvgPartLoader::loadPart(fzp, v, svgRoot);
+		QVERIFY2(r.ok, qPrintable(r.error));
+		QVERIFY2(!r.svgPath.isEmpty(), "loader returned ok with no svg path");
+		QVERIFY2(!seen.contains(r.svgPath),
+		         qPrintable(QStringLiteral("two views resolved to the same svg (fallthrough?): %1").arg(r.svgPath)));
+		seen << r.svgPath;
+	}
+	QCOMPARE(seen.size(), 4);
+}
+
+void TestPESvgEditor::loader_iconViewLoadsTheIconSvg()
+{
+	// Pin the icon view to the icon asset by name, so a fallthrough to any other view is a named failure
+	// rather than a subtly wrong picture.
+	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp"),
+	                                         PESvgPartLoader::IconView,
+	                                         QStringLiteral(SRC_ROOT "/parts/svg/core"));
+	QVERIFY2(r.ok, qPrintable(r.error));
+	QVERIFY2(r.svgPath.contains("/icon/"),
+	         qPrintable(QStringLiteral("IconView did not load from the icon dir: %1").arg(r.svgPath)));
+	QVERIFY2(!r.svgPath.contains("/schematic/"),
+	         qPrintable(QStringLiteral("IconView fell through to the schematic svg: %1").arg(r.svgPath)));
+	// The icon svg must actually carry art the renderer can plan.
+	QVERIFY2(!r.document.isNull(), "icon document is null");
+	QVERIFY2(!PEItemPlan::plan(r.document.documentElement(), r.visibleLayers).isEmpty(),
+	         "icon view planned nothing -- the Icon tab would be blank");
+}
+
 void TestPESvgEditor::plan_opaqueGroupRenderedWholeUneditable()
 {
 	// A group whose subtree holds NO editable graphic (only a <path> and a <text>, both deferred/unknown)
@@ -483,20 +684,7 @@ void TestPESvgEditor::plan_noIdAppearsTwice()
 // ---- Slice A: self-paint renderer -----------------------------------------------------------------------
 
 // Render a scene that contains ONLY a self-paint item for `el` (no sibling), on white, into a QImage.
-static QImage renderItemAlone(const QDomElement & el)
-{
-	QGraphicsScene scene;
-	auto * item = new PESelfPaintItem();
-	item->setElement(el);   // test elements carry absolute coords (no transform)
-	scene.addItem(item);
-	QImage img(40, 40, QImage::Format_ARGB32);
-	img.fill(Qt::white);
-	QPainter p(&img);
-	p.setRenderHint(QPainter::Antialiasing, false);
-	scene.render(&p, QRectF(0, 0, 40, 40), QRectF(0, 0, 40, 40));   // 1:1 scene->image
-	p.end();
-	return img;
-}
+
 
 void TestPESvgEditor::selfPaint_paintsOnlyItsOwnElement_notTheSibling()
 {

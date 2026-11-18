@@ -384,6 +384,10 @@ void PESvgEditor::clearSnapState()
 QDomElement PESvgEditor::selectedElement() const
 {
 	if (m_selectedId.isEmpty()) return QDomElement();
+	// A planned unit that has no id of its own is addressed by a synthetic marker (see
+	// PEItemPlan::syntheticPrefix). Such art is rendered but deliberately not addressable: findById would
+	// miss anyway, so refuse it here rather than let a marker id travel any further into the edit path.
+	if (PEItemPlan::isSyntheticId(m_selectedId)) return QDomElement();
 	return PEPrimGeom::findById(m_doc.documentElement(), m_selectedId);
 }
 

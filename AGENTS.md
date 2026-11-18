@@ -85,6 +85,32 @@ State-of-record at the time of writing:
   Also fixed here, because it was the actual cause of "changing the grid size doesn't refresh unless you
   change tab and come back": `setGridPx()` never repainted, so the cached background was reused. A change
   to the pitch or the zoom now calls `viewport()->update()`.
+  **Blank Schematic / Icon tab -- root cause, and it was NOT zoom or path math.** Two independent defects,
+  both in the shared renderer rather than in any shell, which is why the app and the standalone tool showed
+  the same blank tab: (1) `PEItemPlan::plan` itemized only *id'd* leaves, and a large amount of real library
+  art is **id-less** -- the reference resistor's schematic body is nine id-less `<line>`s, so nine of its
+  thirteen primitives were silently discarded and the tab showed only two zero-sized terminal rects, while
+  breadboard looked fine purely because its art happens to carry ids. A nested group holding a *mix* of
+  id'd and id-less children fell through every branch of the walk. Fix: a container that holds id-less art
+  is rendered WHOLE (under a synthetic marker id, `PEItemPlan::syntheticPrefix()`, when it has no id of its
+  own); only a group whose whole subtree is editable art is descended. Id-less art is therefore painted but
+  deliberately not selectable -- there is nothing to select it by -- and synthetic ids are refused by the
+  edit path. (2) `paintOne` read `stroke`/`fill`/`stroke-width` **only off the leaf**, ignoring SVG
+  inheritance from the enclosing `<g>`; art that declares colour on the layer group (ordinary SVG, and what
+  `colouriseForView` leaves untouched for non-pcb views) resolved to NoPen+NoBrush and drew literally
+  nothing. Now resolved by walking ancestors (`styleOf`). Both had to be fixed: with only (1), ink stayed
+  at zero.
+  **Icon view was worse than blank -- it was showing the wrong svg.** `PESvgPartLoader::View` had no
+  `IconView` enumerator and the view-tag selection was a ternary chain with no arm for it, so an icon
+  request fell through to `schematicView`: the app's Icon tab was labelled Icon and displayed the
+  schematic. Any icon report was untestable through the loader because it could not ask for icon. `View`
+  now has `IconView`, and `loader_eachViewSelectsItsOwnSvg` asserts the four views resolve to four
+  *distinct* files -- asserting only that icon "loads" would have passed on the schematic's own svg.
+  **A verification-rig trap that cost several rounds:** `applyViewName` had no `icon` branch and returned
+  silently, so `peditor part.fzp icon` captured the *PCB* view under the name "icon" -- a capture that
+  looked perfectly plausible and measured the wrong view every time. An unrecognised view name is now a
+  visible status message. Generalise: **a capture tool that silently ignores an argument is worse than one
+  that crashes**, because the output looks like data.
   **R5 remaining:** library-at-hand browser, SVG import, create-from-blank (all existed in the deleted
   `PEToolView`/`PESvgImport`/`PEBlankPart` cluster -- 4,912 lines removed in Slice E -- and have NOT been
   rebuilt on the new renderer, so "where are our tools?" is correct: there is nothing there yet beyond

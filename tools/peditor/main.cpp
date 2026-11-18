@@ -133,6 +133,9 @@ public:
             { "PCB",        PESvgPartLoader::PcbView },
             { "Breadboard", PESvgPartLoader::BreadboardView },
             { "Schematic",  PESvgPartLoader::SchematicView },
+            // The app's Parts Editor gives the icon its own tab; the tool must be able to open it too,
+            // otherwise an icon rendering report can only be described, never reproduced here.
+            { "Icon",       PESvgPartLoader::IconView },
         };
         for (auto & vd : views) {
             auto * a = new QAction(tr(vd.name), this);
@@ -272,12 +275,21 @@ public:
     void applyViewName(const QString & name) {
         PESvgPartLoader::View v = m_activeView;
         const QString n = name.toLower();
+        bool matched = true;
         if (n == "pcb") v = PESvgPartLoader::PcbView;
         else if (n == "breadboard") v = PESvgPartLoader::BreadboardView;
         else if (n == "schematic") v = PESvgPartLoader::SchematicView;
-        // NOTE: no "icon" branch -- PESvgPartLoader::View has no IconView, so the standalone tool cannot
-        // load the icon view at all (the main app can: PEMainWindow goes through ViewLayer::IconView, not
-        // this loader). "icon" therefore leaves the current view unchanged rather than pretending.
+        else if (n == "icon") v = PESvgPartLoader::IconView;
+        else matched = false;
+
+        // An unknown view name must say so. Silently keeping the current view is how this function made a
+        // capture of the PCB tab get labelled "icon" -- every measurement taken from it looked plausible
+        // and every one of them was the wrong view. Same for an unsupported name on the command line.
+        if (!matched) {
+            statusBar()->showMessage(tr("Unknown view '%1' -- keeping the %2 view open")
+                                         .arg(name, viewName(v)));
+            return;
+        }
 
         m_activeView = v;
         if (!m_currentFzp.isEmpty()) loadFzp(m_currentFzp, v);
@@ -360,6 +372,7 @@ private:
             case PESvgPartLoader::PcbView:        return QStringLiteral("PCB");
             case PESvgPartLoader::BreadboardView: return QStringLiteral("Breadboard");
             case PESvgPartLoader::SchematicView:  return QStringLiteral("Schematic");
+            case PESvgPartLoader::IconView:       return QStringLiteral("Icon");
         }
         return QStringLiteral("PCB");
     }

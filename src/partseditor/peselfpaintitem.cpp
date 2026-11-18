@@ -29,16 +29,34 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 
 // ---- style decode (the raw fill/stroke -> brush/pen logic PEGraphicsItem used, ItemBase-free) ----------
 
+// Resolve one presentation property the way SVG actually defines it: on the element, else inherited from
+// the nearest ancestor that declares it, else `fallback`.
+//
+// This matters because a rendered unit is frequently a CONTAINER whose children declare nothing -- the
+// part author puts stroke/fill on the layer group and lets the primitives inherit it, which is ordinary
+// SVG. Reading only the leaf's own attributes silently produced NoPen + NoBrush, so such art "loaded fine"
+// and drew literally nothing. Reading the leaf alone is what made a whole class of parts look blank rather
+// than broken, and it is invisible in a fixture where every primitive happens to be styled inline.
+static QString styleOf(const QDomElement & el, const QString & prop, const QString & fallback)
+{
+	for (QDomElement e = el; !e.isNull(); e = e.parentNode().toElement()) {
+		const QString v = e.attribute(prop);
+		if (!v.isEmpty()) return v;
+	}
+	return fallback;
+}
+
 static Qt::FillRule fillRuleOf(const QDomElement & el) {
-	const QString fr = el.attribute(QStringLiteral("fill-rule"));
+	const QString fr = styleOf(el, QStringLiteral("fill-rule"), QString());
 	if (fr.compare(QStringLiteral("evenodd"), Qt::CaseInsensitive) == 0) return Qt::OddEvenFill;
 	return Qt::WindingFill;
 }
 
 static void paintOne(QPainter * p, const QDomElement & el, const QPainterPath & path) {
-	const QString stroke = el.attribute(QStringLiteral("stroke"));
+	const QString stroke = styleOf(el, QStringLiteral("stroke"), QString());
 	bool sok = false;
-	const double swv = el.attribute(QStringLiteral("stroke-width")).toDouble(&sok);
+	// stroke-width inherits too; a width that never resolves stays hairline.
+	const double swv = styleOf(el, QStringLiteral("stroke-width"), QString()).toDouble(&sok);
 	QPen pen;
 	if (!stroke.isEmpty() && stroke.compare(QStringLiteral("none"), Qt::CaseInsensitive) != 0) {
 		pen.setColor(QColor(stroke));
@@ -46,7 +64,7 @@ static void paintOne(QPainter * p, const QDomElement & el, const QPainterPath & 
 	} else {
 		pen.setStyle(Qt::NoPen);
 	}
-	const QString fill = el.attribute(QStringLiteral("fill"));
+	const QString fill = styleOf(el, QStringLiteral("fill"), QString());
 	QBrush brush;
 	if (fill.isEmpty() || fill.compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0) {
 		brush.setStyle(Qt::NoBrush);

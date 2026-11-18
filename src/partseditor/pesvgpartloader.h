@@ -39,10 +39,16 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 class PESvgPartLoader
 {
 public:
+    // IconView is the part's icon, which is a real view with its own <iconView><layers image=...> in the
+    // fzp and its own tab in the app's Parts Editor. It was missing from this enum, and the view-tag
+    // selection below had no branch for it -- so an icon request silently fell through to schematicView
+    // and the app's Icon tab was rendering the SCHEMATIC's svg under an icon label. Any "icon is blank /
+    // icon is wrong" report was therefore untestable through this loader: it could not even ask for icon.
     enum View {
         PcbView,
         BreadboardView,
-        SchematicView
+        SchematicView,
+        IconView
     };
 
     struct Result {

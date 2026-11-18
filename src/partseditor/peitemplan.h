@@ -30,8 +30,17 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 // QGraphicsView/QSvgRenderer widget stack so it is headless-golden-testable (Qt Core/Xml only).
 namespace PEItemPlan {
 
+// Prefix marking a Planned::id as synthetic rather than a real element id in the document. A synthetic
+// unit is a container that was itemized so that art with no id of its own still gets painted (see plan()
+// rule 2). Ids are unique by construction, so this prefix cannot collide with a genuine one, and
+// anything that resolves a Planned::id back to an element for EDITING must skip synthetic ids -- they are
+// deliberately not addressable, because moving one would move art the user never selected.
+inline QString syntheticPrefix() { return QStringLiteral("\xC2\xA7synthetic\xC2\xA7"); }   // U+00A7 section signs
+inline bool isSyntheticId(const QString & id) { return id.startsWith(syntheticPrefix()); }
+
 // One entry in the planned itemization: an element id and whether it is an editable leaf (carries
-// data(0) -> selectable/movable) or an opaque group rendered whole (not selectable).
+// data(0) -> selectable/movable) or art rendered whole (not selectable). `id` is either a genuine
+// element id or a synthetic marker id (see syntheticPrefix).
 struct Planned {
 	QString id;
 	bool editable;
@@ -39,11 +48,22 @@ struct Planned {
 
 // Walk `root` once and return one Planned per disjoint subtree:
 //   1. editable leaf (id'd primitive with bounds) -> {id, true}   (selectable/movable leaf)
-//   2. group with NO editable graphic in subtree   -> {gid, false} (opaque art, renders whole, uneditable)
-//   3. group WITH editable descendants             -> recurse (its editable children become rule-1 entries)
-// Because a group is either rendered whole OR descended into (never both), each id appears at most once,
-// so no element is painted twice -- the sole-renderer no-duplication guarantee. `visibleLayers`, when
-// non-empty, restricts which top-level layer groups are considered (the fzp-declared layers for a view).
+//   2. anything else that carries drawable art      -> {id, false} (rendered whole, uneditable); if that
+//      container has no id of its own it is given a synthetic one so the art is still painted
+//   3. group with editable descendants and no id-less art -> recurse (its editable children become
+//      rule-1 entries, so an editable pad inside a copper group stays individually selectable)
+// Because a container is either rendered whole OR descended into (never both), each element is covered
+// exactly once -- the sole-renderer no-duplication guarantee.
+//
+// Rule 2 exists because an editable leaf's identity is its id, and a great deal of real library art has
+// no id at all. Itemizing only id'd leaves silently discarded it: on the reference resistor's schematic
+// view 9 of its 13 primitives (the whole zig-zag body, drawn as id-less <line>s) were dropped, leaving
+// just the two zero-sized terminal rects -- which is why that tab rendered empty while breadboard, whose
+// art happens to be id'd, looked fine. Art is never optional: it must render. The cost, taken on purpose,
+// is that id-less art is not individually selectable, because there is nothing to select it by.
+//
+// `visibleLayers`, when non-empty, restricts which top-level layer groups are considered (the
+// fzp-declared layers for a view).
 QVector<Planned> plan(const QDomElement & root, const QStringList & visibleLayers);
 
 } // namespace PEItemPlan

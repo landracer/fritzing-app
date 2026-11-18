@@ -533,13 +533,25 @@ void PEMainWindow::applyUnitsToAll(const QString & unit) {
 
 
 bool PEMainWindow::loadViewDocument(ViewLayer::ViewID viewID) {
+	// One diagnostic line per outcome. Every failure branch here has been the silent explanation for a
+	// blank view tab, and none of them logged anything -- a "schematic/icon is blank" report was
+	// undiagnosable without a rebuild per hypothesis. DebugDialog is the route that actually survives
+	// headlessly (qWarning goes nowhere in a sandbox), and -debug <file> / the default AppData debug.txt
+	// both capture it.
+	const char * viewName = ViewLayer::viewIDXmlName(viewID).toLatin1().constData();
 	QDomElement root = m_fzpDocument.documentElement();
 	QDomElement views = root.firstChildElement("views");
 	QDomElement view = views.firstChildElement(ViewLayer::viewIDXmlName(viewID));
-	if (view.isNull()) return false;
+	if (view.isNull()) {
+		DebugDialog::debug(QString("PE loadViewDocument: %1 -- no <%2> element in the fzp").arg(viewName).arg(viewName));
+		return false;
+	}
 	QDomElement layers = view.firstChildElement("layers");
 	QString shortPath = layers.attribute("image");
-	if (shortPath.isEmpty()) return false;
+	if (shortPath.isEmpty()) {
+		DebugDialog::debug(QString("PE loadViewDocument: %1 -- <layers> has no image attribute").arg(viewName));
+		return false;
+	}
 
 	QFileInfo fzpInfo(m_originalFzpPath);
 	QDir fzpDir = fzpInfo.absoluteDir();          // e.g. <partsroot>/core  (or .../user)
@@ -550,19 +562,25 @@ bool PEMainWindow::loadViewDocument(ViewLayer::ViewID viewID) {
 	QString canonicalViewPath = svgRoot.absoluteFilePath(shortPath);
 
 	QFile file(canonicalViewPath);
+	DebugDialog::debug(QString("PE loadViewDocument: %1 resolving '%2'").arg(viewName, canonicalViewPath));
 	if (!file.open(QIODevice::ReadOnly)) {
-		DebugDialog::debug(QString("Unable to open :%1").arg(canonicalViewPath));
+		DebugDialog::debug(QString("PE loadViewDocument: %1 FAILED to open %2").arg(viewName, canonicalViewPath));
 		return false;
 	}
 	QDomDocument::ParseResult result = viewDocument(viewID).setContent(&file);
 	file.close();
 	if (!result) {
-		DebugDialog::debug(QString("Unable to parse svg :%1").arg(canonicalViewPath));
+		DebugDialog::debug(QString("PE loadViewDocument: %1 FAILED to parse %2").arg(viewName, canonicalViewPath));
 		return false;
 	}
 
-	if (PESvgEditor * editor = editorFor(viewID))
-		editor->setDocument(viewDocument(viewID), ViewLayer::viewIDXmlName(viewID));
+	PESvgEditor * editor = editorFor(viewID);
+	if (!editor) {
+		DebugDialog::debug(QString("PE loadViewDocument: %1 parsed but has NO EDITOR TAB").arg(viewName));
+		return false;
+	}
+	editor->setDocument(viewDocument(viewID), ViewLayer::viewIDXmlName(viewID));
+	DebugDialog::debug(QString("PE loadViewDocument: %1 loaded ok").arg(viewName));
 	return true;
 }
 

@@ -246,9 +246,13 @@ PESvgPartLoader::Result PESvgPartLoader::loadPart(const QString & fzpPath, View 
     QDomElement viewsScope = module.firstChildElement("views");
     if (viewsScope.isNull()) viewsScope = module;
 
-    const char * viewTag = (view == PcbView) ? "pcbView"
-                         : (view == BreadboardView) ? "breadboardView"
-                         : "schematicView";
+    // Every View must be named explicitly. The previous chain had no IconView arm, so icon requests
+    // quietly loaded the schematic svg; a ternary fallback is exactly the wrong shape for a closed set
+    // where "none of the above" has no meaning.
+    const char * viewTag = (view == PcbView)         ? "pcbView"
+                         : (view == BreadboardView)  ? "breadboardView"
+                         : (view == SchematicView)   ? "schematicView"
+                         :                             "iconView";
 
     QDomElement viewElem = viewsScope.firstChildElement(QString::fromLatin1(viewTag));
 
