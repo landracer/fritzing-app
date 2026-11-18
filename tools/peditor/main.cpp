@@ -147,6 +147,25 @@ public:
             if (!m_currentFzp.isEmpty()) loadFzp(m_currentFzp, m_activeView);
         });
 
+        // --- R4: zoom. Without this the tool could only ever show the fitted view, which is
+        // exactly the state that made the grid look broken (a 10-mil lattice is ~2 screen px on a
+        // fitted PCB part) and made small views such as a schematic look unrendered. Wheel zooms at
+        // the cursor; these items are the no-cursor equivalent.
+        mView->addSeparator();
+        auto * zIn = mView->addAction(tr("Zoom &In"), this, [this] { zoomBy(1.25); });
+        zIn->setShortcut(QKeySequence::ZoomIn);
+        auto * zOut = mView->addAction(tr("Zoom &Out"), this, [this] { zoomBy(1.0 / 1.25); });
+        zOut->setShortcut(QKeySequence::ZoomOut);
+        auto * zFit = mView->addAction(tr("&Fit to Window"), this, [this] {
+            m_editor->fitToWindow();
+            updateZoomTitle();
+        });
+        zFit->setShortcut(QKeySequence(tr("Ctrl+0")));
+        mView->addAction(tr("Actual Size (100%)"), this, [this] {
+            m_editor->zoomActualSize();
+            updateZoomTitle();
+        });
+
         // --- Edit menu: undo / redo of element moves --------------------------------------
         auto * mEdit = menuBar()->addMenu(tr("&Edit"));
         m_undoAct = new QAction(tr("&Undo Move"), this);
@@ -232,6 +251,24 @@ public:
 
     // Switch the active view by name (pcb|breadboard|schematic) and reload the current part. Used by
     // the headless capture path (argv[2]) so each view's sole-render can be captured.
+    // Apply an absolute scale (the capture hook's PED_ZOOM), centred.
+    void applyZoom(qreal scale) {
+        m_editor->setZoom(scale, m_editor->sceneCentreForZoom());
+        updateZoomTitle();
+    }
+
+    void zoomBy(qreal factor) {
+        m_editor->zoomBy(factor, m_editor->sceneCentreForZoom());
+        updateZoomTitle();
+    }
+
+    // Show the scale in the title so a headless capture and a human see the same number, and so a
+    // zoomed capture is self-describing rather than a mystery screenshot.
+    void updateZoomTitle() {
+        setWindowTitle(QStringLiteral("%1  [%2%]").arg(m_titleBase)
+                           .arg(qRound(m_editor->zoom() * 100.0)));
+    }
+
     void applyViewName(const QString & name) {
         PESvgPartLoader::View v = m_activeView;
         const QString n = name.toLower();
@@ -395,6 +432,16 @@ int main(int argc, char ** argv) {
     // eyeballed and diffed too. It goes through the SAME handlePress/handleMove entry points the mouse
     // path uses -- it is not a drawing shortcut -- so what the PNG shows is the real snap state. Coordinates
     // are SCENE (svg user) units, which is what the controller speaks; the view's own transform maps them.
+    // PED_ZOOM applies a scale before the capture, so "does the grid appear once zoomed" is measurable
+    // headlessly instead of needing a hand on the mouse wheel.
+    {
+        bool ok = false;
+        const double z = qEnvironmentVariable("PED_ZOOM").toDouble(&ok);
+        if (ok && z > 0.0) {
+            win.applyZoom(z);
+        }
+    }
+
     const QString shot = qEnvironmentVariable("PED_SHOT");
     if (!shot.isEmpty()) {
         const QString drag = qEnvironmentVariable("PED_DRAG");

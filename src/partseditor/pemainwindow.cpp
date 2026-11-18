@@ -186,6 +186,40 @@ void PEMainWindow::initPeMenu()
 	QAction * closeAct = fileMenu->addAction(tr("&Close"), this, &QWidget::close);
 	closeAct->setShortcut(QKeySequence::Close);
 
+	QMenu * toolsMenu = menuBar()->addMenu(tr("&Tools"));
+	// One entry per kind the renderer can actually draw AND measure (see PESvgEditor::creatableKinds):
+	// every item creates art that is immediately selectable, movable, resizable, undoable and saved.
+	for (const QString & kind : PESvgEditor::creatableKinds()) {
+		toolsMenu->addAction(tr("New %1").arg(kind), this, [this, kind] { createInCurrentView(kind); });
+	}
+	toolsMenu->addSeparator();
+	QAction * delAct = toolsMenu->addAction(tr("&Delete selected"), this, [this] { deleteInCurrentView(); });
+	delAct->setShortcut(QKeySequence::Delete);
+	delAct->setEnabled(false);          // nothing is selected at launch
+	m_deleteAct = delAct;               // kept so a selection change can enable it (see wireEditorUnits)
+
+	QMenu * viewMenu = menuBar()->addMenu(tr("&View"));
+
+	QAction * zoomInAct = viewMenu->addAction(tr("Zoom &In"), this, [this] { zoomCurrentView(1.25); });
+	zoomInAct->setShortcut(QKeySequence::ZoomIn);
+	QAction * zoomOutAct = viewMenu->addAction(tr("Zoom &Out"), this, [this] { zoomCurrentView(1.0 / 1.25); });
+	zoomOutAct->setShortcut(QKeySequence::ZoomOut);
+
+	QAction * actualAct = viewMenu->addAction(tr("Actual Size (100%)"), this, [this] {
+		if (PESvgEditor * e = editorFor(m_currentViewId)) e->zoomActualSize();
+		updateZoomLabel();
+	});
+	QAction * fitAct = viewMenu->addAction(tr("&Fit to Window"), this, [this] {
+		if (PESvgEditor * e = editorFor(m_currentViewId)) e->fitToWindow();
+		updateZoomLabel();
+	});
+	fitAct->setShortcut(QKeySequence(tr("Ctrl+0")));
+
+	viewMenu->addSeparator();
+	m_zoomLabel = new QLabel(tr("zoom: --"), this);
+	m_zoomLabel->setObjectName(QStringLiteral("PEZoomLabel"));
+	menuBar()->setCornerWidget(m_zoomLabel, Qt::TopRightCorner);
+
 	QMenu * editMenu = menuBar()->addMenu(tr("&Edit"));
 
 	QAction * undoAct = editMenu->addAction(tr("&Undo"), this, [this] {
@@ -426,8 +460,61 @@ void PEMainWindow::wireEditorUnits(PESvgEditor * editor) {
 	connect(editor, &PESvgEditor::cursorMoved, this, [this](const QPointF &, const QString & formatted) {
 		if (m_readoutLabel) m_readoutLabel->setText(formatted);
 	});
+	// "Delete selected" means something only while something is selected, so drive it from the editor's
+	// own selection rather than guessing. It is the same signal the marquee is drawn from, so the menu can
+	// not disagree with what is on the canvas.
+	connect(editor, &PESvgEditor::elementSelected, this, [this](const QString & id) {
+		if (m_deleteAct) m_deleteAct->setEnabled(!id.isEmpty());
+	});
 
 	editor->setUnits(m_readoutUnits);
+}
+
+// ---- R4/R5 shell helpers -------------------------------------------------------
+
+void PEMainWindow::zoomCurrentView(qreal factor)
+{
+	PESvgEditor * editor = editorFor(m_currentViewId);
+	if (editor == nullptr) return;
+	// Zoom about the scene centre: the menu item has no cursor to anchor on, and the alternative
+	// (viewport centre) is what the user is already looking at. Wheel zoom still anchors at the pointer.
+	editor->zoomBy(factor, editor->sceneCentreForZoom());
+	updateZoomLabel();
+}
+
+void PEMainWindow::updateZoomLabel()
+{
+	if (m_zoomLabel == nullptr) return;
+	const PESvgEditor * editor = editorFor(m_currentViewId);
+	if (editor == nullptr) { m_zoomLabel->setText(tr("zoom: --")); return; }
+	m_zoomLabel->setText(tr("zoom: %1%").arg(qRound(editor->zoom() * 100.0)));
+}
+
+void PEMainWindow::createInCurrentView(const QString & kind)
+{
+	PESvgEditor * editor = editorFor(m_currentViewId);
+	if (editor == nullptr) return;
+	if (editor->createGraphic(kind, QRectF()).isEmpty()) {
+		// Say so. A create that silently does nothing is the failure mode this whole surface was built to
+		// remove -- the old parts editor's "Add graphic" was exactly a silent no-op.
+		statusBar()->showMessage(tr("Cannot add a %1: this view has no known layer group to add it to").arg(kind), 5000);
+		return;
+	}
+	statusBar()->showMessage(tr("Added %1").arg(kind), 3000);
+}
+
+void PEMainWindow::deleteInCurrentView()
+{
+	PESvgEditor * editor = editorFor(m_currentViewId);
+	if (editor == nullptr) return;
+	const QString id = editor->selectedId();
+	if (id.isEmpty()) return;
+	if (!editor->deleteGraphic(id)) {
+		statusBar()->showMessage(tr("Cannot delete %1: a whole layer group cannot be removed here").arg(id), 5000);
+		return;
+	}
+	if (m_readoutLabel) m_readoutLabel->setText(tr("no selection"));
+	if (m_deleteAct) m_deleteAct->setEnabled(false);
 }
 
 // Apply a unit choice app-wide: keep the selector in sync, push it into every editor (which persists the
@@ -489,6 +576,9 @@ void PEMainWindow::setCurrentViewId(ViewLayer::ViewID viewID) {
 		if (qobject_cast<PESvgEditor *>(w) && editorViewId(w) == viewID) {
 			tabs->setCurrentIndex(i);
 			if (PESvgEditor * editor = editorFor(viewID)) editor->fitToWindow();
+			// Each view has its own editor and therefore its own zoom, so the readout has to follow the
+			// tab or it shows the scale of the view you just left.
+			updateZoomLabel();
 			return;
 		}
 	}

@@ -3,6 +3,7 @@ CONFIG += c++17
 TARGET = peditor
 INCLUDEPATH += $$PWD/../../src/partseditor
 INCLUDEPATH += $$PWD/../../src/utils
+INCLUDEPATH += $$PWD/../../src
 SOURCES += main.cpp \
            $$PWD/../../src/partseditor/pesvgeditor.cpp \
            $$PWD/../../src/partseditor/pesvgpartloader.cpp \
@@ -13,6 +14,8 @@ SOURCES += main.cpp \
            $$PWD/../../src/partseditor/pepath.cpp \
            $$PWD/../../src/partseditor/peunits.cpp \
            $$PWD/../../src/partseditor/pealign.cpp \
+           $$PWD/../../src/partseditor/peviewlayermap.cpp \
+           $$PWD/../../src/viewlayer.cpp \
            $$PWD/../../src/svg/svgpathlexer.cpp \
            $$PWD/../../src/svg/svgpathgrammar.cpp \
            $$PWD/../../src/svg/svgpathparser.cpp \
@@ -21,6 +24,8 @@ SOURCES += main.cpp \
            $$PWD/../../src/utils/textmetrics.cpp \
            $$PWD/../../src/utils/misc.cpp
 HEADERS += $$PWD/../../src/partseditor/pesvgeditor.h \
+           $$PWD/../../src/partseditor/peviewlayermap.h \
+           $$PWD/../../src/viewlayer.h \
            $$PWD/../../src/partseditor/pesvgpartloader.h \
            $$PWD/../../src/partseditor/peprimitivegeom.h \
            $$PWD/../../src/partseditor/peitemplan.h \

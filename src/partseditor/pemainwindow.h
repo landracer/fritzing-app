@@ -24,6 +24,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QList>
 #include <QDomDocument>
 class QLabel;
+class QAction;
 class QComboBox;
 class QToolButton;
 
@@ -168,6 +169,12 @@ protected:
 	void initPeMenu();
 	void saveCurrentView();
 	void saveCurrentViewAs();
+	void zoomCurrentView(qreal factor);
+	void updateZoomLabel();
+	void createInCurrentView(const QString & kind);
+	void deleteInCurrentView();
+	QAction * m_deleteAct = nullptr;
+	QLabel * m_zoomLabel = nullptr;
 	// Connect a freshly created editor's selection/cursor readout to the shared status-bar readout, and
 	// seed it with the current unit.
 	void wireEditorUnits(PESvgEditor * editor);

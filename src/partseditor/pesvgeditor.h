@@ -53,6 +53,7 @@ class QVBoxLayout;
 // move to the DOM. A grip-drag PREVIEWS by live-writing the resized box into the DOM (resizeTo) so the shape
 // grows from the grabbed edge rather than sliding, and commits on release. A <path> is edited via its decoded
 // anchors. Undo/redo replays move deltas and resize from/to boxes exactly.
+class PESvgEditorView;   // the QGraphicsView subclass in the .cpp; typed member below needs the name
 class PESvgEditor : public QWidget
 {
 	Q_OBJECT
@@ -62,8 +63,60 @@ public:
 	~PESvgEditor() override;
 
 	void setDocument(const QDomDocument & doc, const QString & svgLabel);
+	// The svgLabel setDocument was given is ViewLayer::viewIDXmlName() of the view this editor shows, so
+	// the editor can name its own view without the shell having to say so twice (it is UnknownView for a
+	// bare openSvg() load, which has no part-view semantics at all).
+	int viewID() const;   // a ViewLayer::ViewID, kept as int to avoid pulling viewlayer.h into this header
 	void setVisibleLayers(const QStringList & layerGroupIds);
 	void fitToWindow();
+	// The scene point a shell should zoom about when it has no cursor to use (a menu item, a slider).
+	QPointF sceneCentreForZoom() const;
+	// The id currently selected ("" when nothing is), so a shell can enable "Delete"/"Rename" honestly.
+	QString selectedId() const { return m_selectedId; }
+
+	// ---- R4: zoom ----------------------------------------------------------------
+	// There used to be no zoom at all: fitToWindow() was the only transform, and it fits the ART. Part
+	// svgs differ enormously in user-unit size (a resistor's breadboard view is 43 units wide, its
+	// schematic 10.4, its pcb 475), so one fitted view was ~45x larger than another. That made a real
+	// metric grid either invisible (a 10-mil lattice is 4 screen px on the schematic, 9.7 on the
+	// breadboard, 0.2 on nothing-at-all) and made small views read as "the svg did not load" when they
+	// had loaded and were simply a few pixels across.
+	//
+	// Zoom is therefore the prerequisite for the grid being usable, not a convenience.
+	//
+	// The scale is kept as an explicit member rather than read back off the view transform, so it is
+	// well defined before the widget is ever shown (a not-yet-shown view has an identity transform, and
+	// "what zoom am I at" must not depend on whether a paint has happened yet).
+	qreal zoom() const { return m_zoom; }
+	// Scale about `pivot` (a scene point that stays put, i.e. the cursor for wheel zoom, the viewport
+	// centre for the slider). Clamped to [kZoomMin, kZoomMax]; returns the scale actually applied, which
+	// the caller can use to drive a slider that must not drift past the clamp.
+	qreal setZoom(qreal scale, const QPointF & pivotScenePt);
+	// Multiply the current scale, about a scene pivot (wheel-step semantics).
+	qreal zoomBy(qreal factor, const QPointF & pivotScenePt);
+	// Reset the view to 1 user unit == 1 device pixel, centred on the scene.
+	void zoomActualSize();
+	// True only once the view has actually fitted AND has since been zoomed away from that fit, so a
+	// shell knows "Fit to Window" would change something. False before any fit has ever happened.
+	bool zoomedFromFit() const { return m_fitState < 0; }
+	// True while the view still shows the scale fitToWindow() chose.
+	bool atFitZoom() const { return m_fitState == 1; }
+	// The applied limits and the view's real transform scale, exposed so a shell's zoom slider can be
+	// clamped identically and so the readout can show what the view is ACTUALLY at (which is the only
+	// version of the truth worth displaying once fitInView has chosen a scale of its own).
+	static qreal minZoom();
+	static qreal maxZoom();
+	qreal viewTransformScale() const;
+	// Where a scene point currently lands in viewport pixels -- what the user sees, and therefore what a
+	// "the pivot stayed put" guarantee has to be measured in.
+	QPointF viewMapFromScene(const QPointF & scenePt) const;
+	// Diagnostics for the fit path: whether the viewport is real yet is the whole difference between
+	// "fitted" and "silently skipped", so a failure has to be reportable rather than inferred.
+	int viewportW() const;
+	int viewportH() const;
+	qreal sceneW() const;
+	qreal sceneH() const;
+
 
 	// ---- R2: measurement / units -------------------------------------------------
 	// The unit the readout (selection bounds + cursor position) is expressed in. Every editor starts
@@ -105,6 +158,27 @@ public:
 	bool canUndo() const;
 	bool canRedo() const;
 
+	// ---- R5: create tools --------------------------------------------------------
+	// Append a new primitive of `kind` ("rect", "circle", "ellipse", "line", "polyline", "polygon",
+	// "path", "text") to the view's svg, sized and placed in svg user units, and return the id given to
+	// it ("" when the kind is not one of those or the document has no root to write into). The element is
+	// created inside the part's own layer group -- never as a bare sibling of it -- because PEItemPlan
+	// filters top-level groups by the view's declared layers, so art outside a known layer group is
+	// filtered out of the render and of the saved file's layer structure.
+	//
+	// Like every other edit here this is a DOM write, so the document stays the single source of truth,
+	// the create is undoable, and a save persists it.
+	QString createGraphic(const QString & kind, const QRectF & boxPx);
+	// The default box a new graphic gets when the shell has no better idea: centred on the current view
+	// (or the scene), a size that stays a sane fraction of the part, and snapped to the grid when one is
+	// on so a new shape lands on the lattice like everything else.
+	QRectF defaultCreateBox() const;
+	// Delete the element with `id` from the DOM (undoable, and the scene is rebuilt so it disappears).
+	// Refuses to delete a top-level layer group, which would silently take the whole layer with it.
+	bool deleteGraphic(const QString & id);
+	// The kinds the create menu offers, in display order.
+	static QStringList creatableKinds();
+
 	const QDomDocument & document() const { return m_doc; }
 	QString currentFilepath() const { return m_filepath; }
 	void setFilepath(const QString & path) { m_filepath = path; }
@@ -140,6 +214,9 @@ Q_SIGNALS:
 	void snapGuidesChanged(const QVector<PEAlign::Guide> & guides);
 
 protected:
+	// R4: the first-fit deferral (see the .cpp) -- a document is usually loaded before the widget is
+	// shown, so the fit has to be honoured on the first resize OR show that finds a real viewport.
+	void showEvent(QShowEvent * event) override;
 	void rebuildScene();
 	void resizeEvent(QResizeEvent * event) override;
 
@@ -193,9 +270,14 @@ private:
 
 	// One undoable edit. The tag picks which fields apply: Move stores a translation delta (undo = -delta);
 	// Resize stores the box before (undo) and after (redo); Anchor stores which segment moved and its anchor
-	// before (undo) and after (redo). Replay/undo just apply the stored before/after.
+	// before (undo) and after (redo); Create and Delete store the element itself (see below).
+	// Replay/undo just apply the stored before/after.
 	struct UndoEntry {
-		enum class Kind { Move, Resize, Anchor };
+		// Create and Delete are NOT replayable by id lookup, because after a delete the element is not in
+		// the document to find, and after a create an undo has to REMOVE it. So they carry the element
+		// (a shallow clone plus its recorded parent index) and reverse themselves by re-inserting or
+		// removing that clone. Id-based kinds leave `element` null and are unaffected.
+		enum class Kind { Move, Resize, Anchor, Create, Delete };
 		Kind kind = Kind::Move;
 		QString id;
 		QPointF delta;              // Move (applied forward on redo, negated on undo)
@@ -203,6 +285,14 @@ private:
 		int     segmentIndex = -1;  // Anchor
 		QPointF anchorFrom;         // Anchor (restore on undo)
 		QPointF anchorTo;           // Anchor (apply on redo)
+		QDomElement element;        // Create / Delete: the element being added or taken away
+		int     parentIndex = -1;   // Create / Delete: its position among the parent's element children
+		// The parent the element lived in, tracked weakly. It MUST be the live node: the DOM shares one
+		// node tree across m_doc and the rebuild copy, so a node reached through either handle still
+		// identifies the right group -- whereas re-deriving "the layer group" from the layer map during
+		// undo can only guess, and would happily restore a deleted graphic into a DIFFERENT group,
+		// silently reordering the part.
+		QDomElement parent;
 	};
 
 	// Push an edit onto the undo stack (dropping any redo tail) and signal dirty/undo-redo changed.
@@ -210,8 +300,18 @@ private:
 
 	bool m_needInitialFit = false;
 
+	// R4: the explicit view scale and whether it still is the fitted one. m_zoom is authoritative; the
+	// QGraphicsView transform is derived from it.
+	qreal m_zoom = 1.0;
+	// Whether the view is showing the fitted scale. Starts FALSE: "at fit" is a fact that only
+	// fitToWindow() can establish, and a fresh editor has not fitted anything. Defaulting it to true
+	// would let zoomedFromFit() report "you are at fit" for a view that never fitted, and would make the
+	// fit->zoomed transition unassertable (the flag would already be true before the first zoom).
+	int m_fitState = 0;
+            // 0 = never fitted, 1 = at fit, -1 = zoomed away from fit
+
 	QGraphicsScene * m_scene = nullptr;
-	QGraphicsView * m_view = nullptr;
+	PESvgEditorView * m_view = nullptr;   // declared before use; see the class at the top of the .cpp
 	QGraphicsRectItem * m_selection = nullptr;   // dashed marquee
 	QVector<QGraphicsRectItem *> m_handles;        // the visible grip/node squares (zoom-independent)
 	QLabel * m_svgLabel = nullptr;

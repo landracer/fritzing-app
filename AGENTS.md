@@ -71,10 +71,24 @@ State-of-record at the time of writing:
   px of real spacing instead, and `editor_gridPaintsWhenReadableAndStaysSilentWhenNot` pins both halves.
   The PE window also now has a File/Edit menu (Save / Save As / Close / Undo / Redo) -- it previously had no
   menu bar and no context menu at all, leaving those slots unreachable.
-  Remaining roadmap slices: **R4** zoom (wheel-at-cursor + slider) -- confirmed still absent: there is no
-  `wheelEvent` and no zoom control, only `fitToWindow()`, which is why small views such as a schematic
-  (`viewBox` ~10 units wide) look blank at fit-zoom rather than being unrendered; **R5** create/toolbox (add
-  rect/circle/ellipse/line/path/text + pull existing library shapes/footprints/parts); **R6** Metadata/Icon
+  **R4** zoom is DONE: `PESvgEditor::setZoom/zoomBy/zoomActualSize` plus a cursor-anchored `wheelEvent` and
+  View-menu Zoom In/Out/Fit/100% in both shells, with the scale kept as an explicit member (`zoom()`) because
+  `fitInView` picks its own factor and the view has an identity transform before first show. **R5** create/
+  delete is DONE for the kinds the renderer can draw AND `PEPrimGeom` can measure (rect, circle, ellipse,
+  line, polyline, polygon -- deliberately NOT path/text, which cannot yet be moved or resized, so offering
+  them would create unselectable art); new art is routed through `PEViewLayerMap::resolveParent` into the
+  part's layer group, never appended at the `<svg>` root.
+  Measured on a real part at a 10-mil grid (painted px vs the same view with the grid off): pcb 0 at fit ->
+  66k at 2x -> 478k at 8x, i.e. zoom is what makes a metric grid usable on a large view; breadboard and
+  schematic already paint at fit and drop out when you zoom past the art. That asymmetry is the whole point:
+  the same metric pitch is ~2 screen px on a 475-unit pcb viewBox and ~38 on a 10-unit schematic one.
+  Also fixed here, because it was the actual cause of "changing the grid size doesn't refresh unless you
+  change tab and come back": `setGridPx()` never repainted, so the cached background was reused. A change
+  to the pitch or the zoom now calls `viewport()->update()`.
+  **R5 remaining:** library-at-hand browser, SVG import, create-from-blank (all existed in the deleted
+  `PEToolView`/`PESvgImport`/`PEBlankPart` cluster -- 4,912 lines removed in Slice E -- and have NOT been
+  rebuilt on the new renderer, so "where are our tools?" is correct: there is nothing there yet beyond
+  create/delete primitives). **R6** Metadata/Icon
   blank + Schematic-not-showing (root cause: the no-palette-item fallback
   `retrieveModelPart("generic_ic_dip_8_300mil")` names a moduleId that **does not exist** in the bundled tree → blank
   default launch). Note separately that `PESvgPartLoader::View` has **no `IconView`**, so the standalone
@@ -224,7 +238,30 @@ make -j"$(nproc)"
   (a) an A/B diff against the same scene rendered with the feature off (what `test_pesvgeditor`'s grid test
   does), or (b) a non-uniform-colour count (`a.std(axis=2) > 8`). An A/B diff is strictly better: artwork,
   chrome and fit-zoom cancel out, so any remaining difference can only be the thing under test.
-- **`make <suite-name>` is not a target in the `auto.pro` aggregate build; `make sub-<suite-name>` is.**
+- **A mutation test that "survives" may be testing a stale binary.** Two of mine survived, and one of them
+  was wrong: the source edit had been reverted by a restore step while the previously-built test binary was
+  still on disk, so I nearly concluded a load-bearing guard was dead code and deleted it. Before believing
+  a surviving mutant, (a) confirm the edit is still in the file, (b) confirm `make` actually relinked (check
+  the binary's mtime against `date`), and (c) re-run. A mutant that fails is proof; a mutant that survives
+  an unverified build is nothing. Corollary: keep a `cp` backup per mutation and restore *before* rebuilding,
+  never after measuring.
+- **`QGraphicsView` has no `invalidateSceneGraphCache()` in Qt 6.** To make `drawBackground()` re-run after a
+  preference change (grid pitch, zoom), call `viewport()->update()`. The background is re-read from the model
+  each paint, so nothing needs tearing down; an invented cache-invalidation API is a compile error, not a
+  silent no-op, so this one fails loudly.
+- **`QDomNode`/`QDomElement` comparison and const-ness are both traps.** `el.parentNode() == root` (a
+  `QDomNode` against a `QDomElement`) does not express "is a direct child of the root" -- it reads false for
+  every element, so a guard written that way silently never fires. Walk the root's own children and compare
+  elements instead. Separately, `appendChild` is non-const: a `const QDomElement` parent will not compile,
+  and QDomElement's const-ness is a value-type convenience, not a promise about the document.
+- **An element stored for undo must be removed BY ID, not by its captured handle.** An undo entry is replayed
+  on every step the user takes, and a redo that re-inserts a clone leaves a *different* node carrying the
+  same unique id; removing the captured handle then misses that clone and duplicates the graphic into the
+  saved file (my first version produced 3 copies after two undo cycles). Ids are unique by construction, so
+  the id is the only identity that survives the whole cycle. `rebuildScene()` does NOT copy the document --
+  it walks `m_doc`'s live tree and `PETransform::flatten()` bakes transforms into those nodes -- which makes
+  the handle *look* safe, right up until a clone is involved.
+
   The meta-Makefile generates `sub-<name>`, `sub-<name>-make_first` and `sub-<name>-qmake_all` per
   subproject -- `make test_pesvgeditor` dies with `No rule to make target`, and there is no
   `<builddir>/test_<name>/` directory to `cd` into until that `sub-` rule has run its own qmake step. To

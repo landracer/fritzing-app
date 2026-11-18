@@ -8,11 +8,14 @@
 #include "peselfpaintitem.h"
 #include "peunits.h"
 #include "pealign.h"
+#include "peviewlayermap.h"
+#include "../viewlayer.h"
 #include "../utils/textutils.h"
 
 #include <QGraphicsScene>
 #include <QGraphicsView>
 #include <QPainter>
+#include <QWheelEvent>
 #include <cmath>
 #include <QGraphicsRectItem>
 #include <QGraphicsLineItem>
@@ -28,6 +31,13 @@
 // On-screen size (pixels) of a selection grip / node mark square. Zoom-independent: divided by the view
 // scale when placed in scene coords, so it stays this many device px regardless of zoom and is always grabbable.
 static constexpr qreal kGripPx = 7.0;
+
+// R4: zoom limits and the per-notch multiplier. The floor keeps a huge pcb view from zooming to
+// sub-pixel mush; the ceiling (400x) is far past any real editing need while still bounding the scene
+// coordinates the grid painter has to iterate, so a zoom cannot be used to wedge the UI.
+static constexpr qreal kZoomMin = 0.02;
+static constexpr qreal kZoomMax = 400.0;
+static constexpr double kZoomStep = 1.25;
 
 // R3: how close (in SCREEN pixels, not scene units) a drag has to come to a neighbour's edge/center before
 // it snaps. Expressed on screen and divided by the view scale, so the grab zone feels the same size at every
@@ -49,6 +59,21 @@ class PESvgEditorView : public QGraphicsView
 public:
 	explicit PESvgEditorView(QGraphicsScene * scene, PESvgEditor * editor)
 		: QGraphicsView(scene), m_editor(editor) {}
+
+	// R4: wheel zoom, anchored at the cursor. Qt's default wheel behaviour is to scroll, which is what
+	// the view used to do because there was no zoom at all; with a real zoom the pointer is the only
+	// sensible anchor, since zooming to the viewport centre throws away wherever you were working.
+	// Ctrl+wheel is the accelerator users already have in their hands from every other canvas.
+	void wheelEvent(QWheelEvent * ev) override
+	{
+		// One step == one notch of the wheel, in either direction, so trackpads that report smaller
+		// deltas get a proportionally smaller step instead of a jarring full jump.
+		const double steps = double(ev->angleDelta().y()) / 120.0;
+		if (qFuzzyIsNull(steps)) { QGraphicsView::wheelEvent(ev); return; }
+		const double factor = std::pow(kZoomStep, steps);
+		m_editor->zoomBy(factor, mapToScene(ev->position().toPoint()));
+		ev->accept();
+	}
 
 protected:
 	void mousePressEvent(QMouseEvent * ev) override {
@@ -166,6 +191,10 @@ void PESvgEditor::setDocument(const QDomDocument & doc, const QString & svgLabel
 	m_dirty = false;
 	emit dirtyChanged(false);
 	emit undoRedoChanged();
+	// A brand-new document is the one time a rebuild must fit: nothing has been shown yet, so there is no
+	// user zoom to preserve. rebuildScene() deliberately does not fit on its own any more (see there), so
+	// this is the only path that arms it, and an ordinary edit can never reset the zoom.
+	m_needInitialFit = true;
 	rebuildScene();
 }
 
@@ -268,6 +297,13 @@ void PESvgEditor::setGridPx(qreal px)
 	// them against the new pitch.
 	m_snapGuides.clear();
 	clearSnapState();
+	// Repaint now. The view caches its background, so without this a change to the pitch is not visible
+	// until something else forces the background to be redrawn -- which in practice meant the grid only
+	// updated when you switched tab and came back. That was reported as "changing the grid size after
+	// already changing it doesn't refresh", and it is exactly what this line fixes.
+	// viewport()->update() is the whole job: drawBackground() is re-invoked over the exposed region, and
+	// it re-reads gridPx() itself, so no scene graph cache has to be torn down.
+	if (m_view != nullptr) m_view->viewport()->update();
 }
 
 // Draw (or clear) the guide lines for the current drag's snap. Cosmetic pen -> one device pixel wide at
@@ -367,6 +403,7 @@ void PESvgEditor::rebuildScene()
 	m_guideItems.clear();             // R3: same reason for the guide lines.
 
 	if (m_doc.isNull()) {
+		m_needInitialFit = true;   // nothing fitted yet; the first real document must fit
 		return;
 	}
 
@@ -388,8 +425,13 @@ void PESvgEditor::rebuildScene()
 	}
 
 	m_scene->setSceneRect(m_scene->itemsBoundingRect().adjusted(-8, -8, 8, 8));
-	m_needInitialFit = true;
-	if (m_view->viewport()->width() > 1 && m_view->viewport()->height() > 1) {
+	// Re-fit ONLY when we have never fitted. Refitting on every rebuild was a real bug in two ways: it
+	// reset the zoom to fit on every single edit (so creating a shape, or moving one, threw the view back
+	// to fit -- and undo of a create, which rebuilds, un-did the user's zoom too), and it made the editor
+	// unusable at any zoom other than fit, which is the whole point of R4.
+	//
+	// An explicit fitToWindow() (tab switch, View menu, Ctrl+0) still refits; a mere edit never does.
+	if (m_needInitialFit && m_view->viewport()->width() > 1 && m_view->viewport()->height() > 1) {
 		fitToWindow();
 	}
 	// Re-assert selection outline if the selected id still resolves (survives a redo-driven reload).
@@ -534,11 +576,329 @@ void PESvgEditor::fitToWindow()
 	if (m_scene->sceneRect().isEmpty()) return;
 	m_view->fitInView(m_scene->sceneRect(), Qt::KeepAspectRatio);
 	m_needInitialFit = false;
+	// Record the scale fitInView just chose so zoom() reports the truth and so "back to fit" can be
+	// offered again after the user zooms away. fitInView picks the scale itself, so it has to be read
+	// back rather than assumed -- and a viewport that has not been laid out yet reports an identity
+	// transform, which must not be stored as though it were a real fit.
+	const qreal fitted = m_view->transform().m11();
+	if (fitted > 0.0 && std::isfinite(fitted)) m_zoom = fitted;
+	// The one place the "still at fit" fact is established, so the flag is a recorded fact rather than a
+	// guess: setZoom() is the only thing that changes the scale otherwise, and it clears the flag.
+	// Re-fitting after the user has zoomed away therefore re-enters the fitted state correctly, which is
+	// what makes "Fit to Window" a meaningful menu item rather than a toggle of an unknown.
+	m_fitState = 1;
+	// A fit consumes the deferred first-fit intent: without this, a later show or resize of an already
+	// fitted editor would fit again and silently throw the user's zoom away.
+	m_needInitialFit = false;
+}
+
+// ---- R5: create / delete tools ----------------------------------------------------
+
+QStringList PESvgEditor::creatableKinds()
+{
+	// The kinds the self-paint renderer can actually draw AND that PEPrimGeom can measure, so a created
+	// shape is immediately selectable, movable and resizable. <path> and <text> are deliberately left out
+	// for now: a path's anchors only decode once it has real segment data (creating an empty one gives an
+	// element that is planned as non-editable and shows a blank), and <text> has no localBounds at all, so
+	// it could not be moved or resized. Offering tools that create uneditable art would be worse than not
+	// offering them, so the list is exactly what works.
+	return { QStringLiteral("rect"), QStringLiteral("circle"), QStringLiteral("ellipse"),
+	         QStringLiteral("line"), QStringLiteral("polyline"), QStringLiteral("polygon") };
+}
+
+int PESvgEditor::viewID() const
+{
+	return int(ViewLayer::idFromXmlName(m_label));
+}
+
+// The group a new graphic belongs in. Routed through PEViewLayerMap so the shape lands inside the part's
+// layer group: PEItemPlan filters top-level groups by the view's declared layers, so art appended at the
+// <svg> root is invisible in the editor AND lands outside the layer structure in the saved file. The
+// pre-existing comment on the old addPrimitive() recorded exactly that corruption.
+static QDomElement createParentFor(PESvgEditor * editor, const QDomElement & root)
+{
+	PEViewLayerMap map;
+	map.inspect(root);
+	QDomElement parent = map.resolveParent(root, ViewLayer::ViewID(editor->viewID()));
+	if (parent.isNull() && map.resolveParent(root, ViewLayer::UnknownView).isNull()) {
+		// Unknown layer structure and no copper pair: fall back to the single top-level group the vast
+		// majority of view svgs have (e.g. <g id="schematic">), which is still inside the part rather
+		// than beside it.
+		for (QDomElement c = root.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+			if (PEPrimGeom::kindFor(c) == PEPrimGeom::Kind::Group) return c;
+		}
+	}
+	return parent;
+}
+
+// Position `i` among the element children of `parent` (insertBefore semantics take an element anchor).
+static int elementChildIndex(const QDomElement & parent, const QDomElement & child)
+{
+	int i = 0;
+	for (QDomElement c = parent.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+		if (c == child) return i;
+		++i;
+	}
+	return -1;
+}
+
+static void insertElementAt(QDomElement parent, QDomElement el, int index)
+{
+	if (index < 0) { parent.appendChild(el); return; }
+	int i = 0;
+	for (QDomElement c = parent.firstChildElement(); !c.isNull(); c = c.nextSiblingElement(), ++i) {
+		if (i == index) { parent.insertBefore(el, c); return; }
+	}
+	parent.appendChild(el);
+}
+
+QRectF PESvgEditor::defaultCreateBox() const
+{
+	QRectF base = m_scene->sceneRect();
+	if (base.isEmpty()) base = QRectF(0, 0, 100, 100);
+
+	// A tenth of the part's shorter side, so a new shape is visible on a 10-unit schematic and a
+	// 475-unit pcb alike instead of being invisible on one or filling the other.
+	const qreal side = qMax(1.0, qMin(base.width(), base.height()) / 10.0);
+	QRectF box(base.center().x() - side / 2.0, base.center().y() - side / 2.0, side, side);
+
+	// Land it on the grid when one is on, so a created shape aligns with the lattice like a moved one.
+	if (m_gridPx > 0.0 && std::isfinite(m_gridPx)) {
+		const qreal nx = std::round(box.left() / m_gridPx) * m_gridPx;
+		const qreal ny = std::round(box.top() / m_gridPx) * m_gridPx;
+		box.moveTo(nx, ny);
+	}
+	return box;
+}
+
+QString PESvgEditor::createGraphic(const QString & kind, const QRectF & boxPx)
+{
+	if (m_doc.isNull()) return QString();
+	const QDomElement root = m_doc.documentElement();
+	if (root.isNull()) return QString();
+	if (!creatableKinds().contains(kind)) return QString();
+
+	// Deliberately NOT const: QDomNode::appendChild is a non-const member, and this is the node we
+	// mutate. QDomElement's const-ness is a value-type convenience, not a promise about the document.
+	QDomElement parent = createParentFor(this, root);
+	if (parent.isNull()) return QString();   // nowhere sane to put it; refuse rather than corrupt
+
+	QRectF b = boxPx;
+	if (b.isEmpty()) b = defaultCreateBox();
+
+	QDomElement el = m_doc.createElement(kind);
+
+	// Author it in the part's own units and give it a visible stroke: a shape with no paint would be
+	// created invisibly, and "I pressed Rectangle and nothing happened" is the exact complaint this
+	// slice exists to close. Colour is intentionally a plain default, not a per-layer recolour -- the
+	// raw file is the source of truth and the library already authors layer colours.
+	const qreal w = b.width(), h = b.height();
+	if (kind == QLatin1String("rect")) {
+		el.setAttribute(QStringLiteral("x"), b.left());
+		el.setAttribute(QStringLiteral("y"), b.top());
+		el.setAttribute(QStringLiteral("width"), w);
+		el.setAttribute(QStringLiteral("height"), h);
+		el.setAttribute(QStringLiteral("fill"), QStringLiteral("none"));
+		el.setAttribute(QStringLiteral("stroke"), QStringLiteral("#000000"));
+		el.setAttribute(QStringLiteral("stroke-width"), QStringLiteral("0.1"));
+	}
+	else if (kind == QLatin1String("circle")) {
+		el.setAttribute(QStringLiteral("cx"), b.center().x());
+		el.setAttribute(QStringLiteral("cy"), b.center().y());
+		el.setAttribute(QStringLiteral("r"), qMax(w, h) / 2.0);
+		el.setAttribute(QStringLiteral("fill"), QStringLiteral("none"));
+		el.setAttribute(QStringLiteral("stroke"), QStringLiteral("#000000"));
+		el.setAttribute(QStringLiteral("stroke-width"), QStringLiteral("0.1"));
+	}
+	else if (kind == QLatin1String("ellipse")) {
+		el.setAttribute(QStringLiteral("cx"), b.center().x());
+		el.setAttribute(QStringLiteral("cy"), b.center().y());
+		el.setAttribute(QStringLiteral("rx"), w / 2.0);
+		el.setAttribute(QStringLiteral("ry"), h / 2.0);
+		el.setAttribute(QStringLiteral("fill"), QStringLiteral("none"));
+		el.setAttribute(QStringLiteral("stroke"), QStringLiteral("#000000"));
+		el.setAttribute(QStringLiteral("stroke-width"), QStringLiteral("0.1"));
+	}
+	else if (kind == QLatin1String("line")) {
+		el.setAttribute(QStringLiteral("x1"), b.left());
+		el.setAttribute(QStringLiteral("y1"), b.top());
+		el.setAttribute(QStringLiteral("x2"), b.right());
+		el.setAttribute(QStringLiteral("y2"), b.bottom());
+		el.setAttribute(QStringLiteral("stroke"), QStringLiteral("#000000"));
+		el.setAttribute(QStringLiteral("stroke-width"), QStringLiteral("0.1"));
+	}
+	else if (kind == QLatin1String("polyline") || kind == QLatin1String("polygon")) {
+		// A box-shaped point list, so the created element has real, resizable geometry rather than the
+		// single degenerate point an empty points="" would give (which renders as nothing).
+		const QString pts = QStringLiteral("%1,%2 %3,%4 %5,%6 %7,%8")
+		                        .arg(b.left()).arg(b.top())
+		                        .arg(b.right()).arg(b.top())
+		                        .arg(b.right()).arg(b.bottom())
+		                        .arg(b.left()).arg(b.bottom());
+		el.setAttribute(QStringLiteral("points"), pts);
+		el.setAttribute(QStringLiteral("fill"), QStringLiteral("none"));
+		el.setAttribute(QStringLiteral("stroke"), QStringLiteral("#000000"));
+		el.setAttribute(QStringLiteral("stroke-width"), QStringLiteral("0.1"));
+	}
+	else {
+		return QString();
+	}
+
+	// A unique id, because PEItemPlan only emits an element as an editable item when it has one: an
+	// id-less shape would be painted but unselectable, i.e. unmovable and undeletable through the UI.
+	int n = 1;
+	QString id;
+	do {
+		id = QStringLiteral("graphic_%1_%2").arg(kind).arg(n++);
+	} while (!PEPrimGeom::findById(root, id).isNull());
+	el.setAttribute(QStringLiteral("id"), id);
+
+	parent.appendChild(el);
+	const QDomElement inserted = el;   // appendChild reparents in place; `el` IS the live node
+
+	UndoEntry e;
+	e.kind = UndoEntry::Kind::Create;
+	e.id = id;
+	e.element = inserted;
+	e.parent = parent;
+	e.parentIndex = elementChildIndex(parent, inserted);
+	pushUndo(e);
+
+	m_selectedId = id;
+	rebuildScene();
+	updateSelectionVisual();
+	return id;
+}
+
+bool PESvgEditor::deleteGraphic(const QString & id)
+{
+	if (id.isEmpty() || m_doc.isNull()) return false;
+	const QDomElement root = m_doc.documentElement();
+	QDomElement el = PEPrimGeom::findById(root, id);
+	if (el.isNull()) return false;
+
+	// Refuse to delete a top-level layer group: that would silently remove every graphic on the layer,
+	// which is not what "delete the selected shape" means and is not recoverable by save.
+	//
+	// Tested by identity of the node inside the document, not by comparing a QDomNode wrapper with a
+	// QDomElement one: QDomElement inherits QDomNode's operator==, and comparing across the two types
+	// does not express "this element is a direct child of <svg>", so a comparison like that reads false
+	// for every element and the guard silently never fires. Walking the root's own children is exact.
+	if (el.hasAttribute(QStringLiteral("id"))) {
+		for (QDomElement c = root.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+			if (c == el) return false;      // a direct child of <svg> == a layer group
+		}
+	} else {
+		return false;                        // an id-less group is not a selectable shape either
+	}
+
+	// Record the clone and its slot BEFORE removing, so undo can put it back exactly where it was --
+	// layer order is significant in these files (copper before silkscreen), so "append at the end" would
+	// not be a faithful undo.
+	UndoEntry e;
+	e.kind = UndoEntry::Kind::Delete;
+	e.id = id;
+	e.element = el.cloneNode().toElement();
+	e.parent = el.parentNode().toElement();
+	e.parentIndex = elementChildIndex(el.parentNode().toElement(), el);
+
+	QDomNode parent = el.parentNode();
+	parent.removeChild(el);
+
+	pushUndo(e);
+	if (m_selectedId == id) m_selectedId.clear();
+	rebuildScene();
+	return true;
+}
+
+// ---- R4: zoom -------------------------------------------------------------------
+
+// Apply `scale` keeping the scene point `pivot` pinned to the same viewport pixel.
+//
+// The pin has to be expressed in viewport coordinates before and after the transform change, because
+// scale() multiplies the existing matrix about the origin and would otherwise slide the pivot away.
+// Re-deriving the pivot from the *current* transform each time (rather than composing increments) also
+// means the accumulated scale cannot drift from the matrix it is supposed to describe.
+qreal PESvgEditor::setZoom(qreal scale, const QPointF & pivotScenePt)
+{
+	if (!std::isfinite(scale)) return m_zoom;
+	const qreal want = qBound(kZoomMin, scale, kZoomMax);
+
+	// A view with no layout yet has no meaningful viewport to pin against; remember the intent and let
+	// the first resize apply it, rather than computing a transform about a 0x0 viewport.
+	if (m_view == nullptr || m_view->viewport()->width() <= 1 || m_view->viewport()->height() <= 1) {
+		m_zoom = want;
+		return m_zoom;
+	}
+
+	const QPointF vp = m_view->mapFromScene(pivotScenePt);
+	m_view->setTransform(QTransform().scale(want, want));
+	m_view->centerOn(pivotScenePt);
+	// centerOn put the pivot at the viewport centre; shift so it lands back where it was.
+	m_view->translate(m_view->viewport()->width() / 2.0 - vp.x(),
+	                  m_view->viewport()->height() / 2.0 - vp.y());
+
+	m_zoom = want;
+	m_fitState = -1;
+	// The grid's on-screen density depends on the scale, so a zoom must repaint the background too.
+	if (m_view != nullptr) m_view->viewport()->update();
+	return m_zoom;
+}
+
+qreal PESvgEditor::zoomBy(qreal factor, const QPointF & pivotScenePt)
+{
+	if (!std::isfinite(factor) || factor <= 0.0) return m_zoom;
+	return setZoom(m_zoom * factor, pivotScenePt);
+}
+
+qreal PESvgEditor::minZoom() { return kZoomMin; }
+qreal PESvgEditor::maxZoom() { return kZoomMax; }
+
+qreal PESvgEditor::viewTransformScale() const
+{
+	return m_view ? m_view->transform().m11() : 1.0;
+}
+
+QPointF PESvgEditor::viewMapFromScene(const QPointF & scenePt) const
+{
+	return m_view ? m_view->mapFromScene(scenePt) : QPointF(0, 0);
+}
+
+int PESvgEditor::viewportW() const { return m_view ? m_view->viewport()->width() : 0; }
+int PESvgEditor::viewportH() const { return m_view ? m_view->viewport()->height() : 0; }
+qreal PESvgEditor::sceneW() const { return m_scene ? m_scene->sceneRect().width() : 0.0; }
+qreal PESvgEditor::sceneH() const { return m_scene ? m_scene->sceneRect().height() : 0.0; }
+
+QPointF PESvgEditor::sceneCentreForZoom() const
+{
+	return m_scene ? m_scene->sceneRect().center() : QPointF(0, 0);
+}
+
+void PESvgEditor::zoomActualSize()
+{
+	const QPointF centre = m_scene->sceneRect().center();
+	setZoom(1.0, centre);
 }
 
 void PESvgEditor::resizeEvent(QResizeEvent * event)
 {
 	QWidget::resizeEvent(event);
+	// The deferred first fit. setDocument() routinely runs before the widget is shown (both shells load
+	// the document, then show the window), and at that point the viewport is 0x0 so fitInView cannot
+	// compute anything. This is where that intent finally gets honoured, so resizeEvent is load-bearing
+	// for "a freshly opened part is framed", not just for window drags.
+	if (m_needInitialFit && m_view->viewport()->width() > 1 && m_view->viewport()->height() > 1) {
+		fitToWindow();
+	}
+}
+
+// showEvent is needed alongside resizeEvent because a widget that is constructed, resized and shown
+// (which is exactly how both shells do it, and exactly how every test does it) receives the show before
+// any resize it can observe, so a fit armed at load time would otherwise never run and the part would
+// appear at whatever scale the identity transform implies -- i.e. tiny art at 1:1, top-left corner.
+void PESvgEditor::showEvent(QShowEvent * event)
+{
+	QWidget::showEvent(event);
 	if (m_needInitialFit && m_view->viewport()->width() > 1 && m_view->viewport()->height() > 1) {
 		fitToWindow();
 	}
@@ -866,6 +1226,44 @@ void PESvgEditor::undo()
 	if (!canUndo()) return;
 	const UndoEntry e = m_undo.at(m_undoPos - 1);
 	m_undoPos--;
+	// Undoing a Create removes the element BY ID. Removing the stored node handle looks equivalent and is
+	// not: this entry is replayed on every undo/redo step the user takes, and the clone inserted by an
+	// earlier redo is a different node that carries the same unique id. Removing the handle then leaves
+	// that clone in the document, so stepping back and forth duplicates the graphic into the saved file.
+	// Ids are unique by construction (createGraphic probes for a free one), so the id is the one identity
+	// that survives the whole cycle.
+	if (e.kind == UndoEntry::Kind::Create) {
+		QDomElement live = PEPrimGeom::findById(m_doc.documentElement(), e.id);
+		if (!live.isNull() && !live.parentNode().isNull()) live.parentNode().removeChild(live);
+		m_selectedId.clear();
+		m_dirty = true;
+		emit undoRedoChanged();
+		rebuildScene();
+		return;
+	}
+	// Undoing a Delete re-inserts the recorded clone at its original slot (see deleteGraphic).
+	if (e.kind == UndoEntry::Kind::Delete) {
+		// Defence in depth: the by-id removal above is what actually keeps a cycle clean, but restoring
+		// only when genuinely absent also makes the entry safe if a future change weakens that removal.
+		if (!e.element.isNull()) {
+			// Prefer the live tracked parent; fall back to the clone's own recorded parent only if the
+			// tracked one was lost (a rebuild that dropped the group, e.g. a document swap).
+			QDomElement parent = e.parent;
+			if (parent.isNull()) parent = e.element.parentNode().toElement();
+			if (!parent.isNull()) {
+				// Insert the recorded clone. Cloning on every replay rather than re-inserting the stored
+				// node is deliberate: it keeps this entry idempotent across an arbitrary number of
+				// undo/redo cycles, so a node is never inserted twice or removed from a stale parent.
+				QDomElement back = e.element.cloneNode().toElement();
+				insertElementAt(parent, back, e.parentIndex);
+			}
+		}
+		m_selectedId = e.id;
+		m_dirty = true;
+		emit undoRedoChanged();
+		rebuildScene();
+		return;
+	}
 	QDomElement el = PEPrimGeom::findById(m_doc.documentElement(), e.id);
 	if (!el.isNull()) {
 		switch (e.kind) {
@@ -873,6 +1271,8 @@ void PESvgEditor::undo()
 			// Restore the pre-resize box: fit the current (after) geometry back to e.from.
 			case UndoEntry::Kind::Resize: PEPrimGeom::resizeTo(el, PEPrimGeom::localBounds(el), e.from); break;
 			case UndoEntry::Kind::Anchor: PEPrimGeom::editPathAnchor(el, e.segmentIndex, e.anchorFrom); break;
+			case UndoEntry::Kind::Create:
+			case UndoEntry::Kind::Delete: break;   // handled above, before any id lookup
 		}
 	}
 	m_selectedId = e.id;
@@ -886,6 +1286,29 @@ void PESvgEditor::redo()
 	if (!canRedo()) return;
 	const UndoEntry e = m_undo.at(m_undoPos);
 	m_undoPos++;
+	// Redoing a Create re-inserts the element undo just took away, at its original slot.
+	if (e.kind == UndoEntry::Kind::Create) {
+		if (!e.element.isNull()) {
+			QDomElement parent = e.parent;
+			if (parent.isNull()) parent = e.element.parentNode().toElement();
+			if (!parent.isNull()) insertElementAt(parent, e.element.cloneNode().toElement(), e.parentIndex);
+		}
+		m_selectedId = e.id;
+		m_dirty = true;
+		emit undoRedoChanged();
+		rebuildScene();
+		return;
+	}
+	// Redoing a Delete removes it again, by id for the same replay-safety reason as undo-of-create.
+	if (e.kind == UndoEntry::Kind::Delete) {
+		QDomElement live = PEPrimGeom::findById(m_doc.documentElement(), e.id);
+		if (!live.isNull() && !live.parentNode().isNull()) live.parentNode().removeChild(live);
+		m_selectedId.clear();
+		m_dirty = true;
+		emit undoRedoChanged();
+		rebuildScene();
+		return;
+	}
 	QDomElement el = PEPrimGeom::findById(m_doc.documentElement(), e.id);
 	if (!el.isNull()) {
 		switch (e.kind) {
@@ -893,6 +1316,8 @@ void PESvgEditor::redo()
 			// Re-apply the resize box: fit the current (restored) geometry to e.to.
 			case UndoEntry::Kind::Resize: PEPrimGeom::resizeTo(el, PEPrimGeom::localBounds(el), e.to); break;
 			case UndoEntry::Kind::Anchor: PEPrimGeom::editPathAnchor(el, e.segmentIndex, e.anchorTo); break;
+			case UndoEntry::Kind::Create:
+			case UndoEntry::Kind::Delete: break;   // handled above, before any id lookup
 		}
 	}
 	m_selectedId = e.id;

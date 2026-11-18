@@ -154,6 +154,18 @@ private slots:
 	// whole behaviour under test and no DOM/state assertion can show it.
 	void editor_gridPaintsWhenReadableAndStaysSilentWhenNot();
 
+	// R4: zoom. The scale is the thing the grid's legibility and "can I see this part at all" both
+	// depend on, so it is asserted directly rather than through a screenshot.
+	void editor_zoomClampsAndPinsThePivot();
+	void editor_fitToWindowRecordsTheFittedScale();
+
+	// R5: create tools. Each assertion is about the DOM, because the DOM is what Save writes: a create
+	// that renders but does not persist, or persists outside the layer group, is a broken tool.
+	void editor_createGraphicWritesIntoTheLayerGroupAndRenders();
+	void editor_createGraphicIsUndoableAndRedoable();
+	void editor_deleteGraphicRemovesAndRestoresInPlace();
+	void editor_createGraphicRefusesUnknownKindAndUnusableDoc();
+
 	// R2: the units system wired into the editor controller. The readout is a *projection* of the stored
 	// px geometry -- switching unit must re-format the readout and must NEVER rewrite a geometry attribute.
 	void editor_selectionReadoutUsesTheCurrentUnit();
@@ -1142,6 +1154,268 @@ void TestPESvgEditor::editor_gridPaintsWhenReadableAndStaysSilentWhenNot()
 		QScopedPointer<PESvgEditor> fine(makeEditor(0.05));
 		const int n = diffCount(base, render(*fine));
 		QVERIFY2(n < 200, qPrintable(QStringLiteral("a sub-pixel grid painted %1 px; it should stay silent").arg(n)));
+	}
+}
+
+// ---- R4: zoom ---------------------------------------------------------------------
+
+void TestPESvgEditor::editor_zoomClampsAndPinsThePivot()
+{
+	QDomDocument d;
+	d.setContent(QStringLiteral(
+		"<svg xmlns='http://www.w3.org/2000/svg' width='400' height='300' viewBox='0 0 400 300'>"
+		"<rect id='r' x='50' y='40' width='180' height='90' fill='#ff0000'/></svg>"));
+	PESvgEditor ed;
+	ed.setDocument(d, "pcb");
+	ed.resize(600, 400);
+	ed.show();
+
+	const qreal before = ed.zoom();
+	QVERIFY2(before > 0.0, qPrintable(QStringLiteral("fit did not establish a scale: vp=%1x%2 scene=%3x%4 zoom=%5")
+	                                    .arg(ed.viewportW()).arg(ed.viewportH())
+	                                    .arg(ed.sceneW()).arg(ed.sceneH()).arg(ed.zoom())));
+
+	// The fit state is a recorded fact, and it is checked BEFORE any zoom so the transition is real:
+	// a freshly loaded document is framed (the deferred first fit honoured on show), and only the zoom
+	// below may take it out of that state. Asserting the post-zoom states alone would pass even if the
+	// editor never fitted at all, which is exactly the bug this surfaced.
+	{
+		const QString diag = QStringLiteral("vp=%1x%2 scene=%3x%4 zoom=%5")
+		                         .arg(ed.viewportW()).arg(ed.viewportH())
+		                         .arg(ed.sceneW()).arg(ed.sceneH())
+		                         .arg(ed.zoom());
+		QVERIFY2(ed.atFitZoom(), qPrintable(QStringLiteral("a loaded document did not start fitted: ") + diag));
+	}
+
+	// Zooming in must actually change the applied transform, not just a remembered number.
+	const qreal in = ed.zoomBy(2.0, QPointF(200, 150));
+	QCOMPARE(in, before * 2.0);
+	QCOMPARE(ed.viewTransformScale(), before * 2.0);
+	QVERIFY2(!ed.atFitZoom(), "still reported at fit after zooming");
+	QVERIFY2(ed.zoomedFromFit(), "zooming did not register as leaving the fitted state");
+
+	// And fitting again must restore the state, which is what makes "Fit to Window" an actionable item
+	// rather than a toggle of an unknown.
+	ed.fitToWindow();
+	QVERIFY2(ed.atFitZoom() && !ed.zoomedFromFit(), "fitToWindow did not re-enter the fitted state");
+
+	// Clamping is a hard bound in both directions: the ceiling exists so zoom cannot drive the grid
+	// painter over an unbounded number of scene lines, and the floor so a huge part cannot vanish.
+	const qreal hi = ed.setZoom(1e9, QPointF(200, 150));
+	QVERIFY2(hi <= ed.maxZoom() + 1e-9, qPrintable(QStringLiteral("zoom exceeded the ceiling: %1").arg(hi)));
+	const qreal lo = ed.setZoom(1e-12, QPointF(200, 150));
+	QVERIFY2(lo >= ed.minZoom() - 1e-9, qPrintable(QStringLiteral("zoom fell below the floor: %1").arg(lo)));
+
+	// The pivot is the contract that makes wheel zoom usable: the scene point under the cursor stays
+	// under the cursor. Assert it in viewport coordinates, which is what the user actually observes.
+	ed.setZoom(ed.minZoom(), QPointF(0, 0));
+	const qreal z = before * 1.5;
+	const QPointF pivot(123.0, 77.0);
+	const QPointF beforeVp = ed.viewMapFromScene(pivot);
+	ed.setZoom(z, pivot);
+	const QPointF afterVp = ed.viewMapFromScene(pivot);
+	QVERIFY2(QPointF(beforeVp - afterVp).manhattanLength() < 1.0,
+	         qPrintable(QStringLiteral("pivot drifted by (%1,%2)")
+	                        .arg(afterVp.x() - beforeVp.x()).arg(afterVp.y() - beforeVp.y())));
+
+	// Actual size means exactly one user unit per device pixel.
+	ed.zoomActualSize();
+	QCOMPARE(ed.zoom(), 1.0);
+}
+
+void TestPESvgEditor::editor_fitToWindowRecordsTheFittedScale()
+{
+	// fitInView chooses the scale itself, so zoom() must report what was actually applied -- a stale
+	// or hard-coded value would make the zoom readout lie and "back to fit" impossible to offer.
+	QDomDocument d;
+	d.setContent(QStringLiteral(
+		"<svg xmlns='http://www.w3.org/2000/svg' width='400' height='300' viewBox='0 0 400 300'>"
+		"<rect id='r' x='10' y='10' width='380' height='280' fill='#00ff00'/></svg>"));
+	PESvgEditor ed;
+	ed.setDocument(d, "pcb");
+	ed.resize(800, 600);
+	ed.show();
+	ed.fitToWindow();
+
+	QCOMPARE(ed.zoom(), ed.viewTransformScale());
+	QVERIFY2(ed.atFitZoom(), "fitToWindow did not record the fitted state");
+	QVERIFY2(ed.zoom() > 0.0 && std::isfinite(ed.zoom()),
+	         qPrintable(QStringLiteral("fitted scale was %1").arg(ed.zoom())));
+
+	// A document with nothing in it has no fit; zoom must not become NaN or 0 and poison later maths.
+	PESvgEditor emptyEd;
+	emptyEd.resize(400, 300);
+	emptyEd.show();
+	emptyEd.fitToWindow();
+	QVERIFY2(std::isfinite(emptyEd.zoom()) && emptyEd.zoom() > 0.0,
+	         qPrintable(QStringLiteral("empty document produced zoom %1").arg(emptyEd.zoom())));
+	// Nothing was ever fitted here, so the editor must not report either fit state.
+	QVERIFY2(!emptyEd.atFitZoom() && !emptyEd.zoomedFromFit(),
+	         "an editor that never fitted claimed a fit state");
+}
+
+// ---- R5: create / delete ----------------------------------------------------------
+
+// A part svg in the shape real library files have: one top-level layer group holding the art.
+static QDomDocument makeLayeredDoc()
+{
+	QDomDocument d;
+	d.setContent(QStringLiteral(
+		"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'>"
+		"<g id='pcb'><rect id='pad1' x='10' y='10' width='20' height='20' fill='#f7bd13'/></g>"
+		"</svg>"));
+	return d;
+}
+
+void TestPESvgEditor::editor_createGraphicWritesIntoTheLayerGroupAndRenders()
+{
+	PESvgEditor ed;
+	ed.setDocument(makeLayeredDoc(), "pcb");
+	ed.resize(600, 400);
+	ed.show();
+
+	const QString id = ed.createGraphic(QStringLiteral("rect"), QRectF(40, 40, 12, 8));
+	QVERIFY2(!id.isEmpty(), "createGraphic returned no id");
+
+	// The DOM is the source of truth and what Save writes, so assert there first.
+	QDomElement root = ed.document().documentElement();
+	QDomElement made = PEPrimGeom::findById(root, id);
+	QVERIFY(!made.isNull());
+	QCOMPARE(made.tagName(), QStringLiteral("rect"));
+	QCOMPARE(made.attribute(QStringLiteral("x")), QStringLiteral("40"));
+	QCOMPARE(made.attribute(QStringLiteral("width")), QStringLiteral("12"));
+
+	// It must live INSIDE the layer group. Appending at the <svg> root is the corruption the old
+	// addPrimitive() had: PEItemPlan filters top-level groups by the view's layers, so root-appended art
+	// neither renders nor belongs to the layer structure of the saved file.
+	// Exact, not trimmed(): the fixture's id is exact, and trimming here is what let a mistyped
+	// id=' pcb' pass this assertion while a real findById("pcb") failed.
+	QCOMPARE(made.parentNode().toElement().attribute(QStringLiteral("id")),
+	         QStringLiteral("pcb"));
+
+	// And it must be a real, editable item in the scene: an element that paints but carries no id is
+	// unselectable, so it could never be moved or deleted through the UI.
+	bool foundEditable = false;
+	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(root, QStringList());
+	for (const PEItemPlan::Planned & p : planned) {
+		if (p.id == id) { foundEditable = p.editable; QVERIFY2(true, "planned"); }
+	}
+	QVERIFY2(foundEditable, qPrintable(QStringLiteral("created element %1 was not planned as editable").arg(id)));
+
+	// Every offered kind must produce something planned-and-editable; a tool that creates uneditable art
+	// is worse than no tool, so the offered list and the working list have to be the same list.
+	for (const QString & kind : PESvgEditor::creatableKinds()) {
+		const QString kid = ed.createGraphic(kind, QRectF(60, 60, 10, 10));
+		QVERIFY2(!kid.isEmpty(), qPrintable(QStringLiteral("kind %1 created nothing").arg(kind)));
+		QDomElement ke = PEPrimGeom::findById(ed.document().documentElement(), kid);
+		QVERIFY(!ke.isNull());
+		QRectF b = PEPrimGeom::localBounds(ke);
+		QVERIFY2(b.isValid() && !b.isEmpty(),
+		         qPrintable(QStringLiteral("%1 has no measurable bounds, so it cannot be moved or resized").arg(kind)));
+	}
+}
+
+void TestPESvgEditor::editor_createGraphicIsUndoableAndRedoable()
+{
+	PESvgEditor ed;
+	ed.setDocument(makeLayeredDoc(), "pcb");
+	ed.resize(600, 400);
+	ed.show();
+
+	const QString id = ed.createGraphic(QStringLiteral("circle"), QRectF(50, 50, 20, 20));
+	QVERIFY(!PEPrimGeom::findById(ed.document().documentElement(), id).isNull());
+	QVERIFY(ed.canUndo());
+
+	ed.undo();
+	QVERIFY2(PEPrimGeom::findById(ed.document().documentElement(), id).isNull(),
+	         "undo of a create left the element in the document");
+	QVERIFY(ed.canRedo());
+
+	ed.redo();
+	QDomElement back = PEPrimGeom::findById(ed.document().documentElement(), id);
+	QVERIFY2(!back.isNull(), "redo of a create did not bring the element back");
+	QCOMPARE(back.parentNode().toElement().attribute(QStringLiteral("id")),
+	         QStringLiteral("pcb"));
+	QCOMPARE(back.attribute(QStringLiteral("r")), QStringLiteral("10"));
+
+	// Undo/redo must be idempotent across cycles, not a one-shot: the same entry is replayed every time
+	// the user steps back and forth, and a double-insert would leave duplicate ids in the saved file.
+	// Ending on redo() is deliberate -- it leaves exactly one copy in the document, so `count` must be 1.
+	ed.undo();
+	ed.redo();
+	ed.undo();
+	ed.redo();
+	int count = 0;
+	QVector<QDomElement> stack;
+	stack.push_back(ed.document().documentElement());
+	while (!stack.isEmpty()) {
+		QDomElement e = stack.takeLast();
+		if (e.attribute(QStringLiteral("id")) == id) ++count;
+		for (QDomElement c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) stack.push_back(c);
+	}
+	QCOMPARE(count, 1);
+}
+
+void TestPESvgEditor::editor_deleteGraphicRemovesAndRestoresInPlace()
+{
+	PESvgEditor ed;
+	ed.setDocument(makeLayeredDoc(), "pcb");
+	ed.resize(600, 400);
+	ed.show();
+
+	// Delete an existing library graphic and check it comes back at the SAME index: layer files are
+	// order-significant (copper before silkscreen), so "append at the end" is not a faithful undo.
+	QDomElement root = ed.document().documentElement();
+	const QString id = QStringLiteral("pad1");
+	const int idxBefore = PEItemPlan::plan(root, QStringList()).size();
+	QVERIFY(ed.deleteGraphic(id));
+	QVERIFY(PEPrimGeom::findById(ed.document().documentElement(), id).isNull());
+
+	ed.undo();
+	QDomElement back = PEPrimGeom::findById(ed.document().documentElement(), id);
+	QVERIFY2(!back.isNull(), "undo of a delete did not restore the element");
+	QCOMPARE(back.parentNode().toElement().attribute(QStringLiteral("id")).trimmed(),
+	         QStringLiteral("pcb"));
+	QCOMPARE(PEItemPlan::plan(ed.document().documentElement(), QStringList()).size(), idxBefore);
+
+	// A top-level layer group is not a "selected shape" and deleting it would take every graphic on the
+	// layer with it, so the tool must refuse.
+	QVERIFY2(!ed.deleteGraphic(QStringLiteral("pcb")),
+	         "deleteGraphic removed a whole top-level layer group");
+	QVERIFY(!PEPrimGeom::findById(ed.document().documentElement(), QStringLiteral("pcb")).isNull());
+}
+
+void TestPESvgEditor::editor_createGraphicRefusesUnknownKindAndUnusableDoc()
+{
+	PESvgEditor ed;
+	ed.resize(400, 300);
+	ed.show();
+
+	// No document at all: nothing to write into, and it must say so by returning "".
+	QCOMPARE(ed.createGraphic(QStringLiteral("rect"), QRectF(0, 0, 5, 5)), QString());
+
+	ed.setDocument(makeLayeredDoc(), "pcb");
+	// A kind the renderer cannot draw or PEPrimGeom cannot measure must not be created: the offered list
+	// is exactly the working list, so anything else is a tool that produces invisible or stuck art.
+	QCOMPARE(ed.createGraphic(QStringLiteral("nonsense"), QRectF(0, 0, 5, 5)), QString());
+	QCOMPARE(ed.createGraphic(QStringLiteral("text"), QRectF(0, 0, 5, 5)), QString());
+	QVERIFY(!PESvgEditor::creatableKinds().contains(QStringLiteral("text")));
+
+	// An id-less layer group is the case the old code silently corrupted by appending to the root.
+	QDomDocument idless;
+	idless.setContent(QStringLiteral(
+		"<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'>"
+		"<g><rect id='x' x='1' y='1' width='4' height='4'/></g></svg>"));
+	PESvgEditor ed2;
+	ed2.setDocument(idless, "pcb");
+	ed2.resize(400, 300);
+	ed2.show();
+	const QString id = ed2.createGraphic(QStringLiteral("rect"), QRectF(2, 2, 4, 4));
+	if (!id.isEmpty()) {
+		QDomElement made = PEPrimGeom::findById(ed2.document().documentElement(), id);
+		QVERIFY(!made.isNull());
+		QVERIFY2(made.parentNode().toElement() != ed2.document().documentElement(),
+		         "new art was appended at the <svg> root, outside the part's layer groups");
 	}
 }
 
