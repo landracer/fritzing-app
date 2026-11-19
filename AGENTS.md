@@ -139,6 +139,31 @@ State-of-record at the time of writing:
   shape can be authored onto copper0/copper1/silkscreen, the prerequisite for a via/hole (a via is a copper
   pad). An unknown target is refused, never appended at the root. The Tools ▸ New <kind> submenu repopulates
   the layer list per active view on aboutToShow because layers are view-dependent.
+  **PCB "can't select / adding a shape eats an original / artifacts" was a REAL regression, and the
+  root cause was NOT where the report pointed.** My icon-blank fix had reused the schematic-blank fix's
+  `!subtreeHasIdLessArt` gate, so a mixed group (id'd pads + id-less outline) like the RJ45 `<g id=copper1>`
+  painted as ONE non-selectable unit -- pads unclickable, and a new shape repainted the whole group bbox (the
+  "artifact"). Fix: a group with ANY editable descendant is descended; id-less art still paints via `styleOf`
+  inheritance. Then a second, older bug surfaced while proving it: `isEditableGraphic` gated on
+  `QRectF::isValid()`, which is FALSE for a rect with width==0 OR height==0. A horizontal or vertical line
+  (a resistor edge, a wire, most PCB/schematic pins/pads) is exactly that, so every axis-aligned line was
+  silently unselectable. "Computable box" must mean `width()>0 || height()>0`, NOT `isValid()`. Verified on
+  the user's real saved part: 10 selectable before create, 11 after, nothing removed.
+  **Never conclude a bug is "not reproducing" because YOUR fixture is flatter than the user's.** I first
+  tested a different, flat pcb svg (all leaves at top level) and wrongly reported "PCB selection fine, the
+  artifact is just inherited-colour showing up." The user's actual file nested the pads inside an id-less
+  mixed group, and only there did the whole-unit rule bite. When a user reports a concrete file breaking,
+  run the real planner/editor code against THAT file (local_parts copy), not a tidy hand-written fixture --
+  an unrepresentative fixture is how a confirmed-sounding diagnosis ships a regression.
+  **QRectF::isValid() is width>0 AND height>0 (strict).** It is false for any zero-width or zero-height box,
+  which makes it the wrong "is there geometry here" test for line-like primitives. This is not documented
+  where you'd expect it and it silently drops axis-aligned art from selection.
+  **A golden that asserts the buggy behaviour hides the bug.** `geom_resizeToCircle` pinned "circle is not
+  resizable", `editor_zoomClampsAndPinsThePivot` pinned `zoom()==1.0` for actual-size (which is ~90x too
+  small), and `plan_idLessArtIsPaintedWhole_notDropped` pinned "mixed group -> one non-editable unit" (which
+  is exactly what killed PCB selection). All three GREEN tests were concealing defects. When you change
+  behaviour, grep the suite for tests that encode the OLD contract and rewrite them to the new one with a
+  comment saying why -- do not leave a passing-but-wrong golden.
   **R5 remaining:** library-at-hand browser, SVG import, create-from-blank (all existed in the deleted
   `PEToolView`/`PESvgImport`/`PEBlankPart` cluster -- 4,912 lines removed in Slice E -- and have NOT been
   rebuilt on the new renderer, so "where are our tools?" is correct: there is nothing there yet beyond
