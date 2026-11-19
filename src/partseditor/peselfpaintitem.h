@@ -57,6 +57,12 @@ public:
 	// The id of the element this item addresses (empty for an item bound to a null element).
 	QString id() const { return m_element.attribute(QStringLiteral("id")); }
 
+	// A display-time colour override applied by paint() when set. This is how the PCB view shows copper in
+	// Fritzing's layer colours (#fdde68 / #f9a435 / silkscreen) WITHOUT writing those colours into the saved
+	// svg: the raw file stays the source of truth, and the colour is a pure paint transform, exactly as the
+	// app colourises each layer on display. Non-empty overrides the resolved stroke and (non-"none") fill.
+	void setDisplayColor(const QString & color) { m_displayColor = color; }
+
 	// Editable leaves are selectable; opaque (non-id'd art) groups are not. Set by the host per PEItemPlan.
 	void setEditable(bool editable);
 	bool editable() const { return m_editable; }
@@ -87,6 +93,7 @@ private:
 	QDomElement       m_element;
 	QVector<Sub>      m_subs;        // decoded primitives owned by this unit (absolute mapping applied)
 	QPainterPath      m_hit;         // union of m_subs paths (already in absolute scene coords)
+	QString           m_displayColor; // paint-time layer recolour (empty = authored colours); see setDisplayColor
 	bool              m_editable = false;
 };
 

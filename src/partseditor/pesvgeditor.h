@@ -184,6 +184,14 @@ public:
 	bool deleteGraphic(const QString & id);
 	// The kinds the create menu offers, in display order.
 	static QStringList creatableKinds();
+
+	// ---- R5b: stroke width (line/pad thickness) ------------------------------------
+	// Set the selected element's stroke-width (svg user units), live and undoable (one undo entry per
+	// committed change). Returns false with no selection / a non-stroked element. `width` is clamped >= 0.
+	bool setSelectedStrokeWidth(double width);
+	// The selected element's current stroke-width, or 0 when nothing is selected / none is set. Used to
+	// seed the thickness spinbox so it shows the real value on selection.
+	double selectedStrokeWidth() const;
 	// The layer group ids a new graphic can be routed to in this view (for the create menu). Empty if the
 	// structure is unrecognised. See createGraphic's `targetLayer`.
 	QStringList availableLayers() const;
@@ -286,11 +294,13 @@ private:
 		// the document to find, and after a create an undo has to REMOVE it. So they carry the element
 		// (a shallow clone plus its recorded parent index) and reverse themselves by re-inserting or
 		// removing that clone. Id-based kinds leave `element` null and are unaffected.
-		enum class Kind { Move, Resize, Anchor, Create, Delete };
+		enum class Kind { Move, Resize, Anchor, Create, Delete, Stroke };
 		Kind kind = Kind::Move;
 		QString id;
 		QPointF delta;              // Move (applied forward on redo, negated on undo)
 		QRectF  from, to;           // Resize (restore `from` on undo, apply `to` on redo)
+		double  strokeFrom = 0.0;   // Stroke (restore on undo)
+		double  strokeTo = 0.0;     // Stroke (apply on redo)
 		int     segmentIndex = -1;  // Anchor
 		QPointF anchorFrom;         // Anchor (restore on undo)
 		QPointF anchorTo;           // Anchor (apply on redo)

@@ -51,6 +51,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QDate>
 #include <QRegularExpression>
 #include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QToolButton>
 
 #include <algorithm>
@@ -246,15 +247,20 @@ void PEMainWindow::initPeMenu()
 	});
 	redoAct->setShortcut(QKeySequence::Redo);
 
-	// Enablement follows the active editor, so the items grey out instead of sitting there inert.
-	connect(m_undoStack, &QUndoStack::indexChanged, this, [this, undoAct, redoAct] {
-		PESvgEditor * e = editorFor(m_currentViewId);
-		undoAct->setEnabled(e != nullptr && e->canUndo());
-		redoAct->setEnabled(e != nullptr && e->canRedo());
-	});
-	// The initial state is "nothing to undo", which indexChanged will not re-emit on its own.
-	undoAct->setEnabled(false);
-	redoAct->setEnabled(false);
+	// Kept so a change in the ACTIVE editor's history can re-enable them. Enablement is driven by the
+	// editor's own canUndo()/canRedo() (see updateEditActions), NOT the inherited MainWindow m_undoStack,
+	// which the sole-renderer editors never touch -- binding to it was the reason Undo never enabled.
+	m_undoAct = undoAct;
+	m_redoAct = redoAct;
+	m_undoAct->setEnabled(false);
+	m_redoAct->setEnabled(false);
+}
+
+void PEMainWindow::updateEditActions()
+{
+	PESvgEditor * e = editorFor(m_currentViewId);
+	if (m_undoAct) m_undoAct->setEnabled(e != nullptr && e->canUndo());
+	if (m_redoAct) m_redoAct->setEnabled(e != nullptr && e->canRedo());
 }
 
 // Save the active view's svg back to the file it came from. The editor owns the raw on-disk bytes, so
@@ -456,6 +462,23 @@ void PEMainWindow::initUnitsReadout() {
 		applyUnitsToAll(m_unitsCombo->currentData().toString());
 	});
 	m_statusBar->addPermanentWidget(m_unitsCombo);
+
+	// Stroke-width (line / pad thickness) control. Appears in the status bar next to the readout; it edits
+	// the CURRENTLY SELECTED element's stroke-width live and undoably. Kept disabled with no selection so
+	// there is no way to set a thickness on "nothing".
+	m_strokeLabel = new QLabel(tr("thickness:"), this);
+	m_statusBar->addPermanentWidget(m_strokeLabel);
+	m_strokeSpin = new QDoubleSpinBox(this);
+	m_strokeSpin->setObjectName("PEStrokeWidthSpin");
+	m_strokeSpin->setRange(0.0, 10000.0);
+	m_strokeSpin->setDecimals(3);
+	m_strokeSpin->setSingleStep(0.1);
+	m_strokeSpin->setToolTip(tr("Stroke width of the selected shape (svg user units)"));
+	m_strokeSpin->setEnabled(false);
+	connect(m_strokeSpin, &QDoubleSpinBox::editingFinished, this, [this] {
+		if (PESvgEditor * e = editorFor(m_currentViewId)) e->setSelectedStrokeWidth(m_strokeSpin->value());
+	});
+	m_statusBar->addPermanentWidget(m_strokeSpin);
 }
 
 QString PEMainWindow::readoutUnits() const {
@@ -479,7 +502,21 @@ void PEMainWindow::wireEditorUnits(PESvgEditor * editor) {
 	// not disagree with what is on the canvas.
 	connect(editor, &PESvgEditor::elementSelected, this, [this](const QString & id) {
 		if (m_deleteAct) m_deleteAct->setEnabled(!id.isEmpty());
+		// Seed + enable the thickness control off the just-selected element's real stroke-width.
+		if (m_strokeSpin) {
+			PESvgEditor * e = editorFor(m_currentViewId);
+			const bool has = !id.isEmpty() && e != nullptr;
+			m_strokeSpin->setEnabled(has);
+			if (m_strokeLabel) m_strokeLabel->setEnabled(has);
+			if (has) {
+				const QSignalBlocker block(m_strokeSpin);   // don't fire editingFinished while seeding
+				m_strokeSpin->setValue(e->selectedStrokeWidth());
+			}
+		}
 	});
+	// The editor keeps its own undo history; every push/undo/redo re-emits this, so the Edit-menu items
+	// track the active editor's real state instead of the (unused) MainWindow undo stack.
+	connect(editor, &PESvgEditor::undoRedoChanged, this, [this] { updateEditActions(); });
 
 	editor->setUnits(m_readoutUnits);
 }
@@ -611,9 +648,11 @@ void PEMainWindow::setCurrentViewId(ViewLayer::ViewID viewID) {
 		if (qobject_cast<PESvgEditor *>(w) && editorViewId(w) == viewID) {
 			tabs->setCurrentIndex(i);
 			if (PESvgEditor * editor = editorFor(viewID)) editor->fitToWindow();
-			// Each view has its own editor and therefore its own zoom, so the readout has to follow the
-			// tab or it shows the scale of the view you just left.
+			// Each view has its own editor and therefore its own zoom and undo history, so the readout and
+			// the Edit-menu enablement have to follow the tab or they show the state of the view you left.
 			updateZoomLabel();
+			updateEditActions();
+			if (m_deleteAct) m_deleteAct->setEnabled(editorFor(viewID) && !editorFor(viewID)->selectedId().isEmpty());
 			return;
 		}
 	}

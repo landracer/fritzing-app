@@ -12,6 +12,8 @@
 #include "peviewlayermap.h"
 #include "../viewlayer.h"
 #include "../utils/textutils.h"
+#include <QSet>
+#include <QRegularExpression>
 
 #include <QGraphicsScene>
 #include <QGraphicsView>
@@ -400,6 +402,24 @@ QDomElement PESvgEditor::selectedElement() const
 // carry their id under data(0) (hit-test/move resolve it) and are selectable; opaque group items carry no
 // data(0) -> they render faithfully but are not selectable (editing deferred). `visibleLayers` filters
 // top-level layer groups.
+// The id of the nearest ancestor (or self) that is one of the canonical PCB layer groups; empty if the
+// element is not inside a recognised copper/silkscreen layer. Used to apply the per-layer display colour.
+static QString enclosingLayerId(const QDomElement & el)
+{
+	static const QSet<QString> kLayers = {
+		QStringLiteral("copper0"), QStringLiteral("copper1"), QStringLiteral("copper2"),
+		QStringLiteral("copper3"), QStringLiteral("copper4"), QStringLiteral("copper5"),
+		QStringLiteral("copper6"), QStringLiteral("copper7"), QStringLiteral("silkscreen"),
+		QStringLiteral("silkscreen0"), QStringLiteral("holes"), QStringLiteral("keepout"),
+		QStringLiteral("soldermask"), QStringLiteral("solderpaste"), QStringLiteral("schematic")
+	};
+	for (QDomElement e = el; !e.isNull(); e = e.parentNode().toElement()) {
+		const QString id = e.attribute(QStringLiteral("id"));
+		if (kLayers.contains(id)) return id;
+	}
+	return QString();
+}
+
 void PESvgEditor::rebuildScene()
 {
 	m_scene->clear();                 // deletes items AND the chrome (marquee + handles + snap guides) -- they are scene items
@@ -412,6 +432,15 @@ void PESvgEditor::rebuildScene()
 		return;
 	}
 
+	// Fritzing's PCB view recolours each layer on display (top copper #fdde68, bottom #f9a435, silkscreen
+	// black/grey) -- this is ItemBase::setUpImage's per-layer setColor, reproduced here as a pure PAINT
+	// transform. It must NOT be written into the saved svg (the raw file stays the source of truth and a
+	// lossless round-trip), so the resolved colour is handed to each self-paint item as a display override,
+	// keyed off the layer group the element actually lives in -- not the view, because copper0 and copper1
+	// share one document but must render in different colours. Breadboard/schematic/icon are left
+	// un-recoloured (empty), exactly as the app leaves them with their authored colours.
+	const bool recolorPcb = (viewID() == int(ViewLayer::PCBView));
+
 	const QDomElement root = m_doc.documentElement();
 	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(root, m_visibleLayers);
 	for (const PEItemPlan::Planned & p : planned) {
@@ -422,6 +451,13 @@ void PESvgEditor::rebuildScene()
 		PETransform::flatten(el);
 		auto * item = new PESelfPaintItem();
 		item->setElement(el);
+		if (recolorPcb) {
+			const QString layer = enclosingLayerId(el);
+			if (layer == QLatin1String("copper1"))       item->setDisplayColor(QStringLiteral("#fdde68"));
+			else if (layer == QLatin1String("copper0"))  item->setDisplayColor(QStringLiteral("#f9a435"));
+			else if (layer == QLatin1String("silkscreen")) item->setDisplayColor(QStringLiteral("#000000"));
+			else if (layer == QLatin1String("silkscreen0")) item->setDisplayColor(QStringLiteral("#444444"));
+		}
 		if (p.editable) {
 			item->setData(0, p.id);   // id carried on the item for hit-testing/move
 			item->setEditable(true);
@@ -623,6 +659,54 @@ QStringList PESvgEditor::availableLayers() const
 	map.inspect(m_doc.documentElement());
 	const QList<QString> ids = map.layerIdsFor(ViewLayer::ViewID(viewID()));
 	return QStringList(ids.begin(), ids.end());
+}
+
+// Read a presentation property for an element the way the renderer does: real attribute, else lifted from
+// the CSS style= attribute, walking ancestors. Mirrors PESelfPaintItem's styleOf so the thickness spinbox
+// shows the same value that is actually painted.
+static QString styleAttrOrInherited(const QDomElement & el, const QString & prop)
+{
+	for (QDomElement e = el; !e.isNull(); e = e.parentNode().toElement()) {
+		const QString v = e.attribute(prop);
+		if (!v.isEmpty()) return v;
+		const QString style = e.attribute(QStringLiteral("style"));
+		if (style.isEmpty()) continue;
+		const QRegularExpression re(QStringLiteral("(^|[;\\s])%1\\s*:\\s*([^;]*)").arg(QRegularExpression::escape(prop)));
+		const QRegularExpressionMatch m = re.match(style);
+		if (m.hasMatch() && !m.captured(2).trimmed().isEmpty()) return m.captured(2).trimmed();
+	}
+	return QString();
+}
+
+// Stroke width is an independent presentation attribute, so reading and writing it does not need the
+// geometry layer -- set it directly and record an undo entry that stores the from/to numbers (no replay
+// through PEPrimGeom). The element keeps its authored fill/stroke colour; only the thickness changes.
+double PESvgEditor::selectedStrokeWidth() const
+{
+	const QDomElement el = selectedElement();
+	if (el.isNull()) return 0.0;
+	return styleAttrOrInherited(el, QStringLiteral("stroke-width")).toDouble();
+}
+
+bool PESvgEditor::setSelectedStrokeWidth(double width)
+{
+	const QDomElement live = selectedElement();
+	if (live.isNull()) return false;
+	if (width < 0.0) width = 0.0;
+
+	QDomElement writable = PEPrimGeom::findById(m_doc.documentElement(), m_selectedId);
+	if (writable.isNull()) return false;
+
+	const double from = styleAttrOrInherited(writable, QStringLiteral("stroke-width")).toDouble();
+	if (qFuzzyCompare(from, width)) return true;   // no-op: don't push an empty undo step
+
+	writable.setAttribute(QStringLiteral("stroke-width"), QString::number(width));
+
+	UndoEntry e; e.kind = UndoEntry::Kind::Stroke; e.id = m_selectedId;
+	e.strokeFrom = from; e.strokeTo = width;
+	pushUndo(e);
+	rebuildScene();
+	return true;
 }
 
 int PESvgEditor::viewID() const
@@ -1338,6 +1422,7 @@ void PESvgEditor::undo()
 			// Restore the pre-resize box: fit the current (after) geometry back to e.from.
 			case UndoEntry::Kind::Resize: PEPrimGeom::resizeTo(el, PEPrimGeom::localBounds(el), e.from); break;
 			case UndoEntry::Kind::Anchor: PEPrimGeom::editPathAnchor(el, e.segmentIndex, e.anchorFrom); break;
+			case UndoEntry::Kind::Stroke: el.setAttribute(QStringLiteral("stroke-width"), QString::number(e.strokeFrom)); break;
 			case UndoEntry::Kind::Create:
 			case UndoEntry::Kind::Delete: break;   // handled above, before any id lookup
 		}
@@ -1383,6 +1468,7 @@ void PESvgEditor::redo()
 			// Re-apply the resize box: fit the current (restored) geometry to e.to.
 			case UndoEntry::Kind::Resize: PEPrimGeom::resizeTo(el, PEPrimGeom::localBounds(el), e.to); break;
 			case UndoEntry::Kind::Anchor: PEPrimGeom::editPathAnchor(el, e.segmentIndex, e.anchorTo); break;
+			case UndoEntry::Kind::Stroke: el.setAttribute(QStringLiteral("stroke-width"), QString::number(e.strokeTo)); break;
 			case UndoEntry::Kind::Create:
 			case UndoEntry::Kind::Delete: break;   // handled above, before any id lookup
 		}

@@ -26,6 +26,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 class QLabel;
 class QAction;
 class QComboBox;
+class QDoubleSpinBox;
 class QToolButton;
 
 #include "../mainwindow/mainwindow.h"
@@ -171,9 +172,18 @@ protected:
 	void saveCurrentViewAs();
 	void zoomCurrentView(qreal factor);
 	void updateZoomLabel();
+	// Re-read the active editor's canUndo()/canRedo() and grey the Edit-menu items accordingly. The PE
+	// editors keep their OWN undo history (PESvgEditor::m_undo), NOT the inherited MainWindow QUndoStack,
+	// so enablement MUST come from the active editor -- binding it to m_undoStack left Undo permanently
+	// disabled ("undo doesn't work").
+	void updateEditActions();
 	void createInCurrentView(const QString & kind, const QString & targetLayer = QString());
 	void deleteInCurrentView();
 	QAction * m_deleteAct = nullptr;
+	QAction * m_undoAct = nullptr;
+	QAction * m_redoAct = nullptr;
+	QLabel * m_strokeLabel = nullptr;
+	QDoubleSpinBox * m_strokeSpin = nullptr;
 	QLabel * m_zoomLabel = nullptr;
 	// Connect a freshly created editor's selection/cursor readout to the shared status-bar readout, and
 	// seed it with the current unit.

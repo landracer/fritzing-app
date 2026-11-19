@@ -118,6 +118,9 @@ private slots:
 	void loader_eachViewSelectsItsOwnSvg();
 	void loader_iconViewLoadsTheIconSvg();
 	void plan_iconViewWithoutIconGroupStillRenders();
+	void selfPaint_readsColorFromStyleAttribute();
+	void strokeWidth_setReadBackAndUndo();
+	void displayColor_overridesAuthoredColor();
 	void plan_layerFilterHidesOnlyKnownSiblingLayers();
 	void create_routesShapeToNamedLayerAndRefusesUnknown();
 	void plan_opaqueGroupRenderedWholeUneditable();
@@ -521,6 +524,80 @@ void TestPESvgEditor::plan_idLessArtIsPaintedWhole_notDropped()
 
 	// The pin's box is zero-height on purpose (a horizontal line): this test also pins that a
 	// degenerate-in-one-axis line is still selectable (the QRectF::isValid() bug).
+}
+
+void TestPESvgEditor::selfPaint_readsColorFromStyleAttribute()
+{
+	// The persistent "Icon tab shows nothing" root cause: a huge share of shipped library art -- the whole
+	// icon set -- declares its colour ONLY in the CSS style= attribute ("fill:none;stroke:#000;
+	// stroke-width:1px"), not in fill=/stroke= attributes. The app's own loader lifts style= into attributes
+	// before rendering, but the sole-renderer works on the raw source-of-truth DOM, so it had to read style=
+	// itself. Reading only the attributes resolved to NoPen+NoBrush and painted the art literally invisible.
+	// A style=-authored shape MUST produce ink; that is exactly what this pins.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
+		"<rect id='r' x='4' y='4' width='30' height='30' style='fill:#ff0000;stroke:#000000;stroke-width:2'/>"
+		"</svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	QImage img = renderItemAlone(PEPrimGeom::findById(d.documentElement(), "r"));
+	int red = 0;
+	for (int y = 0; y < img.height(); ++y)
+		for (int x = 0; x < img.width(); ++x)
+			if (img.pixelColor(x, y) == QColor("#ff0000")) ++red;
+	QVERIFY2(red > 200,
+	         qPrintable(QStringLiteral("style=fill was ignored -- red fill ink=%1 (expected hundreds of px)").arg(red)));
+}
+
+void TestPESvgEditor::strokeWidth_setReadBackAndUndo()
+{
+	// Thickness control: set stroke-width on the selection, read it back, undo restores the old value, redo
+	// re-applies. Stroke width is an independent attribute, so the from/to numbers round-trip exactly.
+	PESvgEditor ed;
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 90 45'>"
+		"<rect id='box' x='0' y='0' width='90' height='45' fill='none' stroke='#000000' stroke-width='1'/>"
+		"</svg>")));
+	ed.setDocument(d, "t");
+	ed.handlePress(QPointF(1, 1));                 // select the rect by its body
+	QCOMPARE(ed.selectedStrokeWidth(), 1.0);
+
+	QVERIFY(ed.setSelectedStrokeWidth(7.0));
+	QCOMPARE(ed.selectedStrokeWidth(), 7.0);
+	QVERIFY(ed.canUndo());
+	ed.undo();
+	QCOMPARE(ed.selectedStrokeWidth(), 1.0);        // undo restored the authored width
+	QVERIFY(ed.canRedo());
+	ed.redo();
+	QCOMPARE(ed.selectedStrokeWidth(), 7.0);        // redo re-applied
+}
+
+void TestPESvgEditor::displayColor_overridesAuthoredColor()
+{
+	// The PCB layer recolour is a pure PAINT transform: setDisplayColor must recolour what is painted
+	// WITHOUT touching the element's attributes -- that is what keeps copper #fdde68 on screen while the
+	// saved svg keeps the raw authored colour (the raw file stays the source of truth).
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
+		"<rect id='r' x='4' y='4' width='30' height='30' fill='#123456'/>"
+		"</svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	QDomElement r = PEPrimGeom::findById(d.documentElement(), "r");
+
+	QGraphicsScene scene;
+	auto * item = new PESelfPaintItem();
+	item->setElement(r);
+	item->setDisplayColor("#fdde68");              // the top-copper colour
+	scene.addItem(item);
+	QImage img(40, 40, QImage::Format_ARGB32); img.fill(Qt::white);
+	QPainter p(&img); scene.render(&p, QRectF(0, 0, 40, 40), QRectF(0, 0, 40, 40)); p.end();
+
+	int copper = 0;
+	for (int y = 0; y < 40; ++y)
+		for (int x = 0; x < 40; ++x)
+			if (img.pixelColor(x, y) == QColor("#fdde68")) ++copper;
+	QVERIFY2(copper > 200, "display colour was not painted over the authored fill");
+	// And the DOM is untouched -- the override is display-only, never baked into the file.
+	QCOMPARE(r.attribute("fill"), QString("#123456"));
 }
 
 void TestPESvgEditor::plan_topLevelIdLessLeafIsPaintedWhole()

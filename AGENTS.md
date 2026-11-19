@@ -164,6 +164,37 @@ State-of-record at the time of writing:
   is exactly what killed PCB selection). All three GREEN tests were concealing defects. When you change
   behaviour, grep the suite for tests that encode the OLD contract and rewrite them to the new one with a
   comment saying why -- do not leave a passing-but-wrong golden.
+  **`style="..."` was the blank icon/schematic all along -- the renderer read attributes only.** A
+  large share of shipped library art (the ENTIRE core icon set, 325+ core svgs) declares colour ONLY in the
+  CSS `style` attribute (`style="fill:none;stroke:#000;stroke-width:1px"`), not as `fill=`/`stroke=`
+  attributes. The app's own loader lifts `style=` into attributes before rendering
+  (`TextUtils::fixStyleAttribute`), but the sole-renderer works on the **raw source-of-truth DOM**, so it had
+  to read `style=` itself. `styleOf` read `e.attribute("fill")` and nothing else -> NoPen+NoBrush -> the art
+  "planned fine" (208 units) yet drew literally nothing. This, NOT the planner or the layer filter, is why the
+  Icon tab stayed blank after the filter fix. Fix: `styleOf`/`propFromStyle` (peselfpaintitem.cpp) and
+  `styleAttrOrInherited` (pesvgeditor.cpp) lift the property out of `style=` (real attribute still wins per the
+  SVG cascade). Golden: `selfPaint_readsColorFromStyleAttribute` (a style=-filled rect must produce ink).
+  **Lesson: when art "loads and plans" but renders blank, check the STYLE SOURCE, not the geometry** -- a raw-
+  DOM renderer that skips CSS `style=` silently blanks every style-authored part.
+  **PCB layer colour is now a PAINT transform, never baked in.** The library pcb svg authors copper in
+  arbitrary colours and Fritzing recolours on display (`ItemBase::setUpImage`: copper1 `#fdde68`, copper0
+  `#f9a435`, silkscreen `#000000`/`#444444`); breadboard/schematic/icon are NOT recoloured (authored colours).
+  `rebuildScene` computes the enclosing canonical layer per element (`enclosingLayerId`, walking ancestors --
+  copper0/copper1 share one document so the colour is keyed off the GROUP, not the view) and hands it to
+  `PESelfPaintItem::setDisplayColor`, which overrides fill+stroke at paint time. The DOM is never mutated, so
+  Save stays lossless and no view colour leaks into the file. Golden: `displayColor_overridesAuthoredColor`.
+  **Undo enablement was reading the wrong stack -- "undo doesn't work".** `PESvgEditor` keeps its OWN undo
+  history (`m_undo`/`m_undoPos`, emitted via `undoRedoChanged()`); it never touches the inherited MainWindow
+  `QUndoStack` (`m_undoStack`, still used for metadata/connector edits). The Edit menu bound undo/redo enablement
+  to `m_undoStack::indexChanged`, so the items stayed permanently greyed and Ctrl+Z looked dead even though
+  `PESvgEditor::undo()` works. Fix: `updateEditActions()` reads the ACTIVE editor's `canUndo()/canRedo()`, called
+  from each editor's `undoRedoChanged` signal and on tab switch (`setCurrentViewId`). **A shell that owns several
+  per-view editors must drive toolbar/menu state from the per-editor signal, not an app-global stack it doesn't use.**
+  **Stroke-width (thickness) control (R5b):** `PESvgEditor::setSelectedStrokeWidth(double)`/
+  `selectedStrokeWidth()` read/write the selected element's `stroke-width` (attr or `style=`) and push a
+  `UndoEntry::Kind::Stroke` (stores from/to doubles; undo/redo set the attribute directly -- stroke width is an
+  independent attribute, no geometry replay). The PE status bar hosts a `QDoubleSpinBox` seeded on `elementSelected`
+  and committed on `editingFinished`. Golden: `strokeWidth_setReadBackAndUndo`. Now 67 tests in `test_pesvgeditor`.
   **R5 remaining:** library-at-hand browser, SVG import, create-from-blank (all existed in the deleted
   `PEToolView`/`PESvgImport`/`PEBlankPart` cluster -- 4,912 lines removed in Slice E -- and have NOT been
   rebuilt on the new renderer, so "where are our tools?" is correct: there is nothing there yet beyond

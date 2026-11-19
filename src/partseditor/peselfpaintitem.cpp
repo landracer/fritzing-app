@@ -24,6 +24,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QStyleOptionGraphicsItem>
 #include <QGraphicsScene>
 #include <QGraphicsItem>
+#include <QRegularExpression>
 
 #include "petransform.h"
 
@@ -32,16 +33,31 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 // Resolve one presentation property the way SVG actually defines it: on the element, else inherited from
 // the nearest ancestor that declares it, else `fallback`.
 //
-// This matters because a rendered unit is frequently a CONTAINER whose children declare nothing -- the
-// part author puts stroke/fill on the layer group and lets the primitives inherit it, which is ordinary
-// SVG. Reading only the leaf's own attributes silently produced NoPen + NoBrush, so such art "loaded fine"
-// and drew literally nothing. Reading the leaf alone is what made a whole class of parts look blank rather
-// than broken, and it is invisible in a fixture where every primitive happens to be styled inline.
+// Crucially, a value may be carried either as a real attribute (stroke="#000") OR inside the CSS `style`
+// attribute (style="fill:none;stroke:#000;stroke-width:1px"). Fritzing's own loader lifts the `style`
+// properties into attributes (TextUtils::fixStyleAttribute) before rendering, but the sole-renderer works on
+// the raw source-of-truth DOM, so it must read `style=` itself. A huge share of shipped library art -- the
+// entire icon set included -- declares its colour ONLY in `style=`, so reading attributes alone resolved to
+// NoPen+NoBrush and painted the art literally invisible: the persistent "Icon tab shows nothing" and blank
+// schematic were this, not a planner or filter bug. A real attribute wins over `style=` per SVG's cascade.
+static QString propFromStyle(const QDomElement & e, const QString & prop)
+{
+	const QString style = e.attribute(QStringLiteral("style"));
+	if (style.isEmpty()) return QString();
+	// Match "prop : value" up to the next ';', tolerant of whitespace. Anchor on a non-identifier char so
+	// "stroke" does not also match "stroke-width" (the leading class must not be a word char or '-').
+	const QRegularExpression re(QStringLiteral("(^|[;\\s])%1\\s*:\\s*([^;]*)").arg(QRegularExpression::escape(prop)));
+	const QRegularExpressionMatch m = re.match(style);
+	return m.hasMatch() ? m.captured(2).trimmed() : QString();
+}
+
 static QString styleOf(const QDomElement & el, const QString & prop, const QString & fallback)
 {
 	for (QDomElement e = el; !e.isNull(); e = e.parentNode().toElement()) {
-		const QString v = e.attribute(prop);
+		const QString v = e.attribute(prop);           // real attribute wins (SVG cascade)
 		if (!v.isEmpty()) return v;
+		const QString s = propFromStyle(e, prop);       // else lift it out of the CSS style= attribute
+		if (!s.isEmpty()) return s;
 	}
 	return fallback;
 }
@@ -52,14 +68,14 @@ static Qt::FillRule fillRuleOf(const QDomElement & el) {
 	return Qt::WindingFill;
 }
 
-static void paintOne(QPainter * p, const QDomElement & el, const QPainterPath & path) {
+static void paintOne(QPainter * p, const QDomElement & el, const QPainterPath & path, const QString & displayColor) {
 	const QString stroke = styleOf(el, QStringLiteral("stroke"), QString());
 	bool sok = false;
-	// stroke-width inherits too; a width that never resolves stays hairline.
+	// stroke-width inherits too (attr or style=); a width that never resolves stays hairline.
 	const double swv = styleOf(el, QStringLiteral("stroke-width"), QString()).toDouble(&sok);
 	QPen pen;
 	if (!stroke.isEmpty() && stroke.compare(QStringLiteral("none"), Qt::CaseInsensitive) != 0) {
-		pen.setColor(QColor(stroke));
+		pen.setColor(displayColor.isEmpty() ? QColor(stroke) : QColor(displayColor));
 		pen.setWidthF(sok ? swv : 0.0);
 	} else {
 		pen.setStyle(Qt::NoPen);
@@ -69,7 +85,7 @@ static void paintOne(QPainter * p, const QDomElement & el, const QPainterPath & 
 	if (fill.isEmpty() || fill.compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0) {
 		brush.setStyle(Qt::NoBrush);
 	} else {
-		brush = QBrush(QColor(fill));
+		brush = QBrush(displayColor.isEmpty() ? QColor(fill) : QColor(displayColor));
 		brush.setStyle(Qt::SolidPattern);
 	}
 	QPainterPath styled = path;
@@ -173,5 +189,5 @@ void PESelfPaintItem::paint(QPainter * painter, const QStyleOptionGraphicsItem *
 	// Paint each primitive we own with its own style, in document order. Because PEItemPlan assigned each
 	// primitive to exactly one unit, and this item is that unit, this is the ONLY paint those pixels get.
 	for (const Sub & s : m_subs)
-		paintOne(painter, s.element, s.path * s.transform);
+		paintOne(painter, s.element, s.path * s.transform, m_displayColor);
 }
