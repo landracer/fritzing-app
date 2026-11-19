@@ -159,16 +159,22 @@ public:
 	bool canRedo() const;
 
 	// ---- R5: create tools --------------------------------------------------------
-	// Append a new primitive of `kind` ("rect", "circle", "ellipse", "line", "polyline", "polygon",
-	// "path", "text") to the view's svg, sized and placed in svg user units, and return the id given to
-	// it ("" when the kind is not one of those or the document has no root to write into). The element is
-	// created inside the part's own layer group -- never as a bare sibling of it -- because PEItemPlan
-	// filters top-level groups by the view's declared layers, so art outside a known layer group is
-	// filtered out of the render and of the saved file's layer structure.
+	// Append a new primitive of `kind` ("rect", "circle", "ellipse", "line", "polyline", "polygon") to the
+	// view's svg, sized and placed in svg user units, and return the id given to it ("" when the kind is
+	// not one of those or the document has no root to write into). The element is created inside the part's
+	// own layer group -- never as a bare sibling of it -- so it lands within the part's layer structure.
+	//
+	// `targetLayer` chooses WHICH layer group the shape goes into, resolved by PEViewLayerMap against the
+	// groups that actually exist in this view: pass a copper/layer id ("copper0", "copper1", "silkscreen",
+	// ...) to route the shape there, or an empty string to use the view's sensible default (silkscreen for
+	// PCB, the single layer group elsewhere). This is the hook for "make this shape a via/hole" -- a via is
+	// a pad authored on a copper layer, so the create must be able to target a named copper layer instead of
+	// always defaulting to silkscreen. An unknown/absent target is refused (empty id returned), never
+	// silently appended at the root where it would corrupt a layered part.
 	//
 	// Like every other edit here this is a DOM write, so the document stays the single source of truth,
 	// the create is undoable, and a save persists it.
-	QString createGraphic(const QString & kind, const QRectF & boxPx);
+	QString createGraphic(const QString & kind, const QRectF & boxPx, const QString & targetLayer = QString());
 	// The default box a new graphic gets when the shell has no better idea: centred on the current view
 	// (or the scene), a size that stays a sane fraction of the part, and snapped to the grid when one is
 	// on so a new shape lands on the lattice like everything else.
@@ -178,6 +184,9 @@ public:
 	bool deleteGraphic(const QString & id);
 	// The kinds the create menu offers, in display order.
 	static QStringList creatableKinds();
+	// The layer group ids a new graphic can be routed to in this view (for the create menu). Empty if the
+	// structure is unrecognised. See createGraphic's `targetLayer`.
+	QStringList availableLayers() const;
 
 	const QDomDocument & document() const { return m_doc; }
 	QString currentFilepath() const { return m_filepath; }

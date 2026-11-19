@@ -6,6 +6,7 @@
 #include "peitemplan.h"
 #include "petransform.h"
 #include "peselfpaintitem.h"
+#include <QHash>
 #include "peunits.h"
 #include "pealign.h"
 #include "peviewlayermap.h"
@@ -610,20 +611,70 @@ QStringList PESvgEditor::creatableKinds()
 	         QStringLiteral("line"), QStringLiteral("polyline"), QStringLiteral("polygon") };
 }
 
+// The layer group ids a new graphic can be routed to in THIS view, in tree order, for the create menu.
+// Empty when the structure is unrecognised (the shell then just offers the default). Copper layers are
+// what make "make this a via/hole" possible: a via is a copper pad, so exposing the copper groups here is
+// the difference between a shape that always lands on silkscreen and one that can be placed on a named
+// copper layer.
+QStringList PESvgEditor::availableLayers() const
+{
+	if (m_doc.isNull()) return {};
+	PEViewLayerMap map;
+	map.inspect(m_doc.documentElement());
+	const QList<QString> ids = map.layerIdsFor(ViewLayer::ViewID(viewID()));
+	return QStringList(ids.begin(), ids.end());
+}
+
 int PESvgEditor::viewID() const
 {
-	return int(ViewLayer::idFromXmlName(m_label));
+	// Resolve the editor's own view from the svg label the shell passed to setDocument(). The shell hands
+	// us ViewLayer::viewIDXmlName(id) ("pcbView"/"breadboardView"/...), so reverse exactly that here rather
+	// than calling ViewLayer::idFromXmlName(): that walks a static table that ViewLayer populates lazily
+	// via its init routines, so in a parts-editor launch path that has not run that init it returns
+	// UnknownView even for a real "pcbView" label -- which silently disables the PCB layer routing (the
+	// create-parent map comes up empty and every explicit copper target is refused). The PE must not
+	// depend on the main window's initialization order, so the four view names are mapped locally; they are
+	// stable fzp tags, and this mirrors ViewLayer's own table rather than reaching into its state.
+	static const QHash<QString, ViewLayer::ViewID> kViewByXmlName = {
+		{ QStringLiteral("pcbView"),         ViewLayer::PCBView },
+		{ QStringLiteral("breadboardView"),  ViewLayer::BreadboardView },
+		{ QStringLiteral("schematicView"),   ViewLayer::SchematicView },
+		{ QStringLiteral("iconView"),        ViewLayer::IconView },
+	};
+	return int(kViewByXmlName.value(m_label, ViewLayer::UnknownView));
 }
 
 // The group a new graphic belongs in. Routed through PEViewLayerMap so the shape lands inside the part's
 // layer group: PEItemPlan filters top-level groups by the view's declared layers, so art appended at the
 // <svg> root is invisible in the editor AND lands outside the layer structure in the saved file. The
 // pre-existing comment on the old addPrimitive() recorded exactly that corruption.
-static QDomElement createParentFor(PESvgEditor * editor, const QDomElement & root)
+static QDomElement createParentFor(PESvgEditor * editor, const QDomElement & root,
+                                   const QString & targetLayer)
 {
 	PEViewLayerMap map;
 	map.inspect(root);
-	QDomElement parent = map.resolveParent(root, ViewLayer::ViewID(editor->viewID()));
+	const ViewLayer::ViewID viewID = ViewLayer::ViewID(editor->viewID());
+
+	// An explicit layer target wins, but only if a group with that id actually exists in this view.
+	// Resolving an unknown name to *something* would silently misplace the shape (e.g. a via landing on
+	// silkscreen), so return null and let createGraphic refuse. layerIdsFor already lists the copper groups
+	// for a PCB view, so a copper target needs no special case beyond matching its id.
+	if (!targetLayer.isEmpty()) {
+		if (!map.layerIdsFor(viewID).contains(targetLayer)) return QDomElement();
+		QDomElement exact;
+		std::function<void(const QDomElement &)> find = [&](const QDomElement & e) {
+			for (QDomElement g = e.firstChildElement(QStringLiteral("g")); !g.isNull();
+			     g = g.nextSiblingElement(QStringLiteral("g"))) {
+				if (g.attribute(QStringLiteral("id")) == targetLayer) { exact = g; return; }
+				find(g);
+				if (!exact.isNull()) return;
+			}
+		};
+		find(root);
+		return exact;   // null (=> refused) if the named group vanished
+	}
+
+	QDomElement parent = map.resolveParent(root, viewID);
 	if (parent.isNull() && map.resolveParent(root, ViewLayer::UnknownView).isNull()) {
 		// Unknown layer structure and no copper pair: fall back to the single top-level group the vast
 		// majority of view svgs have (e.g. <g id="schematic">), which is still inside the part rather
@@ -675,7 +726,7 @@ QRectF PESvgEditor::defaultCreateBox() const
 	return box;
 }
 
-QString PESvgEditor::createGraphic(const QString & kind, const QRectF & boxPx)
+QString PESvgEditor::createGraphic(const QString & kind, const QRectF & boxPx, const QString & targetLayer)
 {
 	if (m_doc.isNull()) return QString();
 	const QDomElement root = m_doc.documentElement();
@@ -684,7 +735,7 @@ QString PESvgEditor::createGraphic(const QString & kind, const QRectF & boxPx)
 
 	// Deliberately NOT const: QDomNode::appendChild is a non-const member, and this is the node we
 	// mutate. QDomElement's const-ness is a value-type convenience, not a promise about the document.
-	QDomElement parent = createParentFor(this, root);
+	QDomElement parent = createParentFor(this, root, targetLayer);
 	if (parent.isNull()) return QString();   // nowhere sane to put it; refuse rather than corrupt
 
 	QRectF b = boxPx;
@@ -880,8 +931,20 @@ QPointF PESvgEditor::sceneCentreForZoom() const
 
 void PESvgEditor::zoomActualSize()
 {
-	const QPointF centre = m_scene->sceneRect().center();
-	setZoom(1.0, centre);
+	// "Actual size" means real-world physical size, NOT scale 1.0. A part-svg user unit is 1/90 inch
+	// (Fritzing's SVGDPI convention, and the basis PEUnits already uses for the R2 readout), so a scale of
+	// 1.0 draws one user unit per device pixel -- on a ~90+ dpi monitor that is roughly 90x too small, so
+	// an RJ45 that should fill the view came out a fraction of its real footprint. This is the bug reported
+	// as "Actual Size drops to at least 4-6x smaller than it should be".
+	//
+	// Match the app's own View: MainWindow::actualSize() -> absoluteZoom(dpi*100.0/SVGDPI), where the
+	// zoomable view treats scale 1.0 as 100%. The real-world scale is therefore physicalDpiX()/SVGDPI.
+	// The svg's own width attribute is ignored on purpose -- the app is honest that it cannot measure the
+	// monitor and calls this "only a guess"; inheriting the app's guess keeps the two views consistent.
+	int dpi = physicalDpiX();
+	if (dpi <= 0) dpi = 96;   // some platforms report 0 before the window is mapped
+	const qreal want = static_cast<qreal>(dpi) / PEUnits::SvgDpi;
+	setZoom(want, m_scene ? m_scene->sceneRect().center() : QPointF(0, 0));
 }
 
 void PESvgEditor::resizeEvent(QResizeEvent * event)

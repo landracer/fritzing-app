@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later   Copyright (c) 2026 Fritzing
 
 #include "peitemplan.h"
+#include <QSet>
 #include "peprimitivegeom.h"
 
 #include <functional>
@@ -79,6 +80,30 @@ QVector<Planned> plan(const QDomElement & root, const QStringList & visibleLayer
 {
 	QVector<Planned> out;
 
+	// The layer filter should drop only a top-level group that is a DECLARED sibling layer -- i.e. one whose
+	// id is a known canonical layer but is not among the layers this view declares (so a silkscreen group is
+	// hidden on a copper-only view). It must NEVER drop art that simply isn't a recognised layer group.
+	//
+	// The old rule hid every top-level child whose id was not in visibleLayers, which blanked whole views:
+	// the fzp declares <layer layerId="icon"/> for the icon view, but a great many real icon svgs have no
+	// <g id="icon"> at all -- their art sits directly under <svg> or under a tool-generated group (Inkscape's
+	// g20/g22, "Layer_1", etc.). The filter then discarded all of it and the Icon tab rendered empty, while
+	// breadboard/pcb/schematic happened to name their group after the declared layer and looked fine. A part
+	// with real artwork should never render empty just because its group id does not match the layer id.
+	static const QSet<QString> kKnownLayers = {
+		QStringLiteral("module"), QStringLiteral("breadboard"), QStringLiteral("schematic"),
+		QStringLiteral("icon"), QStringLiteral("pcb"), QStringLiteral("silkscreen"),
+		QStringLiteral("silkscreen0"), QStringLiteral("copper0"), QStringLiteral("copper1"),
+		QStringLiteral("copper2"), QStringLiteral("copper3"), QStringLiteral("copper4"),
+		QStringLiteral("copper5"), QStringLiteral("copper6"), QStringLiteral("copper7"),
+		QStringLiteral("holes"), QStringLiteral("keepout"), QStringLiteral("soldermask"),
+		QStringLiteral("soldermask0"), QStringLiteral("solderpaste"), QStringLiteral("background")
+	};
+	const auto isDeclaredSiblingLayer = [&](const QString & id) {
+		return !visibleLayers.isEmpty() && !id.isEmpty()
+		       && kKnownLayers.contains(id) && !visibleLayers.contains(id);
+	};
+
 	// One step of the descent, applied at every nested level (the top level below calls it per root child):
 	// for each child c,
 	//   - an editable leaf primitive -> emit it (rule 1, selectable/movable);
@@ -105,9 +130,7 @@ QVector<Planned> plan(const QDomElement & root, const QStringList & visibleLayer
 	// special about the top level is the layer filter, which applies to a top-level group's id.
 	for (QDomElement e = root.firstChildElement(); !e.isNull(); e = e.nextSiblingElement()) {
 		const QString id = e.attribute(QStringLiteral("id"));
-		if (!visibleLayers.isEmpty() && !id.isEmpty() && !visibleLayers.contains(id)) {
-			continue;   // layer filter (fzp-declared layers for the active view)
-		}
+		if (isDeclaredSiblingLayer(id)) continue;   // a declared sibling layer the view does not show
 		if (!hasArt(e)) continue;
 		if (isEditableGraphic(e)) { out.append({ id, true }); continue; }
 		const bool group = PEPrimGeom::kindFor(e) == PEPrimGeom::Kind::Group;

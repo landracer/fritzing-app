@@ -187,10 +187,24 @@ void PEMainWindow::initPeMenu()
 	closeAct->setShortcut(QKeySequence::Close);
 
 	QMenu * toolsMenu = menuBar()->addMenu(tr("&Tools"));
-	// One entry per kind the renderer can actually draw AND measure (see PESvgEditor::creatableKinds):
-	// every item creates art that is immediately selectable, movable, resizable, undoable and saved.
+	// One submenu per kind the renderer can actually draw AND measure (see PESvgEditor::creatableKinds):
+	// every item creates art that is immediately selectable, movable, resizable, undoable and saved. Each
+	// submenu offers the default layer plus every layer group the CURRENT view exposes (copper0, copper1,
+	// silkscreen, ...), so a shape can be authored on a chosen layer -- this is what "make this shape a
+	// via / hole on copper" needs. Layers are view-dependent, so they are repopulated on aboutToShow.
 	for (const QString & kind : PESvgEditor::creatableKinds()) {
-		toolsMenu->addAction(tr("New %1").arg(kind), this, [this, kind] { createInCurrentView(kind); });
+		QMenu * kindMenu = toolsMenu->addMenu(tr("New %1").arg(kind));
+		kindMenu->addAction(tr("(default layer)"), this, [this, kind] { createInCurrentView(kind, QString()); });
+		kindMenu->addSeparator();
+		connect(kindMenu, &QMenu::aboutToShow, this, [this, kind, kindMenu] {
+			// Rebuild the layer rows for the active view; drop the default row (index 0) + separator (1).
+			while (kindMenu->actions().size() > 2) delete kindMenu->actions().at(kindMenu->actions().size() - 1);
+			PESvgEditor * editor = editorFor(m_currentViewId);
+			if (editor == nullptr) return;
+			for (const QString & layer : editor->availableLayers()) {
+				kindMenu->addAction(layer, this, [this, kind, layer] { createInCurrentView(kind, layer); });
+			}
+		});
 	}
 	toolsMenu->addSeparator();
 	QAction * delAct = toolsMenu->addAction(tr("&Delete selected"), this, [this] { deleteInCurrentView(); });
@@ -490,17 +504,20 @@ void PEMainWindow::updateZoomLabel()
 	m_zoomLabel->setText(tr("zoom: %1%").arg(qRound(editor->zoom() * 100.0)));
 }
 
-void PEMainWindow::createInCurrentView(const QString & kind)
+void PEMainWindow::createInCurrentView(const QString & kind, const QString & targetLayer)
 {
 	PESvgEditor * editor = editorFor(m_currentViewId);
 	if (editor == nullptr) return;
-	if (editor->createGraphic(kind, QRectF()).isEmpty()) {
+	const QString id = editor->createGraphic(kind, QRectF(), targetLayer);
+	if (id.isEmpty()) {
 		// Say so. A create that silently does nothing is the failure mode this whole surface was built to
 		// remove -- the old parts editor's "Add graphic" was exactly a silent no-op.
-		statusBar()->showMessage(tr("Cannot add a %1: this view has no known layer group to add it to").arg(kind), 5000);
+		statusBar()->showMessage(tr("Cannot add a %1: this view has no matching layer group to add it to").arg(kind), 5000);
 		return;
 	}
-	statusBar()->showMessage(tr("Added %1").arg(kind), 3000);
+	statusBar()->showMessage(targetLayer.isEmpty()
+	                             ? tr("Added %1").arg(kind)
+	                             : tr("Added %1 on layer %2").arg(kind, targetLayer), 3000);
 }
 
 void PEMainWindow::deleteInCurrentView()

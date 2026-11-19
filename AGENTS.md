@@ -111,6 +111,34 @@ State-of-record at the time of writing:
   looked perfectly plausible and measured the wrong view every time. An unrecognised view name is now a
   visible status message. Generalise: **a capture tool that silently ignores an argument is worse than one
   that crashes**, because the output looks like data.
+  **Layer filter blanked whole views -- the Icon tab specifically.** `PEItemPlan::plan(root, visibleLayers)`
+  dropped every top-level child whose id was not in the fzp-declared layer list. The fzp declares
+  `<layer layerId="icon"/>`, but a large number of shipped icon svgs have NO `<g id="icon">` -- the art sits
+  directly under `<svg>` or under a tool-generated group (Inkscape g20/g22, "Layer_1"). The filter discarded
+  all of it, so the Icon tab was empty while breadboard/pcb/schematic happened to name their group after the
+  layer and looked fine. Fix: the filter hides ONLY a group whose id is a KNOWN canonical layer (copperN,
+  silkscreen, schematic, module, icon, ...) that is NOT declared for this view; an unrecognised group id is
+  never hidden. The RJ45 icon went 0 -> 208 primitives planned.
+  **A "why is PCB affected / I can't select" report was NOT a selection bug -- measure it.** `PESvgEditor::
+  viewID()` used `ViewLayer::idFromXmlName(m_label)`, which walks a static table ViewLayer fills lazily; in a
+  parts-editor launch path that has not run that init it returns UnknownView for a real "pcbView" label, so
+  `PEViewLayerMap` came up empty, `availableLayers()` was blank (an empty layer menu), and every explicit
+  copper create target was refused. `viewID()` now maps the four stable fzp xml names locally, so the PE no
+  longer depends on the main window's init order. On the real RJ45 pcb svg, 18 id'd features plan as 18
+  selectable before and after -- the reported PCB breakage did not reproduce; what changed visibly on PCB was
+  `styleOf` (inherited group colour now applied), which made previously-invisible `fill="none"` art appear.
+  That is correct SVG, but it is the "artifact": verify by counting planned/selectable units, not by eye.
+  **Actual Size was ~90x too small, because scale 1.0 is NOT actual size.** A part-svg user unit is 1/90
+  inch (Fritzing's SVGDPI; PEUnits already uses it). `zoomActualSize()` set scale 1.0 = one user unit per
+  device pixel, so an RJ45 came out a fraction of its real footprint. The app's own `MainWindow::actualSize()`
+  is `absoluteZoom(dpi*100.0/SVGDPI)`, i.e. matrix scale `physicalDpiX()/90`; PE now matches it. A test that
+  asserted `zoom()==1.0` had pinned the wrong behaviour -- a golden that agrees with the bug is a golden that
+  hides it. Circle is now resizable UNIFORMLY (r from the larger axis; it stays round), which is why
+  `geom_resizeToCircle` was rewritten rather than left asserting the old "not resizable".
+  **Create can target a named layer** (`createGraphic(kind, box, targetLayer)` + `availableLayers()`): a
+  shape can be authored onto copper0/copper1/silkscreen, the prerequisite for a via/hole (a via is a copper
+  pad). An unknown target is refused, never appended at the root. The Tools ▸ New <kind> submenu repopulates
+  the layer list per active view on aboutToShow because layers are view-dependent.
   **R5 remaining:** library-at-hand browser, SVG import, create-from-blank (all existed in the deleted
   `PEToolView`/`PESvgImport`/`PEBlankPart` cluster -- 4,912 lines removed in Slice E -- and have NOT been
   rebuilt on the new renderer, so "where are our tools?" is correct: there is nothing there yet beyond

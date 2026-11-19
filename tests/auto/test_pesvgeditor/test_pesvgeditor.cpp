@@ -43,6 +43,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QGraphicsScene>
 #include <QGraphicsLineItem>
 #include "pealign.h"
+#include "peunits.h"
 #include <QTemporaryDir>
 #include <QGraphicsView>
 #include <QSettings>
@@ -115,6 +116,9 @@ private slots:
 	void plan_resistorSchematicViewRendersItsBody();
 	void loader_eachViewSelectsItsOwnSvg();
 	void loader_iconViewLoadsTheIconSvg();
+	void plan_iconViewWithoutIconGroupStillRenders();
+	void plan_layerFilterHidesOnlyKnownSiblingLayers();
+	void create_routesShapeToNamedLayerAndRefusesUnknown();
 	void plan_opaqueGroupRenderedWholeUneditable();
 	void plan_noIdAppearsTwice();
 
@@ -595,6 +599,77 @@ void TestPESvgEditor::plan_resistorSchematicViewRendersItsBody()
 		for (int x = 0; x < img.width(); ++x)
 			if (img.pixelColor(x, y) != QColor(Qt::white)) ++ink;
 	QVERIFY2(ink > 1000, qPrintable(QStringLiteral("resistor schematic rendered empty (ink=%1)").arg(ink)));
+}
+
+void TestPESvgEditor::plan_iconViewWithoutIconGroupStillRenders()
+{
+	// The blank-Icon-tab bug, minimal. The fzp declares <layer layerId="icon"/> for the icon view, but a
+	// great many shipped icon svgs have NO <g id="icon"> -- the art sits directly under <svg> or under a
+	// tool-generated group (Inkscape's g20). The old filter dropped every top-level child whose id was not
+	// in visibleLayers, so planning produced NOTHING and the tab rendered empty. A part with real artwork
+	// must never be blank because its group id does not spell the declared layer name.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+		"<g id='g20'><rect x='1' y='1' width='3' height='3' fill='#ff0000'/>"
+		"<circle cx='7' cy='7' r='1'/></g>"
+		"</svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	const auto planned = PEItemPlan::plan(d.documentElement(), {"icon"});
+	QVERIFY2(!planned.isEmpty(),
+	         "icon view planned nothing -- an icon svg with a non-'icon' group id was fully filtered away");
+}
+
+void TestPESvgEditor::plan_layerFilterHidesOnlyKnownSiblingLayers()
+{
+	// The filter's still-correct job: on a view that declares only copper1, the copper0 and silkscreen
+	// groups (recognised sibling layers) are hidden; and an unrecognised group id is NOT hidden, since the
+	// filter cannot claim to know it is foreign art. Both directions are asserted -- a blanket "hide
+	// anything not declared" is exactly what blanked the icon view.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+		"<g id='copper1'><circle id='pad' cx='1' cy='1' r='1'/></g>"
+		"<g id='copper0'><circle id='pad0' cx='2' cy='2' r='1'/></g>"
+		"<g id='silkscreen'><rect id='silk' x='3' y='3' width='1' height='1'/></g>"
+		"<g id='whateverInkscapeMade'><rect id='mystery' x='4' y='4' width='1' height='1'/></g>"
+		"</svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	QStringList ids;
+	for (const auto & p : PEItemPlan::plan(d.documentElement(), {"copper1"})) ids << p.id;
+	QVERIFY2(ids.contains("pad"),      "declared layer copper1 must render");
+	QVERIFY2(ids.contains("mystery"),  "an unrecognised group id must NOT be filtered away");
+	QVERIFY2(!ids.contains("pad0"),    "copper0 (a known sibling layer not declared) must stay hidden");
+	QVERIFY2(!ids.contains("silk"),    "silkscreen (a known sibling layer not declared) must stay hidden");
+}
+
+void TestPESvgEditor::create_routesShapeToNamedLayerAndRefusesUnknown()
+{
+	// "When making a shape it needs a way to define the layer (silkscreen / copper1 / copper2 ...)" and the
+	// via/hole use-case: createGraphic must be able to place a shape on a NAMED copper layer, and must
+	// refuse (empty id, no DOM change) a layer that does not exist rather than dumping it at the root.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<g id='copper1'><g id='copper0'></g></g>"
+		"<g id='silkscreen'></g>"
+		"</svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	PESvgEditor ed;
+	ed.setDocument(d, "pcbView");
+
+	// Default create lands somewhere inside a group (never at the svg root).
+	const QString defId = ed.createGraphic("circle", QRectF(10, 10, 4, 4));
+	QVERIFY2(!defId.isEmpty(), "default create failed");
+
+	// Explicit copper1 target: the new circle must live under copper1, not copper0/silkscreen.
+	const QString c1 = ed.createGraphic("circle", QRectF(20, 20, 4, 4), "copper1");
+	QVERIFY2(!c1.isEmpty(), "create on copper1 failed");
+	QDomElement placed = PEPrimGeom::findById(ed.document().documentElement(), c1);
+	QVERIFY2(!placed.isNull(), "created copper1 shape not found");
+	QCOMPARE(placed.parentNode().toElement().attribute("id"), QString("copper1"));
+
+	// Unknown layer: refused, and the DOM must not have grown.
+	const int beforeCount = ed.document().toString().size();
+	QCOMPARE(ed.createGraphic("circle", QRectF(30, 30, 4, 4), "copper7"), QString());
+	QCOMPARE(ed.document().toString().size(), beforeCount);
 }
 
 void TestPESvgEditor::loader_eachViewSelectsItsOwnSvg()
@@ -1209,18 +1284,24 @@ void TestPESvgEditor::geom_resizeToLine()
 
 void TestPESvgEditor::geom_resizeToCircle()
 {
-	// A <circle> stores cx,cy,r and is round -- it has NO honest per-axis box resize, so it is not resizable.
-	// isResizable is false and resizeTo is a no-op (DOM untouched). This is the R1 decision (a single radius
-	// cannot grow one axis; a uniform corner-scale is handled by move on the path/box kinds, not by a fake
-	// "circle resize"). The old behavior that faked a circle resize by r=min(w,h)/2 is gone.
+	// A <circle> is now resizable, UNIFORMLY. It stores one radius, so it cannot follow a per-axis box the
+	// way a rect does; the honest resize keeps it round and drives r from the larger axis. The old decision
+	// ("a single radius has no honest box resize, so show no grips") left a created circle impossible to
+	// resize -- reported directly ("did a circle, couldn't resize"). Uniform resize is the correct answer,
+	// not the faked per-axis r=min(w,h)/2 that once existed.
 	const char * svg = "<svg xmlns='http://www.w3.org/2000/svg'>"
 	                   "<circle id='c' cx='5' cy='5' r='5'/></svg>";
 	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
 	QDomElement c = byId(d, "c");
-	QVERIFY(!PEPrimGeom::isResizable(c));
-	const QString beforeR = c.attribute("r");
-	QVERIFY(!PEPrimGeom::resizeTo(c, PEPrimGeom::localBounds(c), QRectF(0, 0, 20, 40)));
-	QCOMPARE(c.attribute("r"), beforeR);   // DOM untouched
+	QVERIFY2(PEPrimGeom::isResizable(c), "a circle must be resizable (uniformly)");
+	QVERIFY(PEPrimGeom::resizeTo(c, PEPrimGeom::localBounds(c), QRectF(0, 0, 20, 40)));
+	// Larger axis is the height (40) -> r = 20, re-centred on the box; and it stays a circle (one radius).
+	QCOMPARE(c.attribute("r").toDouble(), 20.0);
+	QCOMPARE(c.attribute("cx").toDouble(), 10.0);
+	QCOMPARE(c.attribute("cy").toDouble(), 20.0);
+	// localBounds stays square (2r x 2r) about the new centre.
+	QRectF b = PEPrimGeom::localBounds(c);
+	QCOMPARE(b.width(), b.height());
 }
 
 void TestPESvgEditor::geom_resizeToPolygonScalesPoints()
@@ -1406,9 +1487,19 @@ void TestPESvgEditor::editor_zoomClampsAndPinsThePivot()
 	         qPrintable(QStringLiteral("pivot drifted by (%1,%2)")
 	                        .arg(afterVp.x() - beforeVp.x()).arg(afterVp.y() - beforeVp.y())));
 
-	// Actual size means exactly one user unit per device pixel.
+	// Actual size means real-world physical size, not one user unit per device pixel. A user unit is
+	// 1/SvgDpi inch (Fritzing's 90 dpi convention), so the scale is physicalDpiX()/SvgDpi -- matching the
+	// app's own MainWindow::actualSize() (absoluteZoom(dpi*100/SVGDPI)). Asserting exactly 1.0 here is what
+	// let the ~90x-too-small RJ45 ship: scale 1.0 is NOT actual size in a 1/90-inch-unit svg.
 	ed.zoomActualSize();
-	QCOMPARE(ed.zoom(), 1.0);
+	const int dpi = ed.physicalDpiX() > 0 ? ed.physicalDpiX() : 96;
+	const qreal want = qreal(dpi) / PEUnits::SvgDpi;
+	QVERIFY2(qAbs(ed.zoom() - want) < 1e-6,
+	         qPrintable(QStringLiteral("actual size zoom=%1, expected dpi/SvgDpi=%2").arg(ed.zoom()).arg(want)));
+	// The load-bearing property, independent of this machine's dpi: actual size is >1 on any normal
+	// monitor (dpi > 90), so a part is drawn at/above its real footprint, never ~90x undersized.
+	QVERIFY2(ed.zoom() > 1.0,
+	         qPrintable(QStringLiteral("actual size should exceed scale 1.0 at %1 dpi, got %2").arg(dpi).arg(ed.zoom())));
 }
 
 void TestPESvgEditor::editor_fitToWindowRecordsTheFittedScale()

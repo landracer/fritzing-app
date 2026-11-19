@@ -165,13 +165,25 @@ bool resizeTo(QDomElement & element, const QRectF & from, const QRectF & to)
             element.setAttribute("points", out.join(QLatin1Char(' ')));
             return true;
         }
-        case Kind::Circle:
+        case Kind::Circle: {
+            // A circle has ONE degree of freedom (r), so it cannot follow a per-axis box: it resizes
+            // uniformly and stays a circle. r is driven by the larger axis so the shape still tracks the
+            // grab, and the box stays square about the centre -- the previous "no honest per-axis resize,
+            // so no grips at all" left a created circle with no way to change its size, which reads as a
+            // broken tool even though the reasoning was defensible. Uniform resize is the honest answer.
+            if (to.width() <= 0 || to.height() <= 0) return false;
+            const double r = qMax(to.width(), to.height()) / 2.0;
+            element.setAttribute("cx", QString::number(to.center().x()));
+            element.setAttribute("cy", QString::number(to.center().y()));
+            element.setAttribute("r",  QString::number(r));
+            return true;
+        }
         case Kind::Path:
         case Kind::Group:
         case Kind::Unknown:
         case Kind::Text:
         default:
-            return false;   // circle is round (no per-axis box resize); path is node-edited; others aren't geometric
+            return false;   // path is node-edited; others aren't box-geometric
     }
 }
 
@@ -182,13 +194,14 @@ bool isResizable(const QDomElement & element)
     if (element.isNull()) return false;
     switch (kindFor(element)) {
         case Kind::Rect:
+        case Kind::Circle:      // uniform resize (see resizeTo): stays round, single 'r' axis
         case Kind::Ellipse:
         case Kind::Line:
         case Kind::Polyline:
         case Kind::Polygon:
             return true;
         default:
-            return false;   // circle is round (no honest box resize); path is node-edited; others aren't geometric
+            return false;   // path is node-edited; text/others aren't box-geometric
     }
 }
 

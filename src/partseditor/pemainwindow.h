@@ -171,7 +171,7 @@ protected:
 	void saveCurrentViewAs();
 	void zoomCurrentView(qreal factor);
 	void updateZoomLabel();
-	void createInCurrentView(const QString & kind);
+	void createInCurrentView(const QString & kind, const QString & targetLayer = QString());
 	void deleteInCurrentView();
 	QAction * m_deleteAct = nullptr;
 	QLabel * m_zoomLabel = nullptr;
