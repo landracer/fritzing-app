@@ -12,7 +12,7 @@
 namespace PEItemPlan {
 
 // A graphic element is *editable* when it has an id AND its kind is a modelled primitive with
-// computable local bounds (rect/circle/ellipse/line/polyline/polygon). `<path>`/`<text>` are not
+// computable bounds (rect/circle/ellipse/line/polyline/polygon). `<path>`/`<text>` are not
 // yet editable (no localBounds / deferred path decode), and a `<g>` is a container, not a leaf.
 static bool isEditableGraphic(const QDomElement & e)
 {
@@ -20,19 +20,18 @@ static bool isEditableGraphic(const QDomElement & e)
 	const bool graphic = k != PEPrimGeom::Kind::Group && k != PEPrimGeom::Kind::Unknown;
 	if (e.attribute(QStringLiteral("id")).isEmpty() || !graphic) return false;
 	// A <path> is editable iff its anchors decode (node-editing works on them); localBounds is deferred for
-	// paths, so use pathAnchors instead. Every other primitive is editable iff it has computable local bounds.
+	// paths, so use pathAnchors instead. Every other primitive is editable iff it has a non-empty box.
 	if (k == PEPrimGeom::Kind::Path) return !PEPrimGeom::pathAnchors(e).isEmpty();
-	return PEPrimGeom::localBounds(e).isValid();
-}
 
-// True when `e` itself is a drawable leaf that is NOT individually addressable -- a primitive or <text>
-// with no id. This is the art the old rule set threw away, and the signal that forces a container to be
-// rendered whole rather than descended into.
-static bool isIdLessArt(const QDomElement & e)
-{
-	const PEPrimGeom::Kind k = PEPrimGeom::kindFor(e);
-	if (k == PEPrimGeom::Kind::Group || k == PEPrimGeom::Kind::Unknown) return false;
-	return e.attribute(QStringLiteral("id")).isEmpty();
+	// "Has a computable box" means the box is non-degenerate in at least ONE axis -- NOT QRectF::isValid().
+	// QRectF::isValid() requires width>0 AND height>0, but a horizontal line (a resistor/pad edge, a
+	// schematic wire) is legitimately height==0 and a vertical one width==0, so isValid() is FALSE for them.
+	// Using it silently dropped every axis-aligned line/edge from the editable set, which is the real cause
+	// of "I can't click/select the pads" on PCB and schematic parts: their pins/pads are straight lines.
+	// A single point (both extents zero, e.g. the two-terminal connector markers) stays non-selectable, as
+	// before, because there is nothing there to click.
+	const QRectF b = PEPrimGeom::localBounds(e);
+	return b.width() > 0.0 || b.height() > 0.0;
 }
 
 // True when any descendant of `e` is an editable graphic (rule for "descend so the pad becomes its
@@ -48,14 +47,15 @@ static bool subtreeHasEditableGraphic(const QDomElement & e)
 	return false;
 }
 
-// True when `e`'s subtree contains id-less art anywhere inside it. A container holding such art cannot be
-// descended into: the walk only emits addressable leaves, so id-less art would fall through every branch
-// and vanish. The whole subtree is rendered as one unit instead.
-static bool subtreeHasIdLessArt(const QDomElement & e)
+// True when `e`'s subtree contains at least one element worth painting -- itself a primitive/<text>, or a
+// descendant that is. Used only to avoid emitting an empty whole-group unit (a group that holds nothing
+// but groups with no leaves adds no ink and no selectable item, so painting it whole is pointless).
+static bool subtreeHasPaintableLeaf(const QDomElement & e)
 {
 	for (QDomElement c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
-		if (isIdLessArt(c)) return true;
-		if (subtreeHasIdLessArt(c)) return true;
+		const PEPrimGeom::Kind k = PEPrimGeom::kindFor(c);
+		if (k != PEPrimGeom::Kind::Group && k != PEPrimGeom::Kind::Unknown) return true;   // a real leaf
+		if (subtreeHasPaintableLeaf(c)) return true;
 	}
 	return false;
 }
@@ -107,36 +107,35 @@ QVector<Planned> plan(const QDomElement & root, const QStringList & visibleLayer
 	// One step of the descent, applied at every nested level (the top level below calls it per root child):
 	// for each child c,
 	//   - an editable leaf primitive -> emit it (rule 1, selectable/movable);
-	//   - anything else carrying art -> emit it whole (rule 2, uneditable), under its own id or a
-	//     synthetic one when it has none;
-	//   - otherwise (a group with editable descendants and no id-less art anywhere inside) -> descend
-	//     into it (rule 3), so the pad inside becomes its own item rather than the group being painted
-	//     whole over it.
+	//   - a group WITH an editable descendant -> descend into it (rule 3), so each pad/pin inside becomes
+	//     its own selectable item. Any id-less art in that subtree is NOT lost: the self-paint renderer
+	//     resolves fill/stroke through the ancestor chain (styleOf), so an id-less line still paints with
+	//     its group's colour even though it is not individually selectable.
+	//   - anything else carrying art -> emit it whole (rule 2, uneditable), under its own id or a synthetic
+	//     one when it has none (opaque art like a breadboard body or a schematic zig-zag).
 	std::function<void(const QDomElement &)> walk = [&](const QDomElement & e) {
 		for (QDomElement c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
 			if (isEditableGraphic(c)) { out.append({ c.attribute(QStringLiteral("id")), true }); continue; }
 			if (!hasArt(c)) continue;                       // comments, <defs>, metadata: nothing to paint
 			const bool group = PEPrimGeom::kindFor(c) == PEPrimGeom::Kind::Group;
-			// A group whose entire subtree is editable art is descended so each pad/pin stays selectable;
-			// anything else (opaque art, or a mix) is painted whole so nothing is dropped.
-			if (group && subtreeHasEditableGraphic(c) && !subtreeHasIdLessArt(c)) { walk(c); continue; }
+			if (group && subtreeHasEditableGraphic(c)) { walk(c); continue; }
+			if (group && !subtreeHasPaintableLeaf(c)) continue;   // empty group: no ink, no item
 			out.append({ unitIdFor(c), false });
 		}
 	};
 
-	// Top level: for each direct child of <svg>, apply the visibleLayers layer filter (non-empty -> only the
-	// declared layers), then either emit an opaque whole-group unit, a top-level editable leaf, or descend.
-	// `walk(root)` handles the descend/leaf/whole-group decision identically at every level; the only thing
-	// special about the top level is the layer filter, which applies to a top-level group's id.
+	// Top level: for each direct child of <svg>, apply the layer filter (see isDeclaredSiblingLayer), then
+	// either emit an opaque whole-group unit, a top-level editable leaf, or descend. `walk(root)` handles
+	// the descend/leaf/whole-group decision identically at every level; the only thing special about the top
+	// level is the layer filter, which applies to a top-level group's id.
 	for (QDomElement e = root.firstChildElement(); !e.isNull(); e = e.nextSiblingElement()) {
 		const QString id = e.attribute(QStringLiteral("id"));
 		if (isDeclaredSiblingLayer(id)) continue;   // a declared sibling layer the view does not show
 		if (!hasArt(e)) continue;
 		if (isEditableGraphic(e)) { out.append({ id, true }); continue; }
 		const bool group = PEPrimGeom::kindFor(e) == PEPrimGeom::Kind::Group;
-		// A top-level group whose subtree is entirely editable art: descend into it so its editable leaves
-		// become items. Otherwise emit it whole (rule 2), synthetic-id'd if it has none.
-		if (group && subtreeHasEditableGraphic(e) && !subtreeHasIdLessArt(e)) { walk(e); continue; }
+		if (group && subtreeHasEditableGraphic(e)) { walk(e); continue; }
+		if (group && !subtreeHasPaintableLeaf(e)) continue;
 		out.append({ unitIdFor(e), false });
 	}
 	return out;

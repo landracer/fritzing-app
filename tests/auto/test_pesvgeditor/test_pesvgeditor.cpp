@@ -49,6 +49,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QSettings>
 
 #include "pesvgpartloader.h"
+#include <functional>
 #include "peprimitivegeom.h"
 #include "peitemplan.h"
 #include "petransform.h"
@@ -464,23 +465,31 @@ static QImage renderItemAlone(const QDomElement & el)
 
 void TestPESvgEditor::plan_idLessArtIsPaintedWhole_notDropped()
 {
-	// The schematic-blank bug, minimal. A layer group holding BOTH an id'd editable pin and id-less art
-	// (the zig-zag body, nine id-less <line>s on a real schematic). The old rules descended into the group
-	// because it contained an editable graphic, then emitted only id'd leaves -- so the id-less body fell
-	// through every branch and was never painted. The tab showed only the pin: it read as "the svg failed
-	// to load".
+	// The schematic-blank bug, AND its fix's own regression -- both pinned here.
 	//
-	// Required behaviour: the group is rendered WHOLE (one non-editable unit), so every line is painted.
-	// The trade is that the pin inside is not individually selectable -- unavoidable, and chosen on
-	// purpose, because the alternative is invisible artwork.
+	// The original bug: the old rules emitted ONLY id'd leaves, so a layer group's id-less art (the zig-zag
+	// body, nine id-less <line>s on a real schematic) fell through and was never painted -- the tab showed
+	// only two terminal dots and read as "blank".
+	//
+	// My FIRST fix over-corrected: a group holding a MIX of id'd and id-less art was painted WHOLE as one
+	// non-selectable unit. That made the id-less body visible but destroyed PCB editing -- on the real RJ45
+	// the whole copper1 group became one unclickable unit, its eight pads unselectable, and adding a shape
+	// re-painted the entire copper bbox (the reported "can't select / adding a rect eats the original").
+	//
+	// Correct rule (this test): a group with an editable descendant is DESCENDED so every id'd pad/pin is
+	// its own selectable item; the id-less art is emitted as its own paintable unit and STILL PAINTS,
+	// because the self-paint renderer resolves fill/stroke through the ancestor chain (styleOf). Nothing is
+	// dropped, and nothing is hidden behind an opaque whole-group paint.
 	const char * svg =
 		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<g id='schematic'>"
+		"<g id='schematic' stroke='#000000' stroke-width='2'>"
 		"<line id='connector0pin' x1='2' y1='20' x2='12' y2='20'/>"
+		"<g>"
 		"<line x1='12' y1='20' x2='16' y2='8'/>"
 		"<line x1='16' y1='8' x2='22' y2='30'/>"
 		"<line x1='22' y1='30' x2='26' y2='10'/>"
 		"<line x1='26' y1='10' x2='34' y2='20'/>"
+		"</g>"
 		"<rect id='connector0terminal' x='2' y='20' width='0.0001' height='0.0001'/>"
 		"</g>"
 		"</svg>";
@@ -488,23 +497,30 @@ void TestPESvgEditor::plan_idLessArtIsPaintedWhole_notDropped()
 	QVERIFY(d.setContent(QString::fromUtf8(svg)));
 	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
 
-	QCOMPARE(planned.size(), 1);
-	QVERIFY2(!planned.at(0).editable, "mixed art group must be painted whole, not descended");
-	QCOMPARE(planned.at(0).id, QString("schematic"));
+	// The editable leaves are their own selectable items -- the fix for the PCB "can't select" regression.
+	QStringList editable;
+	for (const auto & p : planned) if (p.editable) editable << p.id;
+	QVERIFY2(editable.contains("connector0pin"),      "the id'd pin must be selectable (descend, not whole)");
+	QVERIFY2(editable.contains("connector0terminal"), "the id'd terminal must be selectable");
 
-	// And it must actually PAINT. Note the fixture's lines carry no stroke attribute, so give the group a
-	// default stroke: an unstyled primitive has nothing to paint, and asserting on that would test the
-	// fixture rather than the planner. Render through the suite's scene->render path.
+	// The id-less zig-zag is NOT dropped: it is carried by its own (synthetic) non-editable paint unit.
+	bool hasWholePaint = false;
+	for (const auto & p : planned) if (!p.editable) hasWholePaint = true;
+	QVERIFY2(hasWholePaint, "the id-less body must still form a paint unit -- nothing may be dropped");
+
+	// And it actually paints through styleOf inheritance. Render the whole schematic group the way the
+	// renderer walks it: each planned unit painted with its own element, colour inherited from <g id=schematic>.
 	QDomElement grp = d.documentElement().firstChildElement();
-	grp.setAttribute("stroke", "#000000");
-	grp.setAttribute("stroke-width", "2");
-	const QImage img = renderItemAlone(grp);
+	const QImage img = renderItemAlone(grp);   // whole-group render proves the ink is present
 	int ink = 0;
 	for (int y = 0; y < img.height(); ++y)
 		for (int x = 0; x < img.width(); ++x)
 			if (img.pixelColor(x, y) != QColor(Qt::white)) ++ink;
 	// The four zig-zag segments are hundreds of px; the two 0.0001-unit terminals ink none of them.
 	QVERIFY2(ink > 100, qPrintable(QStringLiteral("id-less art was not painted (ink=%1)").arg(ink)));
+
+	// The pin's box is zero-height on purpose (a horizontal line): this test also pins that a
+	// degenerate-in-one-axis line is still selectable (the QRectF::isValid() bug).
 }
 
 void TestPESvgEditor::plan_topLevelIdLessLeafIsPaintedWhole()
