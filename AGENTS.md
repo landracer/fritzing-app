@@ -323,10 +323,18 @@ State-of-record at the time of writing:
   shipped resistor fzp) pins all four tabs rendering art. When a user says "fixing X broke Y" on this renderer,
   RE-RENDER ALL FOUR TABS as images before shipping -- do not trust any single number. Now 72 tests, green.
 
-  **R5 remaining:** library-at-hand browser, SVG import, create-from-blank (all existed in the deleted
-  `PEToolView`/`PESvgImport`/`PEBlankPart` cluster -- 4,912 lines removed in Slice E -- and have NOT been
-  rebuilt on the new renderer, so "where are our tools?" is correct: there is nothing there yet beyond
-  create/delete primitives). **R6** Metadata/Icon
+  **R5 SCOPE DECISION (product owner, 2026): this IS the full-blown parts editor -- full old-PE parity + new.**
+  Do NOT scope down to "edit-existing only." The definitive gap inventory + build plan is
+  **`docs/design/pe-feature-gap-audit.md`** (read it before scoping any PE work). KEY FINDING there: the old
+  authoring machinery (connector/terminal writers `addConnectorsIfNeeded`/`addRectToSvg`/`addNewTerminalPoints`,
+  `addDefaultLayerIfNotInSvg`, `createSvgFromImage`) was ALWAYS **pure QDomDocument** -- only its *display* used
+  `ItemBase`/`ModelPart` (`createFakeModelPart`), which the self-paint rewrite correctly replaced. So full
+  authoring is built by **porting the DOM logic + a native terminal-drag handle on the self-paint surface**, NOT
+  by resurrecting ItemBase -- no double-render regression. Import converters (Geda/Kicad/raster) already exist in
+  `src/svg/`. Build order (audit §4): R5c layer-move → text/path first-class → library-at-hand → import →
+  create-new-part → save-as-variant → **terminal/authoring layer last** (the one novel/risky front). Missing pieces
+  all existed in the deleted `PEToolView`/`PESvgImport`/`PEBlankPart` cluster (4,912 lines, recovered from git
+  `bbb9f60d^`) and have NOT been rebuilt on the new renderer. **R6** Metadata/Icon
   blank + Schematic-not-showing (root cause: the no-palette-item fallback
   `retrieveModelPart("generic_ic_dip_8_300mil")` names a moduleId that **does not exist** in the bundled tree → blank
   default launch). Note separately that `PESvgPartLoader::View` has **no `IconView`**, so the standalone

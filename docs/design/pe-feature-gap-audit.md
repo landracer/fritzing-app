@@ -1,0 +1,120 @@
+# Parts Editor — feature-gap audit (old `PartsEditorView` → new sole-renderer)
+
+> **Purpose.** A definitive, evidence-based inventory of what the DELETED parts editor could do that the
+> current sole-renderer (`PEMainWindow` + `PESvgEditor`) cannot, so R5+ is scoped once and we never
+> "come back" to a missing feature by surprise. Old cluster recovered from git commit `bbb9f60d^`
+> (`src/partseditor/obsolete/*`, `pegraphicsitem`, `pesvgview`, `petoolview`; ~4,900 lines). Current
+> surface: `src/partseditor/*`. Roadmap slices R1–R6: `docs/design/pe-editor-roadmap.md`.
+
+## 0. The one architectural fact that drives the whole gap
+
+The OLD editor rendered the part **through the real app view stack** (`ItemBase`/`PaletteItem` +
+`QSvgRenderer`, `createFakeModelPart`, `addDefaultLayers`), so it could **author the SVG DOM that the app
+needs**: it injected `<g id="connectors">` with per-view terminal-point primitives (`addConnectorsIfNeeded`,
+`updateTerminalPoints`, `showTerminalPoints`), and could create a part **from nothing** (a `.img` → `createSvgFromImage`).
+
+The NEW editor is a **raw SVG editor** (raw-source-of-truth load, no recolour) and, as it stands, edits art that is
+ALREADY there — it does not yet mint the connector-terminal geometry that netlist/DRC depend on. **But this is a
+GAP TO FILL, not a limitation of the architecture** — see §3: the terminal/connector writers are pure-DOM and
+portable onto the self-paint surface. This is the biggest functional gap and what gates the authoring slices.
+
+## 1. What the NEW editor HAS (parity or better — do NOT rebuild)
+
+| Capability | New owner | Notes |
+|---|---|---|
+| Render all 4 views (bb/sch/pcb/icon) via self-paint | `PESvgEditor`+`PEItemPlan`+`PESelfPaintItem` | the multi-week-fixed render path |
+| Select / move / resize / path-node-edit / undo-redo | `PESvgEditor`, `PEPrimGeom` | |
+| Save / Save As (lossless raw round-trip) | `PESvgEditor::saveToPath`, `PEViewWriter` | |
+| Units readout px/in/mm/mil (display-only) | `peunits`, R2 | |
+| Zoom (wheel+menu) / fit / actual-size | R4 | |
+| Create primitives rect/circle/ellipse/line/polyline/polygon, layer-targeted | R5a | **not path/text** (not yet move/resize-able) |
+| Delete selected | `PEMainWindow::deleteInCurrentView` | |
+| Alignment guides + grid snap | R3 | |
+| Stroke-width edit | status-bar spinbox | |
+| **Metadata editing** (title/family/tags/properties/history) | `PEMetadataView`+`pemainwindow` | RETAINED from old PE |
+| **Connectors metadata editing** (name/type/SMD/count/remove) | `PEConnectorsView`+`pemainwindow` | metadata only — see gap #2 |
+
+## 2. MISSING vs the old editor (the real list)
+
+| # | Feature (old owner) | Status | Severity | Blocks |
+|---|---|---|---|---|
+| M1 | **Create new part from scratch** (blank; `createFakeModelPart`, from-`.img` `createSvgFromImage`) | absent | HIGH | the whole "author new parts" use case |
+| M2 | **Terminal-point authoring / `connectors` layer injection** (`addConnectorsIfNeeded`/`updateTerminalPoints`/`showTerminalPoints`) | absent | HIGH | correctness of any NEW/modified part for netlist & DRC |
+| M3 | **Import external SVG / raster image as a view** (`createSvgFromImage`) | absent | MED | M1 |
+| M4 | **Library-at-hand browser / pull existing part graphics in** (`setPaletteModel`/`addFixedToBottomRight`) | absent | MED | R5 toolbox richness |
+| M5 | **Create `<text>` / `<path>` primitives** | absent (created-but-uneditable kinds excluded) | MED | real symbol authoring |
+| M6 | **New-variant flow** (`makeNewVariant`+`makeDirName`+`makeSvgFileName`) | partial (helpers exist; no UI flow) | MED | non-destructive "save as new part" |
+| M7 | **Fix-unavailable-fonts dialog** (`fixFontsDialog`, `fixFonts`, `removeFontFamilySingleQuotes`) | absent | LOW | text parts with missing fonts |
+| M8 | **Copy svg to destination / friendlier filename / temp-rename** (`copySvgFileToDestiny`, `setFriendlierSvgFileName`, `copyToTempAndRenameIfNecessary`) | absent | MED | M1/M6 |
+| M9 | **Mismatching-connector cross-view validation** (`mismatchingconnectorwidget`, `checkConnectorLayers`, `setMismatching`) | absent | MED | connector correctness UX |
+
+## 3. THE KEY FINDING (corrected) — full-blown authoring IS viable WITHOUT regressing the renderer
+
+DECISION (2026, product owner): the target is a **full-blown parts editor** — full parity with the old PE plus the
+new surface. Do NOT scope down. The earlier "edit-existing only" recommendation was WRONG and is retracted here.
+
+Why full scope is safe (evidence, not optimism — this is what de-risks the "will this resurrect the double-render
+weeks" fear):
+
+**The old authoring machinery was ALWAYS pure-DOM; only its DISPLAY used ItemBase.** Reading the deleted source
+(`bbb9f60d^:src/partseditor/obsolete/partseditorview.cpp`) line by line:
+- `addConnectorsIfNeeded` → computes a rect → `addRectToSvg(svgDom, svgId, svgRect, connectorsLayerId)` — writes
+  `<g id="connectors">` terminal primitives into the **QDomDocument**. No `ModelPart` in the serialization path.
+- `addDefaultLayerIfNotInSvg` → builds `<g id=...>` and moves children — pure DOM.
+- `updateTerminalPoints` → `removeTerminalPoints` + `addNewTerminalPoints` into `svgDom` — the **output** is DOM;
+  only the **input** (where the user dragged a terminal handle) came from the old `ConnectorItem` overlay.
+- `createSvgFromImage` → delegates to converters that are **still in the tree today**: `GedaElement2Svg`
+  (`.fp`), `KicadSchematic2Svg`/`KicadModuleDialog` (`.lib`), `Kicad2Svg`/`KicadModule2Svg`, `x2svg` (raster).
+- `createFakeModelPart` + `ItemBase`/`PaletteItem`/`QSvgRenderer` — this was the old **display + terminal-drag
+  overlay ONLY**. That is exactly the layer the self-paint rewrite correctly replaced, and it must NOT come back.
+
+**Therefore:** full authoring = port the pure-DOM authoring/serialization logic into `PESvgEditor` and build a
+**native terminal-drag affordance on the self-paint surface** (a selectable handle bound to a `ConnectorItem`-free
+model), rendering through the *same* self-paint item that already fixed the bolt/blank/see-saw bugs. We keep the
+correct renderer and gain authoring — **no double-render, no ItemBase regression.** The rewrite was NOT wasted;
+it gave us the render foundation the full editor needs.
+
+What actually has to be built (each lands green + golden, no circles):
+- **A. Create-new-part from scratch** (M1): seed blank/four-view svg (reuse a shipped part as the template since
+  no `generic*` dir exists — see `pemainwindow.cpp:681` note), then edit. Entry point: currently only
+  `Edit (new parts editor)` exists (`mainwindow_menu.cpp:993`); add a "New part" path.
+- **B. Authoring serialization, ported from DOM logic** (M2/M8): `addRectToSvg`, `addConnectorsIfNeeded`,
+  `addNewTerminalPoints`/`removeTerminalPoints`, `addDefaultLayerIfNotInSvg`, temp/filename logic — as pure
+  functions over `QDomDocument` (reusable verbatim from git).
+- **C. Terminal-handle editing on the self-paint surface** (M2 UI): the one genuinely new interaction — a draggable
+  connector-terminal grip per view, no `ConnectorItem`.
+- **D. Import** (M3): wrap the existing converters (`GedaElement2Svg`/`Kicad*`/raster) behind File ▸ Import.
+- **E. Save-as-new-variant** (M6/M8): the `makeNewVariant`/`makeDirName`/`makeSvgFileName` helpers already exist;
+  wire the flow.
+- **F. `<text>`/`<path>` first-class create+edit** (M5): text now renders; give path box-resize (or accept
+  node-edit-only) so both are created AND editable.
+- **G. Library-at-hand browser** (M4): pick an existing part's graphic → insert into the current view's DOM.
+- **H. fix-unavailable-fonts** (M7): port `fixFontsDialog` (self-contained).
+
+## 4. Proposed sequencing (full-blown editor; each = green slice + golden + manual check)
+
+Ordered so each slice is independently valuable and the risky/novel work (terminal handles) is isolated:
+
+1. **R5a (DONE):** create rect/circle/ellipse/line/polyline/polygon, layer-targeted.
+2. **R5b (DONE):** stroke-width control.
+3. **R5c:** move an existing selected object to another layer (user-requested; small, self-contained, pairs with create-layer).
+4. **F (M5):** make `<text>` + `<path>` fully first-class (create + select + edit) — unlocks symbol authoring.
+5. **G (M4):** library-at-hand browser → insert an existing part's graphic into the current view.
+6. **D (M3):** File ▸ Import (wrap existing Geda/Kicad/raster converters).
+7. **A (M1):** create-new-part from scratch (template-seed + "New part" entry point).
+8. **E (M6/M8):** save-as-new-variant flow (helpers already exist).
+9. **B + C (M2):** the authoring/terminal layer — port the pure-DOM connector/layer writers, then build the
+   native terminal-drag handle on the self-paint surface. **The largest + most novel slice; do it after the
+   editor is otherwise feature-complete so it is the only open front.** This is what makes new parts
+   netlist/DRC-correct, so it is verified against the real app (does the authored part connect in a sketch).
+10. **H (M7):** fix-unavailable-fonts on open.
+
+Do R5c → F → G → D → A → E first (all low-risk, mostly reuse/ports), then B+C last as the single big front.
+Nothing in 3–8 requires ItemBase or risks the renderer; only B+C touches new interaction, and even it renders
+through the fixed self-paint path.
+
+## 5. Guardrails carried from the render saga
+- Reproduce against the EXACT file (title→fzp→`<layers image>`→svg); re-render all four tabs after any shared-render change.
+- Don't trust a single dark-pixel number; render the scene on white and count dark-or-non-neutral.
+- Don't reintroduce the QtSvg-isolation double-render; keep self-paint per planned unit.
+- Nested copper confinement: a leaf edit under copper0/copper1 must not disturb the sibling layer group.
