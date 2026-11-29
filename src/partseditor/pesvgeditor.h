@@ -208,6 +208,17 @@ public:
 	// structure is unrecognised. See createGraphic's `targetLayer`.
 	QStringList availableLayers() const;
 
+	// ---- R5c: move a selected graphic to another layer --------------------------
+	// Re-parent the SELECTED id'd graphic into the layer group `targetLayer` (resolved by PEViewLayerMap
+	// against the groups that actually exist in this view; see createGraphic's `targetLayer`). Returns the
+	// id actually moved, or "" when there is no selection / the element is not an editable graphic (a
+	// top-level layer group or id-less art is refused) / the target is not a layer of this view / the
+	// element is already directly in the target group. Geometry is untouched (flattened/absolute, so it
+	// looks identical after the move) -- only the containing <g> changes, which is what changes its
+	// electrical/silkscreen role and its display colour. Fully undoable (UndoEntry::Kind::MoveToLayer
+	// restores the exact original parent group + child index).
+	QString moveSelectedToLayer(const QString & targetLayer);
+
 	const QDomDocument & document() const { return m_doc; }
 	QString currentFilepath() const { return m_filepath; }
 	void setFilepath(const QString & path) { m_filepath = path; }
@@ -306,7 +317,7 @@ private:
 		// the document to find, and after a create an undo has to REMOVE it. So they carry the element
 		// (a shallow clone plus its recorded parent index) and reverse themselves by re-inserting or
 		// removing that clone. Id-based kinds leave `element` null and are unaffected.
-		enum class Kind { Move, Resize, Anchor, Create, Delete, Stroke };
+		enum class Kind { Move, Resize, Anchor, Create, Delete, Stroke, MoveToLayer };
 		Kind kind = Kind::Move;
 		QString id;
 		QPointF delta;              // Move (applied forward on redo, negated on undo)
@@ -324,6 +335,11 @@ private:
 		// undo can only guess, and would happily restore a deleted graphic into a DIFFERENT group,
 		// silently reordering the part.
 		QDomElement parent;
+		// MoveToLayer: the layer group the element moved INTO and its slot there. `parent`/`parentIndex`
+		// already record the FROM group + slot; these add the TO group + slot so both directions replay
+		// exactly (redo = toGroup/toInt, undo = parent/parentIndex). Tracked as live nodes like `parent`.
+		QDomElement toGroup;
+		int         toIndex = -1;
 	};
 
 	// Push an edit onto the undo stack (dropping any redo tail) and signal dirty/undo-redo changed.

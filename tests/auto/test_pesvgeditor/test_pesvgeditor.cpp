@@ -194,6 +194,10 @@ private slots:
 	void editor_unitSwitchReformatsTheLiveSelectionReadout();
 	void editor_unitSwitchIsDisplayOnly();
 	void editor_hoverEmitsCursorInUnitAndDoesNotSelect();
+
+	// R5c: move a selected graphic to another layer (re-parent), and full undo/redo of that move.
+	void editor_moveSelectedToLayer();
+	void editor_moveSelectedToLayerRefusesAndIsNoop();
 };
 
 void TestPESvgEditor::colourise_recognisesPcbLayers()
@@ -946,6 +950,81 @@ void TestPESvgEditor::create_routesShapeToNamedLayerAndRefusesUnknown()
 	const int beforeCount = ed.document().toString().size();
 	QCOMPARE(ed.createGraphic("circle", QRectF(30, 30, 4, 4), "copper7"), QString());
 	QCOMPARE(ed.document().toString().size(), beforeCount);
+}
+
+void TestPESvgEditor::editor_moveSelectedToLayer()
+{
+	// R5c: move the selected graphic to a named layer of this view by re-parenting it. This is the edit
+	// counterpart of createGraphic's targetLayer and the prerequisite for turning a silkscreen shape into
+	// a copper via. The graphic must land in the target layer group with its geometry byte-identical (it is
+	// flattened/absolute, so a re-parent does not move it visually), then undo must restore the EXACT
+	// original parent group, and redo must move it forward again.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<g id='copper1'><g id='copper0'></g></g>"
+		"<g id='silkscreen'><rect id='r' x='10' y='10' width='4' height='4' stroke='#000' stroke-width='0.1'/></g>"
+		"</svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	PESvgEditor ed;
+	ed.setDocument(d, "pcbView");
+	ed.handlePress(QPointF(12, 12));                     // select the rect body (inside 10..14)
+	QCOMPARE(ed.selectedId(), QString("r"));
+
+	const QString before = ed.document().toString();
+	const QString moved = ed.moveSelectedToLayer("copper1");
+	QCOMPARE(moved, QString("r"));
+	QDomElement el = PEPrimGeom::findById(ed.document().documentElement(), "r");
+	QVERIFY(!el.isNull());
+	QCOMPARE(el.parentNode().toElement().attribute("id"), QString("copper1"));   // reparented
+	// Geometry is untouched by a re-parent (only the containing <g> changed).
+	QCOMPARE(el.attribute("x"), QString("10"));
+	QCOMPARE(el.attribute("y"), QString("10"));
+	QCOMPARE(el.attribute("width"), QString("4"));
+	QVERIFY(ed.document().toString() != before);
+
+	ed.undo();                                           // back into silkscreen
+	el = PEPrimGeom::findById(ed.document().documentElement(), "r");
+	QCOMPARE(el.parentNode().toElement().attribute("id"), QString("silkscreen"));
+	// Undo restores the ORIGINAL slot too: r was the sole child of silkscreen, so silkscreen must again
+	// contain r and copper1 must be empty of it (no leftover clone from a re-insert).
+	QCOMPARE(el.parentNode().toElement().childNodes().count(), 1);
+	QCOMPARE(ed.document().toString(), before);
+
+	ed.redo();                                           // forward into copper1 again
+	el = PEPrimGeom::findById(ed.document().documentElement(), "r");
+	QCOMPARE(el.parentNode().toElement().attribute("id"), QString("copper1"));
+}
+
+void TestPESvgEditor::editor_moveSelectedToLayerRefusesAndIsNoop()
+{
+	// Every refusal path must return "" and leave the DOM byte-for-byte identical -- a move that silently
+	// misplaces art (a via onto silkscreen, or a layer group nested into another layer) is the corruption
+	// createGraphic already refuses, so moveSelectedToLayer refuses the same way.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<g id='copper1'><g id='copper0'></g></g>"
+		"<g id='silkscreen'><rect id='r' x='10' y='10' width='4' height='4' stroke='#000' stroke-width='0.1'/></g>"
+		"</svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	PESvgEditor ed;
+	ed.setDocument(d, "pcbView");
+
+	// (a) nothing selected -> refused.
+	QCOMPARE(ed.moveSelectedToLayer("copper1"), QString());
+
+	ed.handlePress(QPointF(12, 12));
+	QCOMPARE(ed.selectedId(), QString("r"));
+	const QString snap = ed.document().toString();
+
+	// (b) unknown layer for this view -> refused, DOM unchanged.
+	QCOMPARE(ed.moveSelectedToLayer("copper7"), QString());
+	QCOMPARE(ed.document().toString(), snap);
+
+	// (c) already directly in the target group -> no-op, no undo entry pushed.
+	const bool undoableBefore = ed.canUndo();
+	QCOMPARE(ed.moveSelectedToLayer("silkscreen"), QString());
+	QCOMPARE(ed.document().toString(), snap);
+	QCOMPARE(ed.canUndo(), undoableBefore);              // no empty undo step was pushed
 }
 
 void TestPESvgEditor::editor_realIconTabRenders()

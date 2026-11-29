@@ -969,6 +969,53 @@ bool PESvgEditor::deleteGraphic(const QString & id)
 	return true;
 }
 
+QString PESvgEditor::moveSelectedToLayer(const QString & targetLayer)
+{
+	if (m_doc.isNull() || targetLayer.isEmpty() || m_selectedId.isEmpty()) return QString();
+	const QDomElement root = m_doc.documentElement();
+	if (root.isNull()) return QString();
+	QDomElement el = PEPrimGeom::findById(root, m_selectedId);
+	if (el.isNull()) return QString();
+
+	// Refuse, exactly as deleteGraphic does, to relocate anything that is not an editable graphic: an
+	// id-less element is unselectable art, and a direct child of <svg> IS a layer group -- moving a layer
+	// group into another layer would nest layers and reorder the part.
+	if (!el.hasAttribute(QStringLiteral("id"))) return QString();
+	for (QDomElement c = root.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+		if (c == el) return QString();
+
+	// Resolve the target exactly as creation does: it must be a layer group that genuinely exists in THIS
+	// view. Silently relocating to a mis-resolved group is the "a via landed on silkscreen" bug createGraphic
+	// already refuses, so reuse createParentFor (which returns null for an unknown name in this view).
+	const QDomElement toGroup = createParentFor(this, root, targetLayer);
+	if (toGroup.isNull()) return QString();
+	const QString toGroupId = toGroup.attribute(QStringLiteral("id"));
+
+	QDomElement fromGroup = el.parentNode().toElement();
+	// appendChild is a non-const QDomNode member, so operate on a freshly resolved (mutable) handle to the
+	// target group rather than the const one createParentFor returns. Ids are unique by construction, so
+	// findById(toGroupId) is the same live group.
+	QDomElement mutableTo = PEPrimGeom::findById(root, toGroupId);
+	if (mutableTo.isNull() || fromGroup == mutableTo) return QString();   // already there, or the group vanished
+
+	// Record the exact FROM group + slot and TO group + slot BEFORE reparenting, so undo restores the
+	// original position (layer order is significant: copper before silkscreen) and redo restores the move.
+	UndoEntry e;
+	e.kind = UndoEntry::Kind::MoveToLayer;
+	e.id = m_selectedId;
+	e.parent = fromGroup;
+	e.parentIndex = elementChildIndex(fromGroup, el);
+	e.toGroup = mutableTo;
+	e.toIndex = -1;   // append at the end of the target layer (mirrors createGraphic's default slot)
+
+	mutableTo.appendChild(el);   // reparent in place; the node keeps its identity + flattened geometry
+
+	pushUndo(e);
+	rebuildScene();
+	updateSelectionVisual();
+	return e.id;
+}
+
 // ---- R4: zoom -------------------------------------------------------------------
 
 // Apply `scale` keeping the scene point `pivot` pinned to the same viewport pixel.
@@ -1434,6 +1481,19 @@ void PESvgEditor::undo()
 		rebuildScene();
 		return;
 	}
+	// Undoing a MoveToLayer reparents the graphic back into its recorded FROM group at its recorded slot.
+	// Reversed BEFORE the id lookup below so the subsequent findById still resolves it in its restored home.
+	if (e.kind == UndoEntry::Kind::MoveToLayer) {
+		QDomElement live = PEPrimGeom::findById(m_doc.documentElement(), e.id);
+		QDomElement from = e.parent;
+		if (from.isNull()) from = e.toGroup;      // defensive: prefer the live FROM group
+		if (!live.isNull() && !from.isNull()) insertElementAt(from, live, e.parentIndex);
+		m_selectedId = e.id;
+		m_dirty = true;
+		emit undoRedoChanged();
+		rebuildScene();
+		return;
+	}
 	QDomElement el = PEPrimGeom::findById(m_doc.documentElement(), e.id);
 	if (!el.isNull()) {
 		switch (e.kind) {
@@ -1475,6 +1535,16 @@ void PESvgEditor::redo()
 		QDomElement live = PEPrimGeom::findById(m_doc.documentElement(), e.id);
 		if (!live.isNull() && !live.parentNode().isNull()) live.parentNode().removeChild(live);
 		m_selectedId.clear();
+		m_dirty = true;
+		emit undoRedoChanged();
+		rebuildScene();
+		return;
+	}
+	// Redoing a MoveToLayer re-applies the move: reparent into the recorded TO group at its recorded slot.
+	if (e.kind == UndoEntry::Kind::MoveToLayer) {
+		QDomElement live = PEPrimGeom::findById(m_doc.documentElement(), e.id);
+		if (!live.isNull() && !e.toGroup.isNull()) insertElementAt(e.toGroup, live, e.toIndex);
+		m_selectedId = e.id;
 		m_dirty = true;
 		emit undoRedoChanged();
 		rebuildScene();

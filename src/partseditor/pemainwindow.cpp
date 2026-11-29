@@ -213,6 +213,23 @@ void PEMainWindow::initPeMenu()
 	delAct->setEnabled(false);          // nothing is selected at launch
 	m_deleteAct = delAct;               // kept so a selection change can enable it (see wireEditorUnits)
 
+	// R5c: move the SELECTED graphic to a different layer of the current view -- the edit counterpart of
+	// the layer-targeted create. Layers are view-dependent, so the rows are repopulated on aboutToShow from
+	// the active editor, and the whole submenu is greyed unless a graphic is selected (a layer group or
+	// id-less art can't be moved, and moveSelectedToLayer also refuses those -- see its guards).
+	QMenu * moveMenu = toolsMenu->addMenu(tr("Move selected to layer"));
+	m_moveToLayerMenu = moveMenu;
+	moveMenu->setEnabled(false);        // nothing selected at launch
+	connect(moveMenu, &QMenu::aboutToShow, this, [this, moveMenu] {
+		while (!moveMenu->actions().isEmpty()) delete moveMenu->actions().last();
+		PESvgEditor * editor = editorFor(m_currentViewId);
+		if (editor == nullptr) return;
+		const QStringList layers = editor->availableLayers();
+		if (layers.isEmpty()) moveMenu->addAction(tr("(no layers in this view)"))->setEnabled(false);
+		for (const QString & layer : layers)
+			moveMenu->addAction(layer, this, [this, layer] { moveSelectedToLayer(layer); });
+	});
+
 	QMenu * viewMenu = menuBar()->addMenu(tr("&View"));
 
 	QAction * zoomInAct = viewMenu->addAction(tr("Zoom &In"), this, [this] { zoomCurrentView(1.25); });
@@ -502,6 +519,7 @@ void PEMainWindow::wireEditorUnits(PESvgEditor * editor) {
 	// not disagree with what is on the canvas.
 	connect(editor, &PESvgEditor::elementSelected, this, [this](const QString & id) {
 		if (m_deleteAct) m_deleteAct->setEnabled(!id.isEmpty());
+		if (m_moveToLayerMenu) m_moveToLayerMenu->setEnabled(!id.isEmpty());   // R5c
 		// Seed + enable the thickness control off the just-selected element's real stroke-width.
 		if (m_strokeSpin) {
 			PESvgEditor * e = editorFor(m_currentViewId);
@@ -569,6 +587,23 @@ void PEMainWindow::deleteInCurrentView()
 	}
 	if (m_readoutLabel) m_readoutLabel->setText(tr("no selection"));
 	if (m_deleteAct) m_deleteAct->setEnabled(false);
+}
+
+void PEMainWindow::moveSelectedToLayer(const QString & targetLayer)
+{
+	PESvgEditor * editor = editorFor(m_currentViewId);
+	if (editor == nullptr) return;
+	const QString id = editor->selectedId();
+	if (id.isEmpty()) return;
+	const QString moved = editor->moveSelectedToLayer(targetLayer);
+	if (moved.isEmpty()) {
+		// Honest: either it was already on that layer, or the target isn't a layer of this view, or the
+		// selection isn't a movable graphic. A silent no-op is the failure mode this surface exists to kill.
+		statusBar()->showMessage(tr("Cannot move %1 to %2: already there, or not a layer of this view")
+		                             .arg(id, targetLayer), 5000);
+		return;
+	}
+	statusBar()->showMessage(tr("Moved %1 to layer %2").arg(moved, targetLayer), 3000);
 }
 
 // Apply a unit choice app-wide: keep the selector in sync, push it into every editor (which persists the
