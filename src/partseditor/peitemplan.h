@@ -38,10 +38,18 @@ namespace PEItemPlan {
 inline QString syntheticPrefix() { return QStringLiteral("\xC2\xA7synthetic\xC2\xA7"); }   // U+00A7 section signs
 inline bool isSyntheticId(const QString & id) { return id.startsWith(syntheticPrefix()); }
 
-// One entry in the planned itemization: an element id and whether it is an editable leaf (carries
-// data(0) -> selectable/movable) or art rendered whole (not selectable). `id` is either a genuine
-// element id or a synthetic marker id (see syntheticPrefix).
+// One entry in the planned itemization: a direct handle to the element that becomes one scene unit, its
+// id (a genuine element id, or a synthetic marker for id-less art -- see syntheticPrefix), and whether it
+// is an editable leaf (carries data(0) -> selectable/movable) or art rendered whole (not selectable).
+//
+// `el` is the authoritative reference: rebuildScene paints exactly THIS element. It must NOT be re-resolved
+// by id for synthetic units, because every id-less element of the same tag shares the SAME synthetic id
+// (`§synthetic§line`), so findById would hand back the same first element for all of them and all but one
+// would render blank -- which is exactly how the schematic zig-zag body (9 id-less <line>s) lost 8 of its
+// 9 lines while the two id'd pin lines drew fine. A QDomElement is a lightweight implicit-shared handle into
+// m_doc's live tree; m_doc is held as a member, so the handle stays valid for the life of the plan.
 struct Planned {
+	QDomElement el;
 	QString id;
 	bool editable;
 };

@@ -24,6 +24,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QStringList>
 #include <QRegularExpression>
 #include <QtMath>   // M_PI, qTan
+#include <cmath>    // std::sin/cos/acos/atan2/sqrt/hypot for the arc->cubic conversion
 #include <QPainterPath>
 #include <QVariant>
 #include <QObject>
@@ -56,6 +57,84 @@ public Q_SLOTS:
 // the QString::number(double) the rest of the pe* plumbing emits.
 static QString fmtNum(double d) {
     return QString::number(d);
+}
+
+// SVG elliptical arc (A/a) -> a sequence of cubic Beziers appended to `path`. This is Fritzing's PE
+// re-implementation of the SVG arc command; the renderer previously had NO 'A' case, so every arc
+// silently dropped -- which turned a pad-with-drill-hole (`...M..a..a..z`, an outer square plus a round
+// hole) into a solid filled quad (the "lightning bolt"). The endpoint-parameterisation -> centre-
+// parameterisation conversion and the cubic subdivision follow the SVG 1.1 F.6 spec (and the canonical
+// Qt QPainterPath::arcTo construction, which Fritzing itself relies on elsewhere).
+static void arcToCubics(QPainterPath * path, QPointF start, QPointF end,
+                        double rx, double ry, double xAxisRotDeg, bool largeArc, bool sweepFlag)
+{
+    if (start == end) return;                                  // zero-length arc: no-op
+    const double phi = qDegreesToRadians(xAxisRotDeg);
+    const double cosPhi = std::cos(phi), sinPhi = std::sin(phi);
+    if (rx == 0.0 || ry == 0.0) { path->lineTo(end); return; } // degenerate radii -> straight line
+    rx = std::fabs(rx); ry = std::fabs(ry);
+
+    // F.6.5.1 -- transform the midpoint into the unit circle frame.
+    const QPointF d((start.x() - end.x()) / 2.0, (start.y() - end.y()) / 2.0);
+    const double x1 =  cosPhi * d.x() + sinPhi * d.y();
+    const double y1 = -sinPhi * d.x() + cosPhi * d.y();
+
+    double lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
+    if (lambda > 1.0) { const double s = std::sqrt(lambda); rx *= s; ry *= s; }   // F.6.5.2 -- scale radii
+
+    // F.6.5.3 -- centre in the unit circle frame.
+    double sign = (largeArc != sweepFlag) ? 1.0 : -1.0;
+    double num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * rx * x1 * x1;   // (rx^2 ry^2 - rx^2 y1^2 - ry^2 x1^2)
+    // the standard term is rx^2*ry^2 - rx^2*y1^2 - ry^2*x1^2
+    num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1;
+    if (num < 0.0) num = 0.0;
+    const double co = sign * std::sqrt(num / (rx * rx * y1 * y1 + ry * ry * x1 * x1));
+    const double cxp = co * ( rx * y1);
+    const double cyp = co * (-ry * x1);
+
+    // F.6.5.4 -- centre in user space.
+    QPointF C((cosPhi * cxp - sinPhi * cyp) + (start.x() + end.x()) / 2.0,
+              (sinPhi * cxp + cosPhi * cyp) + (start.y() + end.y()) / 2.0);
+
+    auto angle = [](double ux, double uy, double vx, double vy) {
+        const double dot = ux * vx + uy * vy;
+        const double len = std::hypot(ux, uy) * std::hypot(vx, vy);
+        double a = std::acos(qBound(-1.0, dot / len, 1.0));
+        if (ux * vy - uy * vx < 0.0) a = -a;
+        return a;
+    };
+    const double theta1 = angle(1.0, 0.0, (x1 - cxp) / rx, (y1 - cyp) / ry);
+    double dTheta = angle((x1 - cxp) / rx, (y1 - cyp) / ry, (-x1 - cxp) / rx, (-y1 - cyp) / ry);
+    if (!sweepFlag && dTheta > 0.0)      dTheta -= 2.0 * M_PI;
+    else if (sweepFlag && dTheta < 0.0)  dTheta += 2.0 * M_PI;
+
+    // Subdivide into <=90 degree arcs, each cubic's control handles from the tangent (Qt's arcTo formula).
+    const int segs = qMax(1, static_cast<int>(std::ceil(std::fabs(dTheta) / (M_PI / 2.0))));
+    const double delta = dTheta / segs;
+    const double alpha = std::sin(delta) * (std::sqrt(4.0 + 3.0 * std::tan(delta / 2.0) * std::tan(delta / 2.0)) - 1.0) / 3.0;
+    const double rot = phi;
+    QPointF pt = start;
+    for (int i = 0; i < segs; ++i) {
+        const double t1 = theta1 + delta * i;
+        const double t2 = theta1 + delta * (i + 1);
+        const double cos1 = std::cos(t1), sin1 = std::sin(t1);
+        const double cos2 = std::cos(t2), sin2 = std::sin(t2);
+        auto toUser = [&](double rx_, double ry_, double ca, double sa) {
+            return QPointF(C.x() + cosPhi * rx_ * ca - sinPhi * ry_ * sa,
+                           C.y() + sinPhi * rx_ * ca + cosPhi * ry_ * sa);
+        };
+        Q_UNUSED(rot);
+        const QPointF e2 = toUser(rx, ry, cos2, sin2);
+        const QPointF d1(-rx * sin1, ry * cos1);            // tangent at t1 in ellipse frame
+        const QPointF d2(-rx * sin2, ry * cos2);            // tangent at t2
+        const QPointF c1 = toUser(rx, ry, cos1, sin1) + QPointF(cosPhi * d1.x() - sinPhi * d1.y(),
+                                                                sinPhi * d1.x() + cosPhi * d1.y()) * alpha;
+        const QPointF c2 = e2 - QPointF(cosPhi * d2.x() - sinPhi * d2.y(),
+                                        sinPhi * d2.x() + cosPhi * d2.y()) * alpha;
+        path->cubicTo(c1, c2, e2);
+        pt = e2;
+    }
+    Q_UNUSED(pt);
 }
 
 // Forward for the branch dispatch in bakeInto (defined below).
@@ -317,21 +396,30 @@ static bool bakeIntoText(QDomElement & element, const QTransform & transform) {
 void PEPathShapeAdapter::onCommand(QChar command, bool relative, QList<double> & args, void * userData) {
     Q_UNUSED(userData);
     QPainterPath * p = m_out;
-    const QPointF c = m_cursor;
+    QPointF c = m_cursor;   // mutable working cursor: advances across implicit repeated coords within one
+                            // emitted command (M/L implicit-lineto chains advance it; the curve cases read
+                            // it as the start and track their own base).
     const QChar up = command.toUpper();
     switch (up.toLatin1()) {
     case 'M':
     case 'L': {
+        // SVG implicit-repeat rule: after a moveto (M/m), the FIRST coordinate pair is the start point and
+        // EVERY subsequent pair is an implicit LINETO -- each relative to the running pen position, which
+        // advances after each emitted point. (Fritzing's SVGPathRunner emits a moveto plus all its implicit
+        // lineto pairs in ONE signal, e.g. `m x,y dx,dy dx,dy ...` arrives as command='m' with 10 args.)
+        // Treating every pair after the first as another moveTo -- or resolving them all against the single
+        // entry 'c' snapshot -- either drops the shape entirely or flings it around the origin: that is the
+        // PCB "lightning bolt" (the RJ45 Jack's id-less copper pad-with-hole `m2.33,2.81 1.88,0 0,1.88 ...`).
+        bool firstPair = true;
         for (int i = 0; i + 1 < args.count(); i += 2) {
             const QPointF q(relative ? QPointF(c.x() + args.at(i), c.y() + args.at(i + 1))
                                       : QPointF(args.at(i), args.at(i + 1)));
-            if (up == QLatin1Char('M') && i == 0) {
-                p->moveTo(q);
-                m_subpathStart = q;
-            } else {
-                p->lineTo(q);
-            }
+            const bool asMove = (up == QLatin1Char('M')) && firstPair;
+            if (asMove) { p->moveTo(q); m_subpathStart = q; }
+            else        { p->lineTo(q); }
             m_cursor = q;
+            c = q;                       // running cursor advances for the next implicit pair
+            firstPair = false;
         }
         m_lastCurve = QChar();
         break;
@@ -347,51 +435,83 @@ void PEPathShapeAdapter::onCommand(QChar command, bool relative, QList<double> &
         break;
     }
     case 'C': {
+        // Repeated/implicit cubic segments arrive in ONE signal (SVGPathRunner emits all coordinate
+        // groups at once). Each relative group is relative to the CURRENT pen position, which advances
+        // after every emitted cubic -- so 'base' must advance to the new anchor 'q' inside the loop.
+        // The old code reused the single entry 'c' snapshot for every group, so point 2+ resolved against
+        // the pre-segment cursor (effectively the origin), producing wild spikes (the PCB "lightning bolt").
+        QPointF base = c;
         for (int i = 0; i + 5 < args.count(); i += 6) {
-            const QPointF c1(relative ? c + QPointF(args.at(i), args.at(i + 1)) : QPointF(args.at(i), args.at(i + 1)));
-            const QPointF c2(relative ? c + QPointF(args.at(i + 2), args.at(i + 3)) : QPointF(args.at(i + 2), args.at(i + 3)));
-            const QPointF q(relative ? c + QPointF(args.at(i + 4), args.at(i + 5)) : QPointF(args.at(i + 4), args.at(i + 5)));
+            const QPointF c1(relative ? base + QPointF(args.at(i), args.at(i + 1)) : QPointF(args.at(i), args.at(i + 1)));
+            const QPointF c2(relative ? base + QPointF(args.at(i + 2), args.at(i + 3)) : QPointF(args.at(i + 2), args.at(i + 3)));
+            const QPointF q(relative ? base + QPointF(args.at(i + 4), args.at(i + 5)) : QPointF(args.at(i + 4), args.at(i + 5)));
             p->cubicTo(c1, c2, q);
             m_lastControl = c2;
             m_cursor = q;
+            base = q;
         }
         m_lastCurve = QLatin1Char('C');
         break;
     }
     case 'S': {
+        QPointF base = c;
         for (int i = 0; i + 3 < args.count(); i += 4) {
             const QPointF c1 = (m_lastCurve == QLatin1Char('C') || m_lastCurve == QLatin1Char('S'))
                                    ? (2 * m_cursor - m_lastControl) : m_cursor;
-            const QPointF c2(relative ? c + QPointF(args.at(i + 2), args.at(i + 3)) : QPointF(args.at(i + 2), args.at(i + 3)));
-            const QPointF q(relative ? c + QPointF(args.at(i), args.at(i + 1)) : QPointF(args.at(i), args.at(i + 1)));
+            const QPointF c2(relative ? base + QPointF(args.at(i + 2), args.at(i + 3)) : QPointF(args.at(i + 2), args.at(i + 3)));
+            const QPointF q(relative ? base + QPointF(args.at(i), args.at(i + 1)) : QPointF(args.at(i), args.at(i + 1)));
             p->cubicTo(c1, c2, q);
             m_lastControl = c2;
             m_cursor = q;
+            base = q;
         }
         m_lastCurve = QLatin1Char('S');
         break;
     }
     case 'Q': {
+        QPointF base = c;
         for (int i = 0; i + 3 < args.count(); i += 4) {
-            const QPointF q(relative ? c + QPointF(args.at(i), args.at(i + 1)) : QPointF(args.at(i), args.at(i + 1)));
-            const QPointF e(relative ? c + QPointF(args.at(i + 2), args.at(i + 3)) : QPointF(args.at(i + 2), args.at(i + 3)));
+            const QPointF q(relative ? base + QPointF(args.at(i), args.at(i + 1)) : QPointF(args.at(i), args.at(i + 1)));
+            const QPointF e(relative ? base + QPointF(args.at(i + 2), args.at(i + 3)) : QPointF(args.at(i + 2), args.at(i + 3)));
             p->quadTo(q, e);
             m_lastControl = q;
             m_cursor = e;
+            base = e;
         }
         m_lastCurve = QLatin1Char('Q');
         break;
     }
     case 'T': {
+        QPointF base = c;
         for (int i = 0; i + 1 < args.count(); i += 2) {
             const QPointF q = (m_lastCurve == QLatin1Char('Q') || m_lastCurve == QLatin1Char('T'))
                                   ? (2 * m_cursor - m_lastControl) : m_cursor;
-            const QPointF e(relative ? c + QPointF(args.at(i), args.at(i + 1)) : QPointF(args.at(i), args.at(i + 1)));
+            const QPointF e(relative ? base + QPointF(args.at(i), args.at(i + 1)) : QPointF(args.at(i), args.at(i + 1)));
             p->quadTo(q, e);
             m_lastControl = q;
             m_cursor = e;
+            base = e;
         }
         m_lastCurve = QLatin1Char('T');
+        break;
+    }
+    case 'A': {
+        // SVG elliptical arc: rx ry x-axis-rotation large-arc sweep x y  (7 args per segment; the runner
+        // folds repeated segments into one signal). Previously unhandled -> every arc silently dropped.
+        QPointF base = c;
+        for (int i = 0; i + 6 < args.count(); i += 7) {
+            const double rx = args.at(i);
+            const double ry = args.at(i + 1);
+            const double xrot = args.at(i + 2);
+            const bool largeArc = !qFuzzyIsNull(args.at(i + 3));
+            const bool sweep = !qFuzzyIsNull(args.at(i + 4));
+            const QPointF end(relative ? QPointF(base.x() + args.at(i + 5), base.y() + args.at(i + 6))
+                                       : QPointF(args.at(i + 5), args.at(i + 6)));
+            arcToCubics(p, base, end, rx, ry, xrot, largeArc, sweep);
+            m_cursor = end;
+            base = end;
+        }
+        m_lastCurve = QChar();
         break;
     }
     case 'Z':
@@ -414,7 +534,22 @@ bool shapeFromElement(const QDomElement & element, QPainterPath & out) {
         const double y = element.attribute(QStringLiteral("y")).toDouble(&ok); if (!ok) return false;
         const double w = element.attribute(QStringLiteral("width")).toDouble(&ok); if (!ok) return false;
         const double h = element.attribute(QStringLiteral("height")).toDouble(&ok); if (!ok) return false;
-        out.addRect(QRectF(x, y, w, h));
+        // Honour rx/ry. A rounded rect authored with rx/ry must decode to a rounded path; ignoring them and
+        // calling addRect() made every rounded copper pad (e.g. RJ45's id="square" footprint pad) render as a
+        // hard-cornered FILLED blob -- the "lightning bolt" artifact -- because with the rounding gone the
+        // stroke outline collapses and the fill reads as a solid quadrilateral. Mirrors the app's own
+        // SvgFileSplitter (svgfilesplitter.cpp:282), which calls addRoundedRect when rx||ry is set.
+        // rx/ry are optional and default to 0; per SVG, when one is given and the other is not, the missing
+        // one takes the given value.
+        double rx = element.attribute(QStringLiteral("rx")).toDouble();
+        double ry = element.attribute(QStringLiteral("ry")).toDouble();
+        if (element.hasAttribute(QStringLiteral("rx")) && !element.hasAttribute(QStringLiteral("ry")))
+            ry = rx;
+        else if (!element.hasAttribute(QStringLiteral("rx")) && element.hasAttribute(QStringLiteral("ry")))
+            rx = ry;
+        const QRectF box(x, y, w, h);
+        if (rx > 0.0 || ry > 0.0) out.addRoundedRect(box, rx, ry);
+        else                      out.addRect(box);
         return true;
     }
     if (tag == QLatin1String("line")) {
@@ -445,18 +580,27 @@ bool shapeFromElement(const QDomElement & element, QPainterPath & out) {
         return true;
     }
     if (tag == QLatin1String("polyline") || tag == QLatin1String("polygon")) {
-        // Both decode their point-list to a move + line-tos. NOTE: Qt 6 QPainterPath has no close-segment
-        // element type, so a <polygon> is not modeled as closed (documented limitation); the geometry is the
-        // vertex sequence, which is what the live item paints and hit-tests.
+        // Both decode their point-list to a move + line-tos over the vertices. A <polygon> is additionally
+        // CLOSED: SVG renders an implicit final edge from the last vertex back to the first, and QPainterPath's
+        // own closeSubpath() is the faithful representation. The old "not modeled as closed" limitation is what
+        // made a created <polygon> draw as a square with one side missing (an open chain); closeSubpath() also
+        // makes a filled polygon render as a filled region. A <polyline> stays open -- that is its definition.
         static const QRegularExpression sep(QStringLiteral("[\\s,]+"));
         const QStringList nums = element.attribute(QStringLiteral("points")).split(sep, Qt::SkipEmptyParts);
         if (nums.count() < 2 || nums.count() % 2 != 0) return false;
+        double firstX = 0, firstY = 0;
         for (int i = 0; i < nums.count(); i += 2) {
             bool ok = false;
             const double x = nums.at(i).toDouble(&ok); if (!ok) return false;
             const double y = nums.at(i + 1).toDouble(&ok); if (!ok) return false;
-            if (i == 0) out.moveTo(x, y);
+            if (i == 0) { out.moveTo(x, y); firstX = x; firstY = y; }
             else        out.lineTo(x, y);
+        }
+        if (tag == QLatin1String("polygon") && !out.isEmpty()) {
+            // Explicitly return to the first vertex then close, so the closing edge is present whether the path
+            // is stroked or filled (matching SVG's implicit last-to-first segment).
+            out.lineTo(firstX, firstY);
+            out.closeSubpath();
         }
         return true;
     }

@@ -633,10 +633,22 @@ bool PEMainWindow::loadViewDocument(ViewLayer::ViewID viewID) {
 		DebugDialog::debug(QString("PE loadViewDocument: %1 parsed but has NO EDITOR TAB").arg(viewName));
 		return false;
 	}
+	// Seed the view's declared layers BEFORE setDocument so the tab renders exactly its own layers -- the
+	// same per-view selection the standalone tool gets from the loader. This is what makes each tab a real
+	// workspace rather than a shared show-all canvas: on a pcb doc whose copper0/copper1 share one file, the
+	// pcb tab must show {silkscreen,copper0,copper1} and never bleed into another view. Read straight from the
+	// fzp <layers> the image was resolved from (the source of truth for which group ids this view owns).
+	QStringList declaredLayers;
+	for (QDomElement ly = layers.firstChildElement("layer"); !ly.isNull(); ly = ly.nextSiblingElement("layer")) {
+		const QString lid = ly.attribute("layerId");
+		if (!lid.isEmpty()) declaredLayers << lid;
+	}
+	editor->setDefaultVisibleLayers(declaredLayers);
 	editor->setDocument(viewDocument(viewID), ViewLayer::viewIDXmlName(viewID));
-	DebugDialog::debug(QString("PE loadViewDocument: %1 loaded ok").arg(viewName));
+	DebugDialog::debug(QString("PE loadViewDocument: %1 loaded ok (layers=%2)").arg(viewName, declaredLayers.join(",")));
 	return true;
 }
+
 
 void PEMainWindow::setCurrentViewId(ViewLayer::ViewID viewID) {
 	m_currentViewId = viewID;

@@ -44,8 +44,10 @@ Chosen over carrying per-item ancestor transforms (which I twice double-applied 
 planned element is flattened (`PETransform::flatten`, idempotent) before binding: its inherited ancestor+own
 `transform` is baked into absolute geometry attrs and the `transform` attribute is dropped. So items are at
 identity, decoded paths are already absolute == scene coords, and a scene-space drag delta maps straight onto
-the raw attrs. Colourise stays at load, so self-paint reads already-coloured attrs. `flatten` is idempotent
-(already-absolute attrs → no-op on re-flatten), which is what makes a move→commit→rebuild→undo cycle lossless.
+the raw attrs. **Colour is NOT baked in** — the view/layer display colour is applied as a paint-time transform
+(`PESelfPaintItem::setDisplayColor`, computed per enclosing canonical layer in `rebuildScene`), so Save stays
+a lossless raw-source-of-truth round-trip (§8). `flatten` is idempotent (already-absolute attrs → no-op on
+re-flatten), which is what makes a move→commit→rebuild→undo cycle lossless.
 
 ### 3b. PEItemPlan: top-level editable leaves (Slice C root-cause fix)
 
@@ -88,8 +90,11 @@ The legacy QtSvg-isolation cluster (`PEGraphicsItem`/`PESvgView`/`PEToolView`/`P
 non-code gap: true mouse-click QA on the GUI still needs a human (the logic behind it is golden-tested headlessly).
 
 ## 6. Risks / deferred (honest)
-- `<text>` self-paint: `shapeFromElement` returns the anchor point only (zero-area) → text non-visual until a
-  text decode exists (deferred, as in `peprimitivegeom`/`peitemplan`).
+- ~~`<text>` self-paint deferred~~ **LANDED**: `shapeFromElement` has no `QPainterPath` for `<text>`, so
+  `PESelfPaintItem` keeps a path-less `Sub` per `<text>` and renders it via `paintText` (baseline `drawText`,
+  honouring `text-anchor` middle/end by measured advance, `font-size`, `font-family`, `fill` default black);
+  `boundingRect` unions `textBoundsFor` so a text-only unit repaints. Golden: `app_loadDefaultPart_allViewsRenderArt`
+  (schematic pin labels `1`/`2` must draw).
 - Paint fidelity (linecap/dash/opacity): current paint is fill/stroke/width only (what parts use); extend later.
 - A `<path>` body-drag (translate the whole path) is still a no-op (`moveBy` Path → false); paths are moved by
   dragging their **node grips** one at a time, which is the intended node-editing model for this surface.
@@ -103,3 +108,68 @@ Selection chrome (marquee + 8 grips for rect + path node grips) with move/resize
 (live `PEPath` goldens ported into `test_pesvgeditor`). So DO NOT reintroduce `ItemBase`/`SketchWidget`/`ModelPart`
 or the old `PEElement`/`PEGraphicsItem` double-render — the self-paint item decodes via `PETransform::shapeFromElement`
 alone; `PEPath` (live) supplies path decode/round-trip.
+
+## 8. Render-fidelity invariants (THE MULTI-WEEK SAGA — DO NOT REGRESS)
+
+These fixes cost weeks and are **the reason the old parts manager was retired**. Each is pinned by a named
+golden in `test_pesvgeditor`; if one breaks, its golden breaks — **do not delete or weaken a golden to go
+green, and do not "simplify" the renderer path it protects.** Root-cause each failure against the EXACT part
+the reporter is looking at (see the reproduce-the-real-file rule below).
+
+**8.1 The PCB "lightning bolt" = TWO bugs in `PEPathShapeAdapter::onCommand` (`petransform.cpp`), NOT `rx`/`ry`,
+NOT a fill rule.** The RJ45 Jack PCB tab (`sparkfun-connectors-rj45-8-pth`, image
+`sparkfun-connectors_rj45-8_pcb_fix_bottom.svg`) drew a solid copper-yellow quad at the footprint's top-left.
+That quad is the id-less copper **pad-with-drill-hole** path: an outer square drawn as a relative-moveto
+implicit-lineto chain (`m2.33,2.81 1.88,0 0,1.88 -1.88,0 0,-1.88z`) plus a round hole drawn as two half-circle
+elliptical arcs (`M2.78,3.75 a.5,.5 0 1 0 1,0 a.5,.5 0 1 0 -1,0z`). Two decoder bugs corrupted it:
+- **SVG implicit-repeat was not handled for `M`/`L`.** `SVGPathRunner` folds a command *plus all its implicit
+  repeats* into ONE `commandSignal` (the square arrives as `command='m' relative=true` with 10 args). Per SVG,
+  after a moveto the first pair is the start and every later pair is an implicit **lineto relative to the
+  running pen**. The decoder treated every pair after the first as another `moveTo` and never advanced the
+  cursor → the whole square was dropped. Curve branches (`C/S/Q/T`) had the mirror bug (each repeated group
+  reused one stale `const QPointF c` base). **Fix:** first pair `moveTo`, rest `lineTo`, advancing the working
+  cursor each pair; curve cases carry a `base` that advances to each new anchor.
+- **`A`/`a` (elliptical arc) had NO `case`** — the runner emits `'A'` (svgpathrunner.cpp:92) and the switch
+  silently no-op'd, **dropping the drill hole**. With the hole gone, the outer square's **non-zero fill** filled
+  the whole box → the bolt. **Fix:** `arcToCubics` (SVG 1.1 F.6 endpoint→centre conversion, split into ≤90°
+  cubics, tangent handles per Qt's `arcTo`).
+- **The two are coupled:** fix only the moveto and you still get a solid square (the hole is what cancels the
+  square's winding). `fillRuleOf` already defaulted correctly (WindingFill) — never a fill-rule bug.
+- Golden: **`geom_relativePathWithArcDecodes`** (exact `d`; asserts the outer-square bbox + arc→curve elements +
+  rendered white-in-the-hole / copper-in-the-body). A separate latent rect bug (`shapeFromElement` ignored
+  `<rect rx/ry>` → hard-cornered pad) was ALSO fixed (`addRoundedRect` when `rx||ry`, matching
+  `SvgFileSplitter`) — golden **`geom_roundedRectHonoursRxRy`**, but that was NOT the bolt.
+
+**8.2 Blank Schematic / Icon = the render path, in three independent places (all must hold or ink stays zero).**
+- `PEItemPlan::Planned` carries a direct `QDomElement el`; `rebuildScene` paints `p.el` and NEVER re-resolves a
+  synthetic (id-less) unit by id. Id-less siblings once shared one synthetic id, so `findById` collapsed a run
+  (e.g. the schematic resistor's 9 id-less body `<line>`s) onto the first → tab showed only 2 pins.
+- `styleOf`/`paintOne` resolve fill/stroke/stroke-width by walking ancestors AND by lifting the CSS `style=`
+  attribute (many library svgs author colour only in `style=`); a raw-DOM renderer that reads attributes only
+  blanks every style-authored part. Falls back to SVG **initial values** (fill=black, stroke=none, sw=1), not
+  empty, so a shape declaring neither still draws.
+- The layer filter hides ONLY a group whose id is a KNOWN canonical layer that isn't declared for this view;
+  an unrecognised group id (Inkscape `g20`/`Layer_1`, or icon art sitting directly under `<svg>`) is never hidden.
+
+**8.3 PCB see-saw (fix one tab, break another) — the two rules that satisfy all four tabs at once.**
+- **A canonical layer group is a hard boundary that is DESCENDED into even when nested** (`copper0`→`copper1`):
+  each pad becomes its own unit and `enclosingLayerId(el, m_visibleLayers)` keys the display colour off the
+  **innermost** layer the pad truly lives in, keyed by the *view's declared layer set* (mirrors
+  `ItemBase::setUpImage`, which recolours by the layer being drawn, never an outer ancestor). Painting a layer
+  group "whole" both bled its bbox (artifact) and mis-resolved copper1 pads to copper0/silkscreen colour.
+- Colour is a **paint transform** (`setDisplayColor`), never written to the DOM → lossless Save.
+
+**8.4 Reproduce the REAL file; do not trust a single number.** Every one of these was first "fixed" against the
+wrong part or a lying metric. Discipline, now codified:
+- **Map title → fzp → `<layers image>` → svg and render THAT file**, not a plausible neighbour (`RJ45-TRXCOM`
+  ≠ "RJ45 Jack"; testing the flat one hid the nested-copper bug).
+- **Dump the path signal stream** (`command`,`relative`,`args`) **and** the decoded `QPainterPath` elements —
+  the bolt was obvious once the 10-arg `m` and the missing arcs were visible.
+- **A dark-pixel count lies two ways:** the dark theme canvas saturates a blank scene, and recoloured copper
+  `#fdde68`/`#f7bd13` is LIGHT (qGray>128) so a drawn PCB rates "blank." The honest check renders the SCENE on
+  WHITE and counts **dark OR non-neutral colour**, or counts the white background inside a known hole.
+- **After any shared-renderer change, re-RENDER ALL FOUR TABS as images before shipping.**
+- Test-scale is load-bearing: a sub-pixel rounded arc / thin arc edge is unresolvable at 1:1 — render zoomed.
+
+`test_pesvgeditor` is now **74 green** and is the regression fence for all of the above. Treat a green suite as
+necessary but not sufficient — the four-tab image re-render is the final gate for the render path.

@@ -1,4 +1,6 @@
 QT += widgets svg svgwidgets xml
+# The standalone tool links no DebugDialog, so the editor's load diagnostics are compiled out here.
+DEFINES += PE_NO_DEBUGDIALOG
 CONFIG += c++17
 TARGET = peditor
 INCLUDEPATH += $$PWD/../../src/partseditor

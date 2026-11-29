@@ -38,6 +38,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QPointF>
 #include <QFile>
 #include <QImage>
+
 #include <QScopedPointer>
 #include <QPainter>
 #include <QGraphicsScene>
@@ -49,7 +50,6 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QSettings>
 
 #include "pesvgpartloader.h"
-#include <functional>
 #include "peprimitivegeom.h"
 #include "peitemplan.h"
 #include "petransform.h"
@@ -116,8 +116,15 @@ private slots:
 	void plan_syntheticUnitsAreNotSelectable();
 	void plan_resistorSchematicViewRendersItsBody();
 	void loader_eachViewSelectsItsOwnSvg();
+	void app_loadDefaultPart_allViewsRenderArt();
+	void plan_pcbNestedCopperResolvesToInnerLayer();
 	void loader_iconViewLoadsTheIconSvg();
 	void plan_iconViewWithoutIconGroupStillRenders();
+	void plan_realIconFileRendersInk();
+	void geom_polygonShapeIsClosed();
+	void geom_roundedRectHonoursRxRy();
+	void geom_relativePathWithArcDecodes();
+	void editor_realIconTabRenders();
 	void selfPaint_readsColorFromStyleAttribute();
 	void strokeWidth_setReadBackAndUndo();
 	void displayColor_overridesAuthoredColor();
@@ -712,6 +719,182 @@ void TestPESvgEditor::plan_iconViewWithoutIconGroupStillRenders()
 	         "icon view planned nothing -- an icon svg with a non-'icon' group id was fully filtered away");
 }
 
+void TestPESvgEditor::geom_polygonShapeIsClosed()
+{
+	// A <polygon> must render CLOSED and a <polyline> with the SAME vertices must render OPEN. The "missing
+	// a side" on a created polygon was exactly this: the shape was an open move+line-to chain, so SVG's
+	// implicit last-to-first edge was never drawn. This is proven with a pixel diff (not a path-element probe:
+	// Qt6's closeSubpath() is not reliably observable via QPainterPath::Element::type): both are stroked with
+	// no fill at 1:1, so the ONLY difference in ink is the closing edge. A closed polygon must ink strictly
+	// more than the open polyline over the same outline; equal counts mean the close regressed.
+	auto strokeInk = [](const QString & tag, const QString & pts) {
+		const QString svg = QStringLiteral(
+			"<svg xmlns='http://www.w3.org/2000/svg'><%1 id='x' points='%2' "
+			"style='fill:none;stroke:#000000;stroke-width:1px'/></svg>").arg(tag, pts);
+		QDomDocument d; d.setContent(svg);
+		QDomElement el = PEPrimGeom::findById(d.documentElement(), "x");
+		QGraphicsScene scene;
+		auto * item = new PESelfPaintItem();
+		item->setElement(el);
+		scene.addItem(item);
+		QImage img(20, 20, QImage::Format_ARGB32); img.fill(Qt::white);
+		QPainter p(&img);
+		p.setRenderHint(QPainter::Antialiasing, false);
+		scene.render(&p, QRectF(0, 0, 20, 20), QRectF(-1, -1, 12, 12));   // 0..10 box with 1u margin
+		p.end();
+		int ink = 0;
+		for (int y = 0; y < img.height(); ++y)
+			for (int x = 0; x < img.width(); ++x)
+				if (img.pixelColor(x, y) != QColor(Qt::white)) ++ink;
+		return ink;
+	};
+	const QString pts = QStringLiteral("0,0 10,0 10,10 0,10");
+	const int openInk = strokeInk("polyline", pts);
+	const int closedInk = strokeInk("polygon", pts);
+	QVERIFY2(openInk > 0, "the open polyline inked nothing -- the probe itself is broken");
+	QVERIFY2(closedInk > openInk,
+	         qPrintable(QStringLiteral("a <polygon> did not ink more than the identical <polyline> "
+	                                   "(closed=%1 open=%2) -- the closing edge is missing, the 'side missing' bug")
+	                      .arg(closedInk).arg(openInk)));
+}
+
+void TestPESvgEditor::geom_roundedRectHonoursRxRy()
+{
+	// The RJ45 PCB "lightning bolt": a copper pad authored as a ROUNDED <rect rx=.. ry=..> rendered as a hard-
+	// cornered FILLED blob, because shapeFromElement built the rect with addRect() and silently dropped rx/ry.
+	// With the rounding gone, the pad's outline collapsed and the recoloured copper read as a solid quadrilateral
+	// at the footprint corner. Mirrors the app's SvgFileSplitter, which calls addRoundedRect when rx||ry is set.
+	// A rounded rect and an identical SQUARE rect must NOT produce the same geometry: the rounded path must
+	// differ (smaller area at the corners). An equality golden here would have pinned the bug, so we assert the
+	// rounded path's own bounding box matches the box AND its corner pixels are NOT filled (a square's are).
+	auto paintInk = [](const QString & rectExtraAttrs, QDomDocument & holder) -> QImage {
+		const QString svg = QStringLiteral(
+			"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'>"
+			"<rect id='x' x='5' y='5' width='10' height='10' style='fill:#000000' %1/></svg>").arg(rectExtraAttrs);
+		holder.setContent(svg);
+		QDomElement el = PEPrimGeom::findById(holder.documentElement(), "x");
+		QGraphicsScene scene;
+		auto * item = new PESelfPaintItem();
+		item->setElement(el);
+		scene.addItem(item);
+		QImage img(200, 200, QImage::Format_ARGB32); img.fill(Qt::white);
+		QPainter p(&img);
+		p.setRenderHint(QPainter::Antialiasing, false);
+		scene.render(&p, QRectF(0, 0, 200, 200), QRectF(0, 0, 20, 20));
+		p.end();
+		return img;
+	};
+	// Generous rounding (r=4 of a 10x10 box) so the corner pixels are unambiguously outside the rounded shape.
+	QDomDocument dr, ds;
+	const QImage rounded = paintInk(QStringLiteral("rx=\"4\" ry=\"4\""), dr);
+	const QImage square  = paintInk(QString(), ds);
+	// A square fills its exact corners; a well-rounded rect must NOT -- those 4 corner pixels must stay white.
+	// Rendered 10:1, so the box corners are (50,50)..(150,150); the rounding corner (50,50) sits well outside
+	// the 40px-radius arc that starts 40px in along each edge.
+	auto darkAt = [](const QImage & im, int x, int y) { return qGray(im.pixelColor(x, y).rgb()) < 128; };
+	QVERIFY2(darkAt(square, 51, 51), "square rect must fill its top-left corner (the probe itself is broken)");
+	QVERIFY2(!darkAt(rounded, 51, 51),
+	         "a heavily rounded rect filled its square corner -- rx/ry is being ignored again "
+	         "(this is the RJ45 copper-pad 'lightning bolt')");
+	// Both must still be non-empty in the centre.
+	QVERIFY(darkAt(rounded, 100, 100));
+	QVERIFY(darkAt(square, 100, 100));
+}
+
+void TestPESvgEditor::geom_relativePathWithArcDecodes()
+{
+	// THE RJ45 Jack PCB "lightning bolt", pinned at the path-decode level. The shipped copper pad-with-drill is
+	// an id-less path that starts with a RELATIVE moveto carrying implicit line segments AND an elliptical arc:
+	//   m2.33,2.81 1.88,0 0,1.88 -1.88,0 0,-1.88 z   (outer square, drawn as one implicit-lineto chain)
+	//   M2.78,3.75 a.5,.5 0 1 0 1,0 a.5,.5 0 1 0 -1,0 z  (the round drill hole, drawn as two half-circle arcs)
+	// Two decoder bugs made it a solid quad at the top-left: (a) implicit coords after a relative moveto were
+	// all treated as moveTo (square dropped), (b) the 'A' arc command had no case (hole dropped -> the square
+	// filled solid, since with no hole the non-zero fill rule fills the whole box). Decoded correctly, the path
+	// spans EXACTLY the outer square (2.34..4.22), not the origin -- the old spikes reached negative coords.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 13'><g id='copper1'>"
+		"<path id='pad' fill='#F7BD13' stroke='none' d='m2.3368,2.8118 1.8796,0 0,1.8796 -1.8796,0 0,-1.8796z"
+		"M2.7766,3.7516a0.5,0.5 0 1 0 1,0 0.5,0.5 0 1 0 -1,0z'/></g></svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	QDomElement el = PEPrimGeom::findById(d.documentElement(), "pad");
+	QVERIFY(!el.isNull());
+	QPainterPath pp; QVERIFY(PETransform::shapeFromElement(el, pp));
+	const QRectF b = pp.boundingRect();
+
+	// (a) OUTER SQUARE. Decoded correctly it spans EXACTLY the outer box; the old bug flung every implicit
+	// point to the origin (negative coords) or dropped them, so a tight bbox cannot pass on the broken decode.
+	QVERIFY2(b.left()  > 2.2 && b.left()  < 2.5, qPrintable(QStringLiteral("left=%1 -- implicit lineto dropped/moved").arg(b.left())));
+	QVERIFY2(b.right() > 4.1 && b.right() < 4.3, qPrintable(QStringLiteral("right=%1 -- the square did not close").arg(b.right())));
+	QVERIFY2(b.top()   > 2.7 && b.top()   < 2.9, qPrintable(QStringLiteral("top=%1 -- y lineto wrong").arg(b.top())));
+	QVERIFY2(b.bottom()> 4.6 && b.bottom()< 4.8, qPrintable(QStringLiteral("bottom=%1 -- y lineto wrong").arg(b.bottom())));
+
+	// (b) THE ARC HOLE. The two `a` segments must decode to cubic curve segments (the old decoder had no 'A'
+	// case -> arcs silently dropped). With the hole dropped, the outer square's non-zero fill painted the whole
+	// box -- the bolt. curveCount>=2 proves an arc became geometry; the render check (c) proves it's a HOLE in
+	// the right place. (The overall bbox is governed by the outer square, so it cannot size the inner hole.)
+	int curveCount = 0;
+	for (int i = 0; i < pp.elementCount(); ++i)
+		if (pp.elementAt(i).isCurveTo()) ++curveCount;
+	QVERIFY2(curveCount >= 2, qPrintable(QStringLiteral("path decoded with %1 curve elements -- arc 'a' dropped again").arg(curveCount)));
+
+	// (c) RENDERED: a point dead-centre of the square lands INSIDE the drill hole (white), while a point in the
+	// square body stays copper. The hole only renders if BOTH fixes hold. Sampled at the exact centres of the
+	// verified geometry (hole r=0.5, centre (3.277,3.752)); the copper body is the light fill #f7bd13, so we
+	// test for the WHITE background in the hole (dark-only qGray would falsely call the copper 'empty').
+	QGraphicsScene scene; auto * it = new PESelfPaintItem(); it->setElement(el); scene.addItem(it);
+	QImage img(1000,1000,QImage::Format_ARGB32); img.fill(Qt::white);
+	{ QPainter p(&img); p.setRenderHint(QPainter::Antialiasing, true);
+	  scene.render(&p, QRectF(0,0,1000,1000), QRectF(2.3368,2.8118,1.8796,1.8796)); }  // exact outer box
+	const auto toImg = [](qreal v) { return int((v - 2.3368) * (1000.0 / 1.8796)); };
+	QColor centre = img.pixelColor(toImg(3.2766), toImg(3.7516));      // dead centre of the r=0.5 drill hole
+	QColor body   = img.pixelColor(toImg(2.5),   toImg(2.9));          // square body, clear of the hole
+	const bool centreWhite = (centre.red() > 235 && centre.green() > 235 && centre.blue() > 235);
+	const bool bodyFilled  = !(body.red() > 235 && body.green() > 235 && body.blue() > 235);
+	QVERIFY2(centreWhite, qPrintable(QStringLiteral("drill centre filled (%1) -- arc hole not punched").arg(centre.name())));
+	QVERIFY2(bodyFilled,  qPrintable(QStringLiteral("pad body background (%1) -- the square is gone").arg(body.name())));
+}
+
+void TestPESvgEditor::plan_realIconFileRendersInk()
+{
+	// THE decisive icon-blank test. The earlier icon golden only checked the planner emitted units, never
+	// that they RENDER -- and a renderer that ignores CSS style= "plans fine" (208 units) yet draws nothing.
+	// This binds the ACTUAL shipped RJ45 icon svg -- art that declares its colour only in style= and lives
+	// under a non-'icon' group id (Inkscape g20, no <g id="icon">), the exact shape of the user's blank tab
+	// -- through the real plan -> findById -> flatten -> PESelfPaintItem pipeline, then measures ink. If the
+	// icon is blank in the app, this goes red. It is the guard that the style= fix actually took effect.
+	QFile f(QStringLiteral(SRC_ROOT "/parts/svg/core/icon/RJ45_TRXCOM2_icon.svg"));
+	if (!f.open(QIODevice::ReadOnly)) QSKIP("shipped RJ45 icon svg not found");
+	QDomDocument d; QVERIFY(d.setContent(&f)); f.close();
+
+	const auto planned = PEItemPlan::plan(d.documentElement(), {"icon"});
+	QVERIFY2(!planned.isEmpty(), "icon view planned nothing -- nothing can render");
+
+	QGraphicsScene scene;
+	for (const PEItemPlan::Planned & p : planned) {
+		QDomElement el = PEPrimGeom::findById(d.documentElement(), p.id);
+		if (el.isNull()) el = d.documentElement().firstChildElement();   // synthetic unit -> its group
+		PETransform::flatten(el);
+		auto * item = new PESelfPaintItem();
+		item->setElement(el);
+		if (p.editable) item->setData(0, p.id);
+		scene.addItem(item);
+	}
+	QImage img(380, 170, QImage::Format_ARGB32);
+	img.fill(Qt::white);
+	{
+		QPainter p(&img);
+		p.setRenderHint(QPainter::Antialiasing, false);
+		scene.render(&p, QRectF(0, 0, img.width(), img.height()), QRectF(0, 0, 95.111173, 42.519999));
+	}
+	int ink = 0;
+	for (int y = 0; y < img.height(); ++y)
+		for (int x = 0; x < img.width(); ++x)
+			if (img.pixelColor(x, y) != QColor(Qt::white)) ++ink;
+	QVERIFY2(ink > 1500,
+	         qPrintable(QStringLiteral("real RJ45 icon rendered blank through the self-paint renderer (ink=%1) "
+	                                   "-- style=/layer colour regression; the Icon tab would be empty").arg(ink)));
+}
+
 void TestPESvgEditor::plan_layerFilterHidesOnlyKnownSiblingLayers()
 {
 	// The filter's still-correct job: on a view that declares only copper1, the copper0 and silkscreen
@@ -765,6 +948,39 @@ void TestPESvgEditor::create_routesShapeToNamedLayerAndRefusesUnknown()
 	QCOMPARE(ed.document().toString().size(), beforeCount);
 }
 
+void TestPESvgEditor::editor_realIconTabRenders()
+{
+	// The strongest icon guard yet: it drives the EXACT render path the app's Icon tab uses -- load the
+	// real icon part, hand it to a live PESvgEditor (rebuildScene -> PESelfPaintItem::paint), and rasterize
+	// the widget. The earlier icon goldens checked the planner emitted units and that one element paints
+	// ink, but neither proved the whole tab composites to a non-empty picture. A blank Icon tab must go red
+	// here: it is the full editor+scene+paint stack against the exact asset the user reported blank.
+	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/RJ45_TRXCOM.fzp"),
+	                                         PESvgPartLoader::IconView,
+	                                         QStringLiteral(SRC_ROOT "/parts/svg/core"));
+	QVERIFY2(r.ok, qPrintable(r.error));
+	QVERIFY2(r.visibleLayers.contains("icon"),
+	         qPrintable(QStringLiteral("fzp did not declare an icon layer: [%1]").arg(r.visibleLayers.join(","))));
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(r.visibleLayers);   // exactly as PEMainWindow::loadViewDocument now does
+	ed.setDocument(r.document, r.svgLabel);
+	ed.resize(900, 500);
+	ed.show();
+
+	QImage img(900, 500, QImage::Format_RGB32);
+	img.fill(Qt::white);
+	{ QPainter p(&img); ed.render(&p); p.end(); }
+
+	int ink = 0;
+	for (int y = 0; y < img.height(); ++y)
+		for (int x = 0; x < img.width(); ++x)
+			if (img.pixel(x, y) != qRgb(255, 255, 255)) ++ink;
+	QVERIFY2(ink > 2000,
+	         qPrintable(QStringLiteral("the Icon tab composited an empty canvas through the real editor (ink=%1) "
+	                                   "-- the exact user-reported blank-icon symptom").arg(ink)));
+}
+
 void TestPESvgEditor::loader_eachViewSelectsItsOwnSvg()
 {
 	// Each View must resolve to a DIFFERENT svg of the same part. The view-tag selection used to be a
@@ -785,6 +1001,138 @@ void TestPESvgEditor::loader_eachViewSelectsItsOwnSvg()
 		seen << r.svgPath;
 	}
 	QCOMPARE(seen.size(), 4);
+}
+
+
+void TestPESvgEditor::plan_pcbNestedCopperResolvesToInnerLayer()
+{
+	// The PCB see-saw, pinned. Fritzing pcb svgs nest <g id="copper1"> inside <g id="copper0"> and put the
+	// pads inside copper1. Two bugs lived here, and each "fix" re-broke the other view until the rule was
+	// right: (1) painting copper0 WHOLE repainted the whole footprint as one blob (the PCB artifact); (2) it
+	// also made copper1's pads resolve to the OUTER layer, so they got the wrong colour (the "holes/pads show
+	// wrong layer colours" report). The correct rule: a canonical layer group is a hard boundary that is
+	// DESCENDED INTO even when nested, so each pad becomes its own unit whose enclosing LAYER is the innermost
+	// one it truly lives in (copper1 -> top-copper colour), exactly as the app recolours per declared layer.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<g id='silkscreen'><line x1='0' y1='0' x2='10' y2='0' stroke='white' stroke-width='1'/></g>"
+		"<g id='copper0'><g id='copper1'>"
+		"<circle id='connector0pin' cx='10' cy='10' r='4'/>"
+		"<circle id='connector1pin' cx='50' cy='50' r='4'/>"
+		"</g></g>"
+		"</svg>";
+	QDomDocument d;
+	QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	const QStringList pcbLayers{ "silkscreen", "copper0", "copper1" };
+	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), pcbLayers);
+
+	// The pads must each be their own editable unit -- not swallowed into a whole copper0 group.
+	QStringList ids;
+	for (const auto & p : planned) ids << p.id;
+	QVERIFY2(ids.contains("connector0pin"), qPrintable(QStringLiteral("pad not itemized: %1").arg(ids.join(","))));
+	QVERIFY2(ids.contains("connector1pin"), qPrintable(QStringLiteral("pad not itemized: %1").arg(ids.join(","))));
+	// ...and the outer copper0 must NOT appear as a single whole-group unit.
+	for (const auto & p : planned)
+		QVERIFY2(!(p.id == "copper0" && !p.editable),
+		         "copper0 painted whole (the PCB artifact regression) -- nested copper1 must be descended");
+}
+
+void TestPESvgEditor::app_loadDefaultPart_allViewsRenderArt()
+{
+	// Regression for the blank-schematic bug, and a permanent guard against its whole class. Replicates
+	// PEMainWindow::loadViewDocument VERBATIM on the shipped resistor part (the blank-launch default): the
+	// exact path math, the fzp-declared layer seed, and the real PESvgEditor render the running app uses for
+	// each tab. The earlier editor_* tests used PESvgPartLoader and id'd fixtures, so they MISSED this: the
+	// schematic body is 9 id-less <line>s, and id-less art is where the bug lived.
+	//
+	// The root cause (now fixed): rebuildScene() resolved every planned unit with findById(p.id), but all
+	// id-less siblings share ONE synthetic id per tag, so findById handed back the same first element for all
+	// of them and only one body line painted -- the tab looked like two floating pins. The fix carries a
+	// direct QDomElement handle per planned unit; this test would go red again if id-less art regressed.
+	//
+	// The metric counts DARK artwork on a WHITE scene render -- NOT non-white pixels of the widget, which the
+	// dark editor chrome saturates to ~180000 for a near-empty scene. That lying metric is what let a visibly
+	// blank schematic pass before; the threshold below sits far above the two-pin-only floor and far below a
+	// fully-drawn body, so it fails if the body disappears.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QFile ff(fzpPath);
+	QVERIFY2(ff.open(QIODevice::ReadOnly), qPrintable(QStringLiteral("no fzp at %1").arg(fzpPath)));
+	QDomDocument fzp;
+	QVERIFY2(fzp.setContent(&ff), "fzp did not parse");
+	ff.close();
+
+	const QFileInfo fzpInfo(fzpPath);
+	const QDir fzpDir = fzpInfo.absoluteDir();
+	const QDir svgRoot(fzpDir.absolutePath() + "/../svg/" + fzpDir.dirName());
+
+	struct V { const char * viewName; int minDark; };
+	// minDark is the floor each view must clear. The two-pin schematic floor is ~3k; the drawn body pushes it
+	// to ~9k, so 6000 catches the regression without being brittle to antialiasing.
+	const V views[4] = {
+		{ "breadboardView", 4000 },
+		{ "schematicView",  6000 },
+		{ "pcbView",        4000 },
+		{ "iconView",       4000 },
+	};
+	const QDomElement root = fzp.documentElement();
+	const QDomElement viewsEl = root.firstChildElement("views");
+
+	for (const V & v : views) {
+		const QDomElement view = viewsEl.firstChildElement(QString::fromLatin1(v.viewName));
+		QVERIFY2(!view.isNull(), QString("no <%1> element in the fzp").arg(v.viewName).toUtf8().constData());
+		const QDomElement layers = view.firstChildElement("layers");
+		const QString shortPath = layers.attribute("image");
+		const QString canonicalViewPath = svgRoot.absoluteFilePath(shortPath);
+		QFile file(canonicalViewPath);
+		QVERIFY2(file.open(QIODevice::ReadOnly),
+		         qPrintable(QStringLiteral("%1 FAILED to resolve %2").arg(v.viewName, canonicalViewPath)));
+		QDomDocument doc;
+		QVERIFY2(doc.setContent(&file), qPrintable(QStringLiteral("%1 FAILED to parse").arg(v.viewName)));
+		file.close();
+
+		QStringList declaredLayers;
+		for (QDomElement ly = layers.firstChildElement("layer"); !ly.isNull(); ly = ly.nextSiblingElement("layer")) {
+			const QString lid = ly.attribute("layerId");
+			if (!lid.isEmpty()) declaredLayers << lid;
+		}
+		const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(doc.documentElement(), declaredLayers);
+		QVERIFY2(!planned.isEmpty(), qPrintable(QStringLiteral("%1 planned nothing").arg(v.viewName)));
+
+		// Render the SCENE (artwork only) the way the tab does, on white, and count dark pixels.
+		PESvgEditor ed;
+		ed.setDefaultVisibleLayers(declaredLayers);
+		ed.setDocument(doc, QString::fromLatin1(v.viewName));
+		QGraphicsScene * scene = ed.scene();
+		QRectF sb = scene->itemsBoundingRect().adjusted(-1, -1, 1, 1);
+		if (sb.isEmpty() || !sb.isValid()) sb = QRectF(0, 0, 100, 100);
+		const int W = 600, H = 360;
+		QImage img(W, H, QImage::Format_ARGB32);
+		img.fill(Qt::white);
+		{
+			QPainter p(&img);
+			p.setRenderHint(QPainter::Antialiasing);
+			scene->render(&p, QRectF(0, 0, W, H), sb);
+			p.end();
+		}
+		int dark = 0, colored = 0;
+		for (int y = 0; y < img.height(); ++y)
+			for (int x = 0; x < img.width(); ++x) {
+				const QRgb px = img.pixel(x, y);
+				if (qGray(px) < 128) ++dark;
+				// coloured artwork = not white and not a grey/neutral stroke (copper yellow etc.)
+				const int mx = qMax(qRed(px), qMax(qGreen(px), qBlue(px)));
+				const int mn = qMin(qRed(px), qMin(qGreen(px), qBlue(px)));
+				if (!(mx == 255 && mn == 255) && (mx - mn) > 30) ++colored;
+			}
+		// Count COLOURED artwork too, not just dark: the PCB view's copper pads recolour to a light copper
+		// (yellow) that qGray() rates "bright", so a dark-only metric would call a perfectly-drawn PCB blank.
+		// Measuring dark OR clearly-non-neutral colour is what catches a genuinely missing view without the
+		// dark-only false negative -- and none of this can be satisfied by the white background.
+		const int effective = dark + colored;
+		QVERIFY2(effective > v.minDark,
+		         qPrintable(QStringLiteral("%1 rendered with too little artwork (dark+colored=%2, floor=%3) -- art is "
+		                                    "being dropped again.").arg(v.viewName).arg(effective).arg(v.minDark)));
+	}
 }
 
 void TestPESvgEditor::loader_iconViewLoadsTheIconSvg()
@@ -810,9 +1158,12 @@ void TestPESvgEditor::plan_opaqueGroupRenderedWholeUneditable()
 	// A group whose subtree holds NO editable graphic (only a <path> and a <text>, both deferred/unknown)
 	// must be emitted ONCE as a whole, non-editable item (rule 2). This is the breadboard-body case: the
 	// art renders faithfully but carries no data(0), so it is not selectable (breadboard editing deferred).
+	// NOTE: the container and its inner group must NOT be canonical layer ids. A <g id='copper1'> nested in a
+	// <g id='copper0'> is descended into on purpose (so each copper layer's own art is addressable + recoloured
+	// per layer -- see the PCB artifact fix), so using real layer ids here would plan multiple units, not one.
 	const char * svg =
 		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
-		"<g id='breadboard'><g id='icon'>"
+		"<g id='body'><g id='art'>"
 		"<path d='M0,0 10,0 10,10 z'/>"
 		"<text x='1' y='1'>EIO</text>"
 		"</g></g>"
@@ -822,7 +1173,7 @@ void TestPESvgEditor::plan_opaqueGroupRenderedWholeUneditable()
 	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
 
 	QCOMPARE(planned.size(), 1);
-	QCOMPARE(planned.at(0).id, QString("breadboard"));
+	QCOMPARE(planned.at(0).id, QString("body"));
 	QVERIFY2(!planned.at(0).editable, "opaque art group must be non-editable");
 }
 

@@ -23,6 +23,7 @@ QT += core xml testlib widgets
 # instead of only synthetic markup. A planner rule that passes on hand-written svg but drops art on the
 # actual library file is exactly the failure this guards; a fixture would not have caught it.
 DEFINES += SRC_ROOT=\\\"$$absolute_path(../../..)\\\"
+DEFINES += PE_NO_DEBUGDIALOG
 
 INCLUDEPATH += $$absolute_path(../../../src)
 INCLUDEPATH += $$absolute_path(../../../src/partseditor)

@@ -25,6 +25,8 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QGraphicsScene>
 #include <QGraphicsItem>
 #include <QRegularExpression>
+#include <QFont>
+#include <QFontMetricsF>
 
 #include "petransform.h"
 
@@ -59,6 +61,15 @@ static QString styleOf(const QDomElement & el, const QString & prop, const QStri
 		const QString s = propFromStyle(e, prop);       // else lift it out of the CSS style= attribute
 		if (!s.isEmpty()) return s;
 	}
+	// SVG initial values for the presentation properties we honour. The default fill is BLACK and the
+	// default stroke is NONE -- a shape that declares neither still fills black in a browser, and text fills
+	// black unless told otherwise. Returning the raw `fallback` (empty) here made such art resolve to
+	// NoBrush+NoPen and draw nothing; that is a classic "renders blank but the geometry is fine" trap.
+	if (fallback.isEmpty()) {
+		if (prop == QLatin1String("fill")) return QStringLiteral("black");
+		if (prop == QLatin1String("stroke")) return QStringLiteral("none");
+		if (prop == QLatin1String("stroke-width")) return QStringLiteral("1");
+	}
 	return fallback;
 }
 
@@ -92,7 +103,78 @@ static void paintOne(QPainter * p, const QDomElement & el, const QPainterPath & 
 	styled.setFillRule(fillRuleOf(el));
 	p->setPen(pen);
 	p->setBrush(brush);
-	p->drawPath(styled);
+	// A stroke-less, fill-less primitive would otherwise be stroked with the default black hairline (Qt
+	// paints an open subpath even when the pen is NoPen). Only draw the outline when a pen was actually set.
+	if (pen.style() != Qt::NoPen || brush.style() != Qt::NoBrush)
+		p->drawPath(styled);
+}
+
+// Render an SVG <text> element. It is not a shape -- there is no QPainterPath for it -- so the generic
+// paintOne (drawPath) silently dropped every label. That is why the schematic pin numbers ("1"/"2") were
+// missing while the rest of the schematic drew. Position is the baseline (x,y); text-anchor shifts the box
+// by the measured width; the fill colour follows the same SVG style resolution as every other primitive
+// (default black), and displayColor (the PCB recolour) overrides the stroke for consistency.
+static void paintText(QPainter * p, const QDomElement & el, const QString & displayColor)
+{
+	const QString content = el.text().trimmed();
+	if (content.isEmpty()) return;
+
+	bool ok = false;
+	const double x = el.attribute(QStringLiteral("x")).toDouble(&ok);
+	if (!ok) return;
+	bool oky = false;
+	const double y = el.attribute(QStringLiteral("y")).toDouble(&oky);
+	if (!oky) return;
+
+	QFont font = p->font();
+	bool fok = false;
+	const double fs = styleOf(el, QStringLiteral("font-size"), QString()).toDouble(&fok);
+	if (fok && fs > 0.0) font.setPointSizeF(fs);
+	const QString fam = styleOf(el, QStringLiteral("font-family"), QString());
+	if (!fam.isEmpty()) {
+		QStringList fams = fam.split(QLatin1Char(','), Qt::SkipEmptyParts);
+		if (!fams.isEmpty()) font.setFamily(fams.first().trimmed().remove(QLatin1Char('\'')).remove(QLatin1Char('"')));
+	}
+	p->setFont(font);
+
+	const QString anchor = styleOf(el, QStringLiteral("text-anchor"), QStringLiteral("start"));
+	const QString color = !displayColor.isEmpty() ? displayColor : styleOf(el, QStringLiteral("fill"), QStringLiteral("black"));
+	p->setPen(QColor(color));
+	p->setBrush(Qt::NoBrush);
+
+	const QFontMetricsF fm(font);
+	const double w = fm.horizontalAdvance(content);
+	double tx = x;
+	if (anchor == QLatin1String("middle"))      tx = x - w / 2.0;
+	else if (anchor == QLatin1String("end"))    tx = x - w;
+	p->drawText(QPointF(tx, y), content);
+}
+
+// The painted box of a <text> element, computed from its font metrics directly (no QPainter available in
+// boundingRect()). Used to keep boundingRect() honest for text-only units, which have no QPainterPath.
+static QRectF textBoundsFor(const QDomElement & el)
+{
+	const QString content = el.text().trimmed();
+	if (content.isEmpty()) return QRectF();
+	bool ok = false;
+	const double x = el.attribute(QStringLiteral("x")).toDouble(&ok);
+	if (!ok) return QRectF();
+	bool oky = false;
+	const double y = el.attribute(QStringLiteral("y")).toDouble(&oky);
+	if (!oky) return QRectF();
+	QFont font;
+	font.setStyleStrategy(QFont::StyleStrategy(QFont::PreferAntialias));
+	bool fok = false;
+	const double fs = styleOf(el, QStringLiteral("font-size"), QString()).toDouble(&fok);
+	if (fok && fs > 0.0) font.setPointSizeF(fs);
+	const QFontMetricsF fm(font);
+	const double w = fm.horizontalAdvance(content);
+	const double h = fm.height();
+	const QString anchor = styleOf(el, QStringLiteral("text-anchor"), QStringLiteral("start"));
+	double tx = x;
+	if (anchor == QLatin1String("middle"))   tx = x - w / 2.0;
+	else if (anchor == QLatin1String("end")) tx = x - w;
+	return QRectF(tx, y - h, w, h);
 }
 
 // ---- PESelfPaintItem ---------------------------------------------------------------------------------
@@ -136,6 +218,10 @@ void PESelfPaintItem::recompute()
 			Sub s; s.element = ce; s.path = local; s.transform = QTransform();
 			m_subs.append(s);
 			m_hit.addPath(local);
+		} else if (ce.tagName() == QLatin1String("text")) {
+			// <text> has no QPainterPath; keep it as a path-less sub so paint() can draw it via drawText.
+			Sub s; s.element = ce; s.transform = QTransform();
+			m_subs.append(s);
 		} else {
 			// A container (<g>): descend in document order (no transform -- already absorbed by flatten).
 			for (QDomElement c = ce.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
@@ -169,14 +255,23 @@ QString PESelfPaintItem::hitTestId(const QGraphicsScene * scene, const QPointF &
 
 QRectF PESelfPaintItem::boundingRect() const
 {
-	if (m_hit.isEmpty()) return QRectF();
-	// Expand by half the widest stroke among our primitives so a thin stroke isn't clipped.
+	QRectF artRect = m_hit.boundingRect();
+	for (const Sub & s : m_subs)
+		if (s.element.tagName() == QLatin1String("text")) artRect = artRect.united(textBoundsFor(s.element));
+	if (artRect.isEmpty()) return QRectF();
+	// Expand by half the widest stroke among our primitives so a thin stroke isn't clipped. Read through the
+	// SAME style resolution as paintOne (attribute OR CSS style=): a large share of library art declares
+	// stroke-width only in style=, and if the bounding box ignored it, Qt's dirty-region bookkeeping would be
+	// smaller than the pixels actually painted -- a changed stroke width would then leave stale paint (and
+	// bleed into a neighbouring item's refresh) until the whole view was rebuilt by a later select/move.
 	double halfStroke = 0.0;
 	for (const Sub & s : m_subs) {
-		const QString sw = s.element.attribute(QStringLiteral("stroke-width"));
-		if (!sw.isEmpty()) halfStroke = qMax(halfStroke, sw.toDouble() / 2.0);
+		const QString sw = styleOf(s.element, QStringLiteral("stroke-width"), QString());
+		bool ok = false;
+		const double v = sw.toDouble(&ok);
+		if (ok && v > 0.0) halfStroke = qMax(halfStroke, v / 2.0);
 	}
-	return m_hit.boundingRect().adjusted(-halfStroke, -halfStroke, halfStroke, halfStroke);
+	return artRect.adjusted(-halfStroke, -halfStroke, halfStroke, halfStroke);
 }
 
 void PESelfPaintItem::paint(QPainter * painter, const QStyleOptionGraphicsItem * option, QWidget * widget)
@@ -188,6 +283,10 @@ void PESelfPaintItem::paint(QPainter * painter, const QStyleOptionGraphicsItem *
 	painter->setRenderHint(QPainter::Antialiasing, true);
 	// Paint each primitive we own with its own style, in document order. Because PEItemPlan assigned each
 	// primitive to exactly one unit, and this item is that unit, this is the ONLY paint those pixels get.
-	for (const Sub & s : m_subs)
-		paintOne(painter, s.element, s.path * s.transform, m_displayColor);
+	for (const Sub & s : m_subs) {
+		if (s.element.tagName() == QLatin1String("text"))
+			paintText(painter, s.element, m_displayColor);
+		else
+			paintOne(painter, s.element, s.path * s.transform, m_displayColor);
+	}
 }

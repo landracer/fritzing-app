@@ -76,6 +76,20 @@ static QString unitIdFor(const QDomElement & e)
 	return syntheticPrefix() + e.tagName().toLower();
 }
 
+// The canonical Fritzing layer-group ids. A <g> carrying one of these as its id IS a layer group; anything
+// else is generic nested markup. Used both to drop a declared sibling layer a view does not show, and (in
+// the descent) to stop the walk so each layer's own primitives become units addressable by their real layer.
+// Hoisted to file scope because BOTH the top-level filter and the recursive walk need it.
+static const QSet<QString> kKnownLayers = {
+	QStringLiteral("module"), QStringLiteral("breadboard"), QStringLiteral("schematic"),
+	QStringLiteral("icon"), QStringLiteral("pcb"), QStringLiteral("silkscreen"),
+	QStringLiteral("silkscreen0"), QStringLiteral("copper0"), QStringLiteral("copper1"),
+	QStringLiteral("copper2"), QStringLiteral("copper3"), QStringLiteral("copper4"),
+	QStringLiteral("copper5"), QStringLiteral("copper6"), QStringLiteral("copper7"),
+	QStringLiteral("holes"), QStringLiteral("keepout"), QStringLiteral("soldermask"),
+	QStringLiteral("soldermask0"), QStringLiteral("solderpaste"), QStringLiteral("background")
+};
+
 QVector<Planned> plan(const QDomElement & root, const QStringList & visibleLayers)
 {
 	QVector<Planned> out;
@@ -90,53 +104,56 @@ QVector<Planned> plan(const QDomElement & root, const QStringList & visibleLayer
 	// g20/g22, "Layer_1", etc.). The filter then discarded all of it and the Icon tab rendered empty, while
 	// breadboard/pcb/schematic happened to name their group after the declared layer and looked fine. A part
 	// with real artwork should never render empty just because its group id does not match the layer id.
-	static const QSet<QString> kKnownLayers = {
-		QStringLiteral("module"), QStringLiteral("breadboard"), QStringLiteral("schematic"),
-		QStringLiteral("icon"), QStringLiteral("pcb"), QStringLiteral("silkscreen"),
-		QStringLiteral("silkscreen0"), QStringLiteral("copper0"), QStringLiteral("copper1"),
-		QStringLiteral("copper2"), QStringLiteral("copper3"), QStringLiteral("copper4"),
-		QStringLiteral("copper5"), QStringLiteral("copper6"), QStringLiteral("copper7"),
-		QStringLiteral("holes"), QStringLiteral("keepout"), QStringLiteral("soldermask"),
-		QStringLiteral("soldermask0"), QStringLiteral("solderpaste"), QStringLiteral("background")
-	};
 	const auto isDeclaredSiblingLayer = [&](const QString & id) {
 		return !visibleLayers.isEmpty() && !id.isEmpty()
 		       && kKnownLayers.contains(id) && !visibleLayers.contains(id);
 	};
 
-	// One step of the descent, applied at every nested level (the top level below calls it per root child):
-	// for each child c,
-	//   - an editable leaf primitive -> emit it (rule 1, selectable/movable);
-	//   - a group WITH an editable descendant -> descend into it (rule 3), so each pad/pin inside becomes
-	//     its own selectable item. Any id-less art in that subtree is NOT lost: the self-paint renderer
-	//     resolves fill/stroke through the ancestor chain (styleOf), so an id-less line still paints with
-	//     its group's colour even though it is not individually selectable.
-	//   - anything else carrying art -> emit it whole (rule 2, uneditable), under its own id or a synthetic
-	//     one when it has none (opaque art like a breadboard body or a schematic zig-zag).
-	std::function<void(const QDomElement &)> walk = [&](const QDomElement & e) {
+	// Is c a recognised Fritzing layer group (an id'd <g> whose id is a canonical layer)? A layer group is a
+	// hard boundary: its own art is emitted relative to it (so its id can be resolved back to the layer), and
+	// any layer group nested INSIDE it (copper1 inside copper0) is descended into as its own boundary rather
+	// than swallowed by the parent. This is what keeps the PCB copper pair -- and every per-layer recolour --
+	// consistent instead of the whole outer layer painting as one mis-coloured blob.
+	const auto isLayerGroup = [](const QDomElement & e) {
+		return PEPrimGeom::kindFor(e) == PEPrimGeom::Kind::Group &&
+		       kKnownLayers.contains(e.attribute(QStringLiteral("id")));
+	};
+
+	// Decide the units for one container `e`, iterating its direct children. Shared by the top level and the
+	// recursive descent so the rule is identical at every depth. For each child c:
+	//   - editable leaf primitive with an id -> emit it (rule 1, selectable/movable);
+	//   - a group that is a LAYER GROUP or that has an editable descendant -> DESCEND (rule 3), so each
+	//     pad/pin and each nested layer's own primitives become individually-addressable units. Id-less art
+	//     inside still paints (styleOf resolves inherited colour), it is just not selectable;
+	//   - anything else carrying art -> emit it WHOLE (rule 2, uneditable), under its own id or a synthetic
+	//     one when it has none (opaque art like a breadboard body or a schematic zig-zag body run).
+	// The layer-group descend is the crucial part: a <g id="copper0"> whose only art lives in a nested
+	// <g id="copper1"> must NOT be painted whole -- that is what repainted the whole footprint as one copper0
+	// box (the PCB artifact) and mis-coloured copper1's pads as copper0 (the wrong layer colours). Descending
+	// resolves each pad to the innermost layer it actually lives in, exactly as the app recolours per declared
+	// layer (ItemBase::setUpImage colors by layerAttributes.viewLayerID, not by walking to an outer ancestor).
+	std::function<void(const QDomElement &)> walkOne = [&](const QDomElement & e) {
 		for (QDomElement c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
-			if (isEditableGraphic(c)) { out.append({ c.attribute(QStringLiteral("id")), true }); continue; }
+			if (isEditableGraphic(c)) { out.append({ c, c.attribute(QStringLiteral("id")), true }); continue; }
 			if (!hasArt(c)) continue;                       // comments, <defs>, metadata: nothing to paint
 			const bool group = PEPrimGeom::kindFor(c) == PEPrimGeom::Kind::Group;
-			if (group && subtreeHasEditableGraphic(c)) { walk(c); continue; }
+			if (group && (isLayerGroup(c) || subtreeHasEditableGraphic(c))) { walkOne(c); continue; }
 			if (group && !subtreeHasPaintableLeaf(c)) continue;   // empty group: no ink, no item
-			out.append({ unitIdFor(c), false });
+			out.append({ c, unitIdFor(c), false });
 		}
 	};
 
 	// Top level: for each direct child of <svg>, apply the layer filter (see isDeclaredSiblingLayer), then
-	// either emit an opaque whole-group unit, a top-level editable leaf, or descend. `walk(root)` handles
-	// the descend/leaf/whole-group decision identically at every level; the only thing special about the top
-	// level is the layer filter, which applies to a top-level group's id.
+	// either emit an opaque whole-group unit, a top-level editable leaf, or descend via walkOne.
 	for (QDomElement e = root.firstChildElement(); !e.isNull(); e = e.nextSiblingElement()) {
 		const QString id = e.attribute(QStringLiteral("id"));
 		if (isDeclaredSiblingLayer(id)) continue;   // a declared sibling layer the view does not show
 		if (!hasArt(e)) continue;
-		if (isEditableGraphic(e)) { out.append({ id, true }); continue; }
+		if (isEditableGraphic(e)) { out.append({ e, id, true }); continue; }
 		const bool group = PEPrimGeom::kindFor(e) == PEPrimGeom::Kind::Group;
-		if (group && subtreeHasEditableGraphic(e)) { walk(e); continue; }
+		if (group && (isLayerGroup(e) || subtreeHasEditableGraphic(e))) { walkOne(e); continue; }
 		if (group && !subtreeHasPaintableLeaf(e)) continue;
-		out.append({ unitIdFor(e), false });
+		out.append({ e, unitIdFor(e), false });
 	}
 	return out;
 }

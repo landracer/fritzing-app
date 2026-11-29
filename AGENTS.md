@@ -195,6 +195,134 @@ State-of-record at the time of writing:
   `UndoEntry::Kind::Stroke` (stores from/to doubles; undo/redo set the attribute directly -- stroke width is an
   independent attribute, no geometry replay). The PE status bar hosts a `QDoubleSpinBox` seeded on `elementSelected`
   and committed on `editingFinished`. Golden: `strokeWidth_setReadBackAndUndo`. Now 67 tests in `test_pesvgeditor`.
+  **Per-tab layer workspace + polygon-close + boundingRect style fix (newest):** (a) **Tabs are now real
+  workspaces.** `PEMainWindow::loadViewDocument` parsed the fzp `<layers>` but called `setDocument` WITHOUT
+  ever seeding the editor's `m_visibleLayers`, so every app tab rendered with an EMPTY (show-all) filter --
+  the tool was always correct because `PESvgPartLoader` returns `visibleLayers` and `tools/peditor` calls
+  `setVisibleLayers` first. Fix: added `PESvgEditor::setDefaultVisibleLayers()` (sets `m_visibleLayers` with
+  NO rebuild) and `loadViewDocument` now feeds it the fzp-declared layer ids BEFORE `setDocument` (which does
+  not touch `m_visibleLayers`, so the seed survives). On a pcb doc whose copper0/copper1 share one file this
+  finally gives the pcb tab {silkscreen,copper0,copper1} with no bleed. (b) **`<polygon>` now CLOSES.**
+  `PETransform::shapeFromElement` built polyline AND polygon as an OPEN move+line-to chain (the old
+  "Qt6 has no close-segment type" limitation), so a created polygon drew as a square missing one side and a
+  fill had nothing to close on. Fix: polygon additionally does `lineTo(first)` + `closeSubpath()`; polyline
+  stays open by definition. Golden `geom_polygonShapeIsClosed` proves it with a pixel A/B (closed polygon
+  inks strictly more than the identical open polyline) -- a `QPainterPath::Element`-type probe does NOT work
+  (Qt6 `closeSubpath()` is not reliably observable that way, so an element-type golden passes on broken code).
+  (c) **`PESelfPaintItem::boundingRect` now reads stroke-width through `styleOf` (attribute OR CSS `style=`)**,
+  matching `paintOne`. boundingRect previously read only the `stroke-width` ATTRIBUTE; for style=-authored art
+  the dirty-rect was smaller than the painted pixels, so a changed thickness left stale paint / bled into a
+  neighbour's refresh until a later select/move forced a rebuild -- the likely cause of "changing thickness
+  does odd things until I select or move". A latent bug of this class: **any geometry the renderer reads for
+  bookkeeping must go through the same `styleOf` resolution as the paint, or the raw-DOM renderer's
+  attribute-only shortcut silently under-covers.** (d) **Blank Schematic -- ROOT CAUSE FOUND AND FIXED (it was
+  the render path all along; the earlier "proven not the render path / need a user log line" note was WRONG
+  because its own ink metric was lying).** The schematic resistor body is 9 id-less `<line>`s. `PEItemPlan::plan`
+  itemized each as a whole (non-editable) unit, but gave every id-less element the SAME synthetic id per tag
+  (`syntheticPrefix()+tagName`, e.g. all nine = `§synthetic§line`). `rebuildScene` then resolved each unit with
+  `findById(root, p.id)`, which returns the FIRST match -- so nine planned units collapsed onto the one first
+  line and eight of nine body lines never painted; the tab showed only the two id'd `connectorNpin` stubs (the
+  "two floating pins" picture the user kept seeing). The Icon view survived only because its art happens to be
+  id'd (so no id collision) -- which is exactly why icon looked fine and schematic did not, and why reports
+  varied by part: ANY view with id-less art (paths, groups, repeated lines) was hit. **Fix:** `PEItemPlan::Planned`
+  now carries a direct `QDomElement el` handle; `rebuildScene` paints `p.el` directly and NEVER re-resolves a
+  synthetic unit by id. (Id-less art stays non-selectable on purpose -- the id, not the handle, is the selection
+  key -- but it now always RENDERS.)
+  **The trap that hid it for rounds: the ink metric measured the WIDGET, not the ARTWORK.** `QWidget::render` over
+  the editor paints the dark theme background, so a "count non-white pixels" test saturated to ~180000 for a
+  near-empty scene and GREEN-LIT a visibly-blank schematic. `QCOMPARE`s that pass on broken output are worse than
+  no test. The honest golden (`app_loadDefaultPart_allViewsRenderArt`) renders the SCENE alone
+  (`PESvgEditor::scene()`, a permanent accessor) onto WHITE, counts DARK (`qGray<128`) pixels, replicates
+  `PEMainWindow::loadViewDocument` verbatim on the real shipped resistor fzp, and asserts each view clears a floor
+  far above the two-pin-only count. Lesson, and the meta-lesson: **a mutation/ink check that the background
+  satisfies is dead code that hides regressions -- measure the thing under test (dark artwork on white), never a
+  signal the chrome already saturates.** Now 71 tests in `test_pesvgeditor` (full suite green on a fresh build).
+
+  **PCB "lightning bolt" artifact = `<rect rx/ry>` ignored by `shapeFromElement`.** The RJ45 Jack PCB tab drew a
+  solid copper-yellow quadrilateral at the footprint's top-left corner -- and the same view's `id="square"` pad
+  rendered as a *filled hard-cornered blob* instead of a thin rounded outline. Root cause: `PETransform::shapeFromElement`
+  built every `<rect>` with `addRect()` and silently dropped `rx`/`ry`, so a **rounded** pad lost its corner radius;
+  with the rounding gone the recoloured copper read as a flat filled quad (the "bolt"). The app's own loader does it
+  right (`SvgFileSplitter` svgfilesplitter.cpp:282 calls `addRoundedRect` when `rx||ry`). Fix: read `rx`/`ry`
+  (per SVG, if one is given and the other isn't, the missing one takes the given value) and `addRoundedRect` when
+  either is > 0. **Two traps that hid it:** (1) `rx`/`ry` are SVG *geometry attributes*, NOT CSS properties -- a test
+  that sets `style="rx:4"` fails to round and looks like the code is broken; the raw-DOM renderer must read the
+  attribute (real library pads author `rx="..."`). (2) `bakeIntoPoints` leaves `rx`/`ry` untouched on a rect, so they
+  survive `flatten()` and the new path reads them -- the bake is still lossless. Golden `geom_roundedRectHonoursRxRy`
+  renders a rounded vs a square rect 10:1 and asserts the rounded shape leaves its square corner pixel white (a
+  square fills it) -- at 1:1 the corner pixel is filled for both, so the test scale is load-bearing.
+  **Lesson: when an SVG element renders with the WRONG SHAPE (not blank), diff `shapeFromElement`'s per-kind decode
+  against `SvgFileSplitter`'s same-kind decode** -- the PE renderer is a re-implementation and drifts on optional
+  attributes (`rx`/`ry` was the first; anything the app reads and `shapeFromElement` doesn't is the same class of bug).
+  `rx`/`ry` was a REAL latent rect decode bug, but it was NOT the user's bolt.
+
+  **The RJ45 Jack "lightning bolt" (the ACTUAL one) = two bugs in `PEPathShapeAdapter::onCommand`, NOT rect/`rx`.**
+  I first mis-diagnosed this as `rx`/`ry` and shipped that change -- it had zero effect on the user's bolt because
+  **I reproduced against the WRONG PART**: the user's tab is titled "RJ45 Jack" = `sparkfun-connectors-rj45-8-pth`
+  (image `sparkfun-connectors_rj45-8_pcb_fix_bottom.svg`), but I had been rendering `RJ45-TRXCOM` -- a different
+  file with a plain rounded-`<rect>`. Lesson: reproduce against the EXACT file the user is looking at (title ->
+  fzp -> `<layers image>` -> svg), not a plausible neighbour. The real bolt is the copper **pad-with-drill-hole**
+  `<path>` at the footprint's top-left, which is **id-less** and reads:
+  `d='m2.3368,2.8118 1.8796,0 0,1.8796 -1.8796,0 0,-1.8796z M2.7766,3.7516a0.5,0.5 0 1 0 1,0 0.5,0.5 0 1 0 -1,0z'`
+  (an outer square drawn as an implicit-lineto chain, plus a round drill hole drawn as two half-circle arcs).
+  The `SVGPathRunner` folds a command plus all its implicit repeats into ONE `commandSignal` -- the square arrives
+  as `command='m' relative=true` with **10 args** `[2.33,2.81 | 1.88,0 | 0,1.88 | -1.88,0 | 0,-1.88]`. Two decoder
+  bugs, both in `onCommand`:
+  (1) **SVG implicit-repeat not handled for `m`/`M`.** Per SVG, after a moveto the FIRST pair is the start and
+  EVERY LATER pair is an implicit **lineto relative to the RUNNING pen position**. `onCommand` treated every pair
+  after the first as another `moveTo` -- so the whole square was DROPPED (only the last moveTo left a stray point),
+  and it never advanced the running cursor. The curve branches (`C/S/Q/T`) had the mirror bug: each repeated group
+  reused the single entry `const QPointF c` snapshot, so points 2+ resolved against the pre-segment cursor instead
+  of the advancing one. Fix: `M` case emits `moveTo` only for the first pair, `lineTo` after, advancing `c` each
+  pair; curve cases carry a `base` that advances to each new anchor.
+  (2) **`A`/`a` (elliptical arc) had NO case** -- the runner emits `'A'` (svgpathrunner.cpp:92) and the adapter's
+  switch silently no-op'd, DROPPING the drill hole. With the hole gone, the outer square's NON-ZERO fill filled the
+  whole box = a solid yellow quad at the top-left (the "bolt"). Fix: a new `arcToCubics` helper (SVG 1.1 F.6
+  endpoint->centre parameterisation, split into <=90-degree cubics, tangent handles per Qt's `arcTo`). **The two
+  bugs were coupled:** fixing only (1) still painted a solid square, because the hole (2) is what cancels the
+  square's winding; and the arc hole renders correctly only once the square also decodes. `fillRuleOf` already
+  defaulted correctly (WindingFill), so this was never a fill-rule issue. Golden
+  `geom_relativePathWithArcDecodes` pins the exact `d`: outer-square bbox + curve elements + a rendered
+  white-in-the-hole / copper-in-the-body check (the copper `#f7bd13` is LIGHT by qGray, so the render check tests
+  for the WHITE background in the hole, not `qGray<128`). Now 74 tests, green.
+  **Lessons: (a) when a path renders with the wrong SHAPE, dump the signal stream (`command`,`relative`,`args`)
+  AND the decoded `QPainterPath` elements -- the bolt was obvious the moment I saw the 10-arg `m` and the missing
+  arcs; (b) a re-implementation that reuses one coordinate-base snapshot across a whole emitted command is wrong
+  for ANY multi-coordinate command once you understand the runner's folding; (c) `QPainterPath::Element::isCurveTo()`
+  flags only the endpoint of a cubic (2 elements/segment), and `QRectF::operator|=` ignores zero-size rects, so
+  both mislead a hand-rolled geometry golden -- render and count pixels instead.**
+
+  **PCB see-saw + schematic text (the "fix one tab, break another" loop) -- now resolved AND pinned.** Fixing
+  the schematic (id-less art) made the PCB tab regress; here is why it kept flip-flopping and the rule that
+  finally satisfies every tab at once. Two independent defects, both in the shared renderer:
+  (A) **PCB artifact + wrong pad/hole colour.** The planner's "paint an id-less/leaf-less group whole" rule
+  fired on `<g id="copper0">` even though it only wraps a nested `<g id="copper1">` that holds the real pads
+  -- so copper0 painted its whole bounding box (the artifact) and `enclosingLayerId` walked to the OUTER layer
+  so copper1's pads got copper0's colour. Fix: in `PEItemPlan` a **canonical layer group is a hard boundary
+  that is DESCENDED into even when nested** (`isLayerGroup` -> `walkOne`, not paint-whole), so each pad becomes
+  its own unit whose enclosing layer is the INNERMOST one it truly lives in; and `enclosingLayerId(el,
+  m_visibleLayers)` now keys off the **view's declared layer set**, not a fixed canonical list (walking the
+  fixed list mis-resolved copper1 pads under a silkscreen sibling to "silkscreen" -> painted them BLACK, which
+  the dark-ink metric then scored as dark=0). This mirrors the app exactly: `ItemBase::setUpImage` recolours by
+  `layerAttributes.viewLayerID` (the layer being drawn), never by walking to an outer ancestor.
+  (B) **Schematic missing text.** `PETransform::shapeFromElement` has no `QPainterPath` for `<text>` (returns
+  false), so `paintOne`'s `drawPath` drew nothing -- the `1`/`2` pin labels vanished while the body drew. Fix:
+  `PESelfPaintItem` now keeps a path-less `Sub` for each `<text>` and renders it via a new `paintText`
+  (`QPainter::drawText` at baseline x/y, honouring `text-anchor` middle/end by measured advance, `font-size`,
+  `font-family`, `fill` default black). `boundingRect` unions `textBoundsFor` so a text-only unit still repaints.
+  Related SVG-correctness fix in `styleOf`: when a property resolves nowhere, return the SVG **initial value**
+  (fill=black, stroke=none, stroke-width=1) instead of empty -- empty resolved to NoBrush+NoPen and drew
+  nothing for any shape that declares neither (the same "geometry fine, renders blank" trap). With stroke
+  defaulting to none, `paintOne` now guards `drawPath` behind `pen!=NoPen || brush!=NoBrush` so a stroke-less,
+  fill-less primitive is not stroked black.
+  **Meta-lesson for the whole saga: a dark-only ink metric has a FALSE NEGATIVE on recoloured copper.** The PCB
+  view's top-copper #fdde68 is LIGHT (qGray>128), so counting `qGray<128` pixels rates a fully-drawn PCB as
+  "blank" (dark=0). The honest check counts dark OR clearly-non-neutral colour (`max-min channel > 30`); neither
+  is satisfiable by the white scene background. `plan_pcbNestedCopperResolvesToInnerLayer` pins rule A;
+  `app_loadDefaultPart_allViewsRenderArt` (scene-only, dark+colour, the app's real loadViewDocument math on the
+  shipped resistor fzp) pins all four tabs rendering art. When a user says "fixing X broke Y" on this renderer,
+  RE-RENDER ALL FOUR TABS as images before shipping -- do not trust any single number. Now 72 tests, green.
+
   **R5 remaining:** library-at-hand browser, SVG import, create-from-blank (all existed in the deleted
   `PEToolView`/`PESvgImport`/`PEBlankPart` cluster -- 4,912 lines removed in Slice E -- and have NOT been
   rebuilt on the new renderer, so "where are our tools?" is correct: there is nothing there yet beyond

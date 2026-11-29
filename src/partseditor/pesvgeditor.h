@@ -68,6 +68,13 @@ public:
 	// bare openSvg() load, which has no part-view semantics at all).
 	int viewID() const;   // a ViewLayer::ViewID, kept as int to avoid pulling viewlayer.h into this header
 	void setVisibleLayers(const QStringList & layerGroupIds);
+	// Seed the layer set to use for the NEXT setDocument() call, WITHOUT triggering a rebuild. A shell that
+	// loads a view's own svg (the app's PEMainWindow) must hand the editor the layer ids its fzp declares for
+	// that view BEFORE setDocument, exactly as the standalone tool does via the loader's visibleLayers. Set it
+	// first; setDocument() then adopts it and renders only that view's layers. Without this the editor keeps
+	// whatever it last showed -- or an empty show-all filter, which on a shared pcb doc draws copper0 over
+	// copper1 and makes the tabs "not their own workspace".
+	void setDefaultVisibleLayers(const QStringList & layerGroupIds) { m_visibleLayers = layerGroupIds; }
 	void fitToWindow();
 	// The scene point a shell should zoom about when it has no cursor to use (a menu item, a slider).
 	QPointF sceneCentreForZoom() const;
@@ -88,6 +95,11 @@ public:
 	// well defined before the widget is ever shown (a not-yet-shown view has an identity transform, and
 	// "what zoom am I at" must not depend on whether a paint has happened yet).
 	qreal zoom() const { return m_zoom; }
+	// The editor's graphics scene. Exposed so a headless golden test can raster the ARTWORK ALONE (no
+	// widget chrome / grid / background), giving a non-saturated ink count -- counting non-white pixels of
+	// the whole widget instead saturates on the dark editor background and reports "ink present" even for a
+	// near-empty scene, which is exactly how a visibly-blank view once passed its own test.
+	QGraphicsScene * scene() const { return m_scene; }
 	// Scale about `pivot` (a scene point that stays put, i.e. the cursor for wheel zoom, the viewport
 	// centre for the slider). Clamped to [kZoomMin, kZoomMax]; returns the scale actually applied, which
 	// the caller can use to drive a slider that must not drift past the clamp.

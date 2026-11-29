@@ -12,6 +12,12 @@
 #include "peviewlayermap.h"
 #include "../viewlayer.h"
 #include "../utils/textutils.h"
+// The editor is embedded in two shells: the full app (PEMainWindow, links DebugDialog) and the standalone
+// tools/peditor (Qt-only, does NOT link DebugDialog). The load diagnostics below are only meaningful in the
+// app, and are compiled out entirely when the shell defines PE_NO_DEBUGDIALOG so the tool keeps linking.
+#ifndef PE_NO_DEBUGDIALOG
+#include "../debugdialog.h"
+#endif
 #include <QSet>
 #include <QRegularExpression>
 
@@ -404,18 +410,17 @@ QDomElement PESvgEditor::selectedElement() const
 // top-level layer groups.
 // The id of the nearest ancestor (or self) that is one of the canonical PCB layer groups; empty if the
 // element is not inside a recognised copper/silkscreen layer. Used to apply the per-layer display colour.
-static QString enclosingLayerId(const QDomElement & el)
+static QString enclosingLayerId(const QDomElement & el, const QStringList & declaredLayers)
 {
-	static const QSet<QString> kLayers = {
-		QStringLiteral("copper0"), QStringLiteral("copper1"), QStringLiteral("copper2"),
-		QStringLiteral("copper3"), QStringLiteral("copper4"), QStringLiteral("copper5"),
-		QStringLiteral("copper6"), QStringLiteral("copper7"), QStringLiteral("silkscreen"),
-		QStringLiteral("silkscreen0"), QStringLiteral("holes"), QStringLiteral("keepout"),
-		QStringLiteral("soldermask"), QStringLiteral("solderpaste"), QStringLiteral("schematic")
-	};
+	// Nearest ancestor (or self) whose id is one of the layers THIS view actually declares. We deliberately
+	// key off the view's declared set rather than a fixed list of every possible layer: that is exactly how
+	// the app recolours (ItemBase::setUpImage colors by layerAttributes.viewLayerID -- the layer being drawn),
+	// and it is what keeps a copper pad copper-coloured. Walking a fixed canonical list instead mis-resolved
+	// copper1 pads nested under a silkscreen sibling to "silkscreen" -> painted them silkscreen-black (the
+	// "holes/pads show the wrong layer colour" report) -- and, with the dark-ink metric, literally dark=0.
 	for (QDomElement e = el; !e.isNull(); e = e.parentNode().toElement()) {
 		const QString id = e.attribute(QStringLiteral("id"));
-		if (kLayers.contains(id)) return id;
+		if (!id.isEmpty() && declaredLayers.contains(id)) return id;
 	}
 	return QString();
 }
@@ -443,16 +448,21 @@ void PESvgEditor::rebuildScene()
 
 	const QDomElement root = m_doc.documentElement();
 	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(root, m_visibleLayers);
+	int added = 0;
 	for (const PEItemPlan::Planned & p : planned) {
-		QDomElement el = PEPrimGeom::findById(root, p.id);
+		// Use the planned element HANDLE directly -- do NOT re-resolve by id. Synthetic (id-less) units all
+		// share one synthetic id per tag, so findById would collapse a run of id-less siblings (e.g. the
+		// schematic resistor's 9 id-less body <line>s) onto the first one and render all but one blank.
+		QDomElement el = p.el;
 		if (el.isNull()) continue;
 		// Make geometry absolute + transform-free so the self-paint item renders at identity. Non-destructive
 		// to the *logical* geometry: this is the established load-time bake (idempotent across re-renders).
 		PETransform::flatten(el);
 		auto * item = new PESelfPaintItem();
 		item->setElement(el);
+		++added;
 		if (recolorPcb) {
-			const QString layer = enclosingLayerId(el);
+			const QString layer = enclosingLayerId(el, m_visibleLayers);
 			if (layer == QLatin1String("copper1"))       item->setDisplayColor(QStringLiteral("#fdde68"));
 			else if (layer == QLatin1String("copper0"))  item->setDisplayColor(QStringLiteral("#f9a435"));
 			else if (layer == QLatin1String("silkscreen")) item->setDisplayColor(QStringLiteral("#000000"));
@@ -464,6 +474,15 @@ void PESvgEditor::rebuildScene()
 		}
 		m_scene->addItem(item);
 	}
+#ifndef PE_NO_DEBUGDIALOG
+	// Answer "view X is blank" from the log alone: the label this editor was given, the view id it resolved,
+	// the layer set it filtered by, and how many units actually landed. Empty visibleLayers + viewID=-1 is a
+	// view-name mapping failure; planned>0 but added==0 is a findById-resolve failure. Both were silent
+	// blank-view causes. The standalone tool defines PE_NO_DEBUGDIALOG and stays silent.
+	DebugDialog::debug(QString("PE rebuildScene: label=%1 viewID=%2 visibleLayers=[%3] planned=%4 added=%5")
+	                   .arg(m_label).arg(viewID()).arg(m_visibleLayers.join(","))
+	                   .arg(planned.size()).arg(added));
+#endif
 
 	m_scene->setSceneRect(m_scene->itemsBoundingRect().adjusted(-8, -8, 8, 8));
 	// Re-fit ONLY when we have never fitted. Refitting on every rebuild was a real bug in two ways: it
