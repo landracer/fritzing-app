@@ -1050,6 +1050,90 @@ QString PESvgEditor::moveSelectedToLayer(const QString & targetLayer)
 	return e.id;
 }
 
+// Recursively de-collide ids in a freshly-cloned subtree (owned by `doc`) against `root`: any id that
+// already resolves in `root` gets `prefix` prepended. Ids are the selection key and the undo identity, so
+// an inserted part MUST NOT reuse an existing id -- findById would resolve to the wrong node and selection
+// / undo would corrupt the original. Non-id'd art is left verbatim (there is nothing to collide on).
+static void decollideIds(QDomElement & el, const QDomElement & root, const QString & prefix)
+{
+	const QString id = el.attribute(QStringLiteral("id"));
+	if (!id.isEmpty() && !PEPrimGeom::findById(root, id).isNull())
+		el.setAttribute(QStringLiteral("id"), prefix + id);
+	for (QDomElement c = el.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+		decollideIds(c, root, prefix);
+}
+
+QString PESvgEditor::insertGraphic(const QDomElement & source, const QString & targetLayer,
+                                   const QString & idPrefix)
+{
+	if (m_doc.isNull() || source.isNull()) return QString();
+	const QDomElement root = m_doc.documentElement();
+	if (root.isNull()) return QString();
+	const QString srcId = source.attribute(QStringLiteral("id"));
+
+	// Refuse to insert a WHOLE LAYER GROUP: a source that is itself a top-level layer group of the host
+	// (id-bearing <g> == a direct child of <svg>) must not be embedded -- nesting one layer group inside
+	// another corrupts the layer structure the planner filters on (same spirit as the move/delete guards).
+	// Note the id compared is the SOURCE's own id, not whatever the caller selected: duplicating a leaf
+	// passes a leaf, whose id can never equal a layer id, so a duplicate is never wrongly refused here.
+	if (PEPrimGeom::kindFor(source) == PEPrimGeom::Kind::Group && !srcId.isEmpty()) {
+		for (QDomElement c = root.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+			if (c == source) return QString();          // the source IS a top-level layer group
+	}
+
+	// Route into the layer group exactly like a create: an unknown target is refused, never appended at
+	// the <svg> root (which would sit outside the layer structure and be filtered out of the view).
+	QDomElement parent = createParentFor(this, root, targetLayer);
+	if (parent.isNull()) return QString();
+
+	QDomElement clone = source.cloneNode().toElement();     // deep copy into this document's node model
+	if (clone.isNull()) return QString();
+	decollideIds(clone, root, idPrefix);
+
+	const QString insertId = clone.attribute(QStringLiteral("id"));
+	const QString selectId = !insertId.isEmpty() ? insertId : idPrefix + srcId;
+
+	parent.appendChild(clone);                               // clone IS the live node once appended
+	const QDomElement inserted = clone;
+
+	UndoEntry e;
+	e.kind = UndoEntry::Kind::Create;                        // undo removes by id; redo re-inserts the clone
+	e.id = selectId;
+	e.element = inserted;
+	e.parent = parent;
+	e.parentIndex = elementChildIndex(parent, inserted);
+	pushUndo(e);
+
+	m_selectedId = insertId;                                 // select it only when the root is id-bearing
+	rebuildScene();
+	updateSelectionVisual();
+	return insertId;
+}
+
+QString PESvgEditor::duplicateSelected(const QPointF & offset)
+{
+	if (m_selectedId.isEmpty()) return QString();
+	const QDomElement root = m_doc.documentElement();
+	const QDomElement sel = PEPrimGeom::findById(root, m_selectedId);
+	if (sel.isNull()) return QString();
+
+	// Reuse insertGraphic so the copy gets the same guarantees as any insert: de-collided ids (so the copy
+	// never shadows the original -- ids are the selection/undo identity), routed into the original's own
+	// layer group (never the <svg> root), and one undoable Create. Passing the original's current parent id
+	// keeps the duplicate on the same layer.
+	const QString parentId = sel.parentNode().toElement().attribute(QStringLiteral("id"));
+	const QString newId = insertGraphic(sel, parentId);
+	if (newId.isEmpty()) return QString();
+
+	// Nudge the copy so it isn't drawn exactly under the original (two identical shapes read as one).
+	QDomElement copy = PEPrimGeom::findById(m_doc.documentElement(), newId);
+	if (!copy.isNull()) PEPrimGeom::moveBy(copy, offset);
+	m_selectedId = newId;                                  // select the copy so it can be tweaked immediately
+	rebuildScene();
+	updateSelectionVisual();
+	return newId;
+}
+
 // ---- R4: zoom -------------------------------------------------------------------
 
 // Apply `scale` keeping the scene point `pivot` pinned to the same viewport pixel.
@@ -1537,7 +1621,8 @@ void PESvgEditor::undo()
 			case UndoEntry::Kind::Anchor: PEPrimGeom::editPathAnchor(el, e.segmentIndex, e.anchorFrom); break;
 			case UndoEntry::Kind::Stroke: el.setAttribute(QStringLiteral("stroke-width"), QString::number(e.strokeFrom)); break;
 			case UndoEntry::Kind::Create:
-			case UndoEntry::Kind::Delete: break;   // handled above, before any id lookup
+			case UndoEntry::Kind::Delete:
+			case UndoEntry::Kind::MoveToLayer: break;   // handled above, before any id lookup
 		}
 	}
 	m_selectedId = e.id;
@@ -1593,7 +1678,8 @@ void PESvgEditor::redo()
 			case UndoEntry::Kind::Anchor: PEPrimGeom::editPathAnchor(el, e.segmentIndex, e.anchorTo); break;
 			case UndoEntry::Kind::Stroke: el.setAttribute(QStringLiteral("stroke-width"), QString::number(e.strokeTo)); break;
 			case UndoEntry::Kind::Create:
-			case UndoEntry::Kind::Delete: break;   // handled above, before any id lookup
+			case UndoEntry::Kind::Delete:
+			case UndoEntry::Kind::MoveToLayer: break;   // handled above, before any id lookup
 		}
 	}
 	m_selectedId = e.id;

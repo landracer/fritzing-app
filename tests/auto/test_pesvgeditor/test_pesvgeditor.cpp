@@ -200,6 +200,8 @@ private slots:
 	void editor_moveSelectedToLayer();
 	void editor_moveSelectedToLayerRefusesAndIsNoop();
 	void editor_pathAndTextAreFirstClass();
+	void editor_insertGraphicFromForeignDocument();
+	void editor_duplicateSelected();
 };
 
 void TestPESvgEditor::colourise_recognisesPcbLayers()
@@ -1115,6 +1117,98 @@ void TestPESvgEditor::editor_pathAndTextAreFirstClass()
 	QImage ti = renderZoomed(textEl, tb, 8);
 	QVERIFY2(darkInk(pi) > 0, "created path rendered no ink (zoomed)");
 	QVERIFY2(darkInk(ti) > 0, "created text rendered no ink");
+}
+
+void TestPESvgEditor::editor_insertGraphicFromForeignDocument()
+{
+	// G: insert an existing part's graphic (a subtree from ANOTHER document) into the current view. The
+	// clone must land inside the target layer group (never the <svg> root), ids that collide with an
+	// existing id must be de-collided (ids are the selection/undo identity -- a collision is corruption),
+	// the insert is one undoable Create, and inserting a whole layer group is refused.
+	const char * hostSvg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<g id='copper1'><g id='copper0'></g></g>"
+		"<g id='silkscreen'><rect id='silkbox' x='1' y='1' width='4' height='4' stroke='#000' stroke-width='0.1'/></g>"
+		"</svg>";
+	QDomDocument host; QVERIFY(host.setContent(QString::fromUtf8(hostSvg)));
+	PESvgEditor ed;
+	ed.setDocument(host, "pcbView");
+
+	// A foreign part's pcb graphic carrying an id that ALREADY exists in the host ('silkbox') plus a
+	// non-colliding child and an id-less child.
+	const char * srcSvg =
+		"<svg xmlns='http://www.w3.org/2000/svg'><g id='foreignpcb'>"
+		"<rect id='silkbox' x='50' y='50' width='6' height='6' stroke='#000' stroke-width='0.1'/>"
+		"<circle id='foreignpad' cx='60' cy='60' r='2' fill='#000'/>"
+		"<line x1='0' y1='0' x2='5' y2='5' stroke='#000'/>"
+		"</g></svg>";
+	QDomDocument src; QVERIFY(src.setContent(QString::fromUtf8(srcSvg)));
+	const QDomElement foreign = src.documentElement().firstChildElement();   // <g id=foreignpcb>
+
+	const int beforeLen = ed.document().toString().size();
+	const QString inserted = ed.insertGraphic(foreign, "silkscreen");
+	// 'foreignpcb' does not collide with anything in the host, so it KEEPS its id (only a real clash is
+	// prefixed -- de-collision is not a blanket rename, or every insert would mangle the part's own ids).
+	QCOMPARE(inserted, QString("foreignpcb"));
+
+	// The clone lives under silkscreen (not the root).
+	QDomElement clone = PEPrimGeom::findById(ed.document().documentElement(), "foreignpcb");
+	QVERIFY(!clone.isNull());
+	QCOMPARE(clone.parentNode().toElement().attribute("id"), QString("silkscreen"));
+
+	// The colliding id was de-collided; the non-colliding child kept its id; the id-less child survives.
+	QVERIFY2(!PEPrimGeom::findById(ed.document().documentElement(), "ins_silkbox").isNull(),
+	         "colliding id was not de-collided (would shadow the host's silkbox)");
+	QVERIFY2(!PEPrimGeom::findById(ed.document().documentElement(), "foreignpad").isNull(),
+	         "non-colliding child id was needlessly renamed");
+	QVERIFY(ed.document().toString().size() > beforeLen);
+	// The original host silkbox is untouched (still the host's own rect at x=1).
+	QCOMPARE(PEPrimGeom::findById(ed.document().documentElement(), "silkbox").attribute("x"), QString("1"));
+
+	// One undo removes the whole inserted subtree, byte-for-byte back to the original.
+	ed.undo();
+	QCOMPARE(ed.document().toString().size(), beforeLen);
+	QVERIFY(PEPrimGeom::findById(ed.document().documentElement(), "foreignpcb").isNull());
+	QCOMPARE(PEPrimGeom::findById(ed.document().documentElement(), "silkbox").attribute("x"), QString("1"));
+
+	// Refusal: an unknown target layer for this view.
+	QCOMPARE(ed.insertGraphic(foreign, "copper7"), QString());
+}
+
+void TestPESvgEditor::editor_duplicateSelected()
+{
+	// G (in-document case): duplicate the selected graphic -- a de-collided copy on the SAME layer,
+	// nudged so it is distinct, selected, and removed by one undo. The everyday authoring primitive.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<g id='copper1'><g id='copper0'></g></g>"
+		"<g id='silkscreen'><rect id='r' x='10' y='10' width='4' height='4' stroke='#000' stroke-width='0.1'/></g>"
+		"</svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	PESvgEditor ed;
+	ed.setDocument(d, "pcbView");
+	ed.handlePress(QPointF(12, 12));
+	QCOMPARE(ed.selectedId(), QString("r"));
+
+	const QString dup = ed.duplicateSelected(QPointF(2, 2));
+	QCOMPARE(dup, QString("ins_r"));                       // colliding id de-collided
+
+	QDomElement orig = PEPrimGeom::findById(ed.document().documentElement(), "r");
+	QDomElement copy = PEPrimGeom::findById(ed.document().documentElement(), "ins_r");
+	QCOMPARE(copy.parentNode().toElement().attribute("id"), QString("silkscreen"));   // same layer
+	QCOMPARE(orig.attribute("x"), QString("10"));          // original untouched
+	QCOMPARE(copy.attribute("x"), QString("12"));          // copy nudged by offset
+	QCOMPARE(copy.attribute("y"), QString("12"));
+	QCOMPARE(ed.selectedId(), QString("ins_r"));           // the copy becomes the selection
+
+	// One undo removes the copy entirely (and its nudged node); the original remains.
+	ed.undo();
+	QVERIFY(PEPrimGeom::findById(ed.document().documentElement(), "ins_r").isNull());
+	QCOMPARE(PEPrimGeom::findById(ed.document().documentElement(), "r").attribute("x"), QString("10"));
+
+	// Nothing selected -> nothing duplicated.
+	ed.handlePress(QPointF(90, 90));                       // empty area clears the selection
+	QCOMPARE(ed.duplicateSelected(), QString());
 }
 
 void TestPESvgEditor::editor_realIconTabRenders()

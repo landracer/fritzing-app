@@ -264,6 +264,12 @@ void PEMainWindow::initPeMenu()
 	});
 	redoAct->setShortcut(QKeySequence::Redo);
 
+	// G: duplicate the selected graphic in place (de-collided copy on its own layer, nudged). Ctrl+D.
+	QAction * dupAct = editMenu->addAction(tr("&Duplicate"), this, [this] { duplicateInCurrentView(); });
+	dupAct->setShortcut(QKeySequence(tr("Ctrl+D")));
+	dupAct->setEnabled(false);            // nothing selected at launch (enabled with the selection, see below)
+	m_duplicateAct = dupAct;              // kept so a selection change can enable it (see wireEditorUnits)
+
 	// Kept so a change in the ACTIVE editor's history can re-enable them. Enablement is driven by the
 	// editor's own canUndo()/canRedo() (see updateEditActions), NOT the inherited MainWindow m_undoStack,
 	// which the sole-renderer editors never touch -- binding to it was the reason Undo never enabled.
@@ -520,6 +526,7 @@ void PEMainWindow::wireEditorUnits(PESvgEditor * editor) {
 	connect(editor, &PESvgEditor::elementSelected, this, [this](const QString & id) {
 		if (m_deleteAct) m_deleteAct->setEnabled(!id.isEmpty());
 		if (m_moveToLayerMenu) m_moveToLayerMenu->setEnabled(!id.isEmpty());   // R5c
+		if (m_duplicateAct) m_duplicateAct->setEnabled(!id.isEmpty());         // G
 		// Seed + enable the thickness control off the just-selected element's real stroke-width.
 		if (m_strokeSpin) {
 			PESvgEditor * e = editorFor(m_currentViewId);
@@ -604,6 +611,19 @@ void PEMainWindow::moveSelectedToLayer(const QString & targetLayer)
 		return;
 	}
 	statusBar()->showMessage(tr("Moved %1 to layer %2").arg(moved, targetLayer), 3000);
+}
+
+void PEMainWindow::duplicateInCurrentView()
+{
+	PESvgEditor * editor = editorFor(m_currentViewId);
+	if (editor == nullptr) return;
+	if (editor->selectedId().isEmpty()) return;               // nothing selected: honest no-op
+	const QString dup = editor->duplicateSelected();
+	if (dup.isEmpty()) {
+		statusBar()->showMessage(tr("Cannot duplicate: the selection is not a copyable graphic"), 5000);
+		return;
+	}
+	statusBar()->showMessage(tr("Duplicated as %1").arg(dup), 3000);
 }
 
 // Apply a unit choice app-wide: keep the selector in sync, push it into every editor (which persists the

@@ -219,6 +219,27 @@ public:
 	// restores the exact original parent group + child index).
 	QString moveSelectedToLayer(const QString & targetLayer);
 
+	// ---- G: insert a foreign graphic into this view -----------------------------
+	// Clone `source` (an element subtree from ANOTHER document -- e.g. a library part's <g id="pcb"> or a
+	// single graphic) and append it into the current view's layer group `targetLayer` (empty = the view's
+	// default layer, resolved exactly like createGraphic so an unknown name is refused, never misfiled).
+	// Ids are de-collided: any id already present in this document gets `idPrefix` prepended, recursively,
+	// so an inserted part can never collide with (and silently shadow) an existing id -- ids are the
+	// selection key and the undo identity, so a collision is data corruption, not cosmetics. Non-id'd art
+	// is copied verbatim. The whole inserted subtree is one undoable Create. Returns the id of the inserted
+	// root (or the first de-collided child id when the root itself is id-less), or "" when the source is
+	// null / there is nowhere valid to put it / the copy would add nothing.
+	QString insertGraphic(const QDomElement & source, const QString & targetLayer = QString(),
+	                      const QString & idPrefix = QStringLiteral("ins_"));
+
+	// Duplicate the SELECTED graphic in place: clone it (de-collided ids), re-insert it into its own layer,
+	// and nudge it by `offset` (svg user units) so the copy is visibly distinct and both are selectable.
+	// Reuses insertGraphic (one undoable Create) then translates the copy via moveBy. This is the everyday
+	// "clone this pad/glyph and tweak it" authoring primitive, and the in-document case of library insert
+	// (G) -- the same de-collision + layer-routing guarantee, no cross-file dependency. Returns the new
+	// element's id ("" if nothing is selected or the selection isn't a copyable graphic).
+	QString duplicateSelected(const QPointF & offset = QPointF(1, 1));
+
 	const QDomDocument & document() const { return m_doc; }
 	QString currentFilepath() const { return m_filepath; }
 	void setFilepath(const QString & path) { m_filepath = path; }

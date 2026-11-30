@@ -180,8 +180,10 @@ protected:
 	void createInCurrentView(const QString & kind, const QString & targetLayer = QString());
 	void deleteInCurrentView();
 	void moveSelectedToLayer(const QString & targetLayer);   // R5c: Tools ▸ Move selected to layer
+	void duplicateInCurrentView();                           // G: Edit ▸ Duplicate (Ctrl+D)
 	QAction * m_deleteAct = nullptr;
 	QMenu * m_moveToLayerMenu = nullptr;    // R5c: repopulated per active view on aboutToShow; greyed when nothing selected
+	QAction * m_duplicateAct = nullptr;     // G: Edit ▸ Duplicate, enabled iff a graphic is selected
 	QAction * m_undoAct = nullptr;
 	QAction * m_redoAct = nullptr;
 	QLabel * m_strokeLabel = nullptr;
