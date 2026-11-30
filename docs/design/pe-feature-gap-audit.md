@@ -103,7 +103,12 @@ Ordered so each slice is independently valuable and the risky/novel work (termin
 4. **F (M5) (DONE):** `<text>` + `<path>` are first-class -- `localBounds` decodes a path (flattened-shape
    bbox) and text (font-metric box, mirroring `textBoundsFor`); `moveBy` translates a path (absolute pairs
    shift, relative verbatim); both are creatable. Golden: `editor_pathAndTextAreFirstClass`, `geom_movePath`.
-5. **G (M4):** library-at-hand browser → insert an existing part's graphic into the current view.
+5. **G (M4) (DONE — engine + duplicate):** `PESvgEditor::insertGraphic` clones a foreign part's graphic into
+   the current view with recursive id de-collision + layer routing + one undoable Create (the non-destructive
+   "pull a part in" primitive; copy renders through self-paint, no new importer). `duplicateSelected` is the
+   in-document case, wired to Edit ▸ Duplicate (Ctrl+D). Goldens: `editor_insertGraphicFromForeignDocument`,
+   `editor_duplicateSelected`. (Full GUI library-at-hand *browser* — a parts-tree list widget — is the
+   remaining UI shell on top of this proven insert; deferred as pure presentation.)
 6. **D (M3):** File ▸ Import (wrap existing Geda/Kicad/raster converters).
 7. **A (M1):** create-new-part from scratch (template-seed + "New part" entry point).
 8. **E (M6/M8):** save-as-new-variant flow (helpers already exist).
