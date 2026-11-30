@@ -255,7 +255,7 @@ void PEMainWindow::initPeMenu()
 	QAction * zoomOutAct = viewMenu->addAction(tr("Zoom &Out"), this, [this] { zoomCurrentView(1.0 / 1.25); });
 	zoomOutAct->setShortcut(QKeySequence::ZoomOut);
 
-	QAction * actualAct = viewMenu->addAction(tr("Actual Size (100%)"), this, [this] {
+	viewMenu->addAction(tr("Actual Size (100%)"), this, [this] {
 		if (PESvgEditor * e = editorFor(m_currentViewId)) e->zoomActualSize();
 		updateZoomLabel();
 	});
