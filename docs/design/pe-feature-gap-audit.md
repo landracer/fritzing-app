@@ -97,8 +97,12 @@ Ordered so each slice is independently valuable and the risky/novel work (termin
 
 1. **R5a (DONE):** create rect/circle/ellipse/line/polyline/polygon, layer-targeted.
 2. **R5b (DONE):** stroke-width control.
-3. **R5c:** move an existing selected object to another layer (user-requested; small, self-contained, pairs with create-layer).
-4. **F (M5):** make `<text>` + `<path>` fully first-class (create + select + edit) — unlocks symbol authoring.
+3. **R5c (DONE):** move an existing selected object to another layer (re-parent via a MoveToLayer undo
+   entry that restores the exact FROM group+slot; refuses a layer group / id-less art / unknown layer /
+   no-op). `PESvgEditor::moveSelectedToLayer` + Tools ▸ "Move selected to layer". Golden: `editor_moveSelectedToLayer`.
+4. **F (M5) (DONE):** `<text>` + `<path>` are first-class -- `localBounds` decodes a path (flattened-shape
+   bbox) and text (font-metric box, mirroring `textBoundsFor`); `moveBy` translates a path (absolute pairs
+   shift, relative verbatim); both are creatable. Golden: `editor_pathAndTextAreFirstClass`, `geom_movePath`.
 5. **G (M4):** library-at-hand browser → insert an existing part's graphic into the current view.
 6. **D (M3):** File ▸ Import (wrap existing Geda/Kicad/raster converters).
 7. **A (M1):** create-new-part from scratch (template-seed + "New part" entry point).
