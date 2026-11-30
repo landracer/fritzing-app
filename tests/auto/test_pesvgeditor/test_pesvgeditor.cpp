@@ -37,6 +37,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QRectF>
 #include <QPointF>
 #include <QFile>
+#include <QTextStream>
 #include <QImage>
 
 #include <QScopedPointer>
@@ -89,7 +90,7 @@ private slots:
 	void geom_localBoundsPerKind();
 	void geom_moveCircle();
 	void geom_moveRect();
-	void geom_movePathIsNoop();
+	void geom_movePath();
 	void geom_resizeRect();
 	void geom_findById();
 
@@ -198,6 +199,7 @@ private slots:
 	// R5c: move a selected graphic to another layer (re-parent), and full undo/redo of that move.
 	void editor_moveSelectedToLayer();
 	void editor_moveSelectedToLayerRefusesAndIsNoop();
+	void editor_pathAndTextAreFirstClass();
 };
 
 void TestPESvgEditor::colourise_recognisesPcbLayers()
@@ -317,18 +319,34 @@ void TestPESvgEditor::geom_moveRect()
 	QCOMPARE(box.attribute("height").toDouble(), 1.0);
 }
 
-void TestPESvgEditor::geom_movePathIsNoop()
+void TestPESvgEditor::geom_movePath()
 {
-	// <path> is intentionally not yet translatable (needs PEPath decoding): moveBy must report false
-	// and leave the d attribute byte-for-byte identical rather than silently corrupt it.
-	const char * svg = "<svg xmlns='http://www.w3.org/2000/svg'>"
-	                   "<path id='p' d='m1,1 2,0 0,2 z'/></svg>";
+	// F: a <path> is now translatable. moveBy shifts the ABSOLUTE coordinate pairs and leaves RELATIVE
+	// segments verbatim (a relative delta is translation-invariant), so every decoded anchor moves by
+	// exactly delta. This replaced geom_movePathIsNoop, which pinned "path moveBy returns false" -- the
+	// pre-F contract. Verify by the decoded anchors (the same model node-editing uses), not by comparing
+	// the serialized 'd' string, which is an encoding detail.
 	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	QVERIFY(d.setContent(QString::fromUtf8("<svg xmlns='http://www.w3.org/2000/svg'>"
+	                                       "<path id='p' d='M 1,1 L 5,1 L 5,4 Z'/></svg>")));
 	QDomElement p = byId(d, "p");
-	const QString before = p.attribute("d");
-	QVERIFY(!PEPrimGeom::moveBy(p, QPointF(5, 5)));
-	QCOMPARE(p.attribute("d"), before);
+	const QVector<QPointF> before = PEPrimGeom::pathAnchors(p);
+	QVERIFY(before.size() >= 3);                       // three decoded anchors
+	QVERIFY(PEPrimGeom::moveBy(p, QPointF(5, 5)));
+	const QVector<QPointF> after = PEPrimGeom::pathAnchors(p);
+	QCOMPARE(after.size(), before.size());
+	for (int i = 0; i < before.size(); ++i)
+		QCOMPARE(after.at(i), before.at(i) + QPointF(5, 5));
+	// A mixed absolute+relative path: only the absolute move shifts; the relative lineto keeps its delta,
+	// so its anchor still moves by delta (because the cursor it resolves against moved), not by 2*delta.
+	QVERIFY(d.setContent(QString::fromUtf8("<svg xmlns='http://www.w3.org/2000/svg'>"
+	                                       "<path id='q' d='M 0,0 l 2,0 l 0,2 z'/></svg>")));
+	QDomElement q = byId(d, "q");
+	const QVector<QPointF> qBefore = PEPrimGeom::pathAnchors(q);
+	QVERIFY(PEPrimGeom::moveBy(q, QPointF(3, 4)));
+	const QVector<QPointF> qAfter = PEPrimGeom::pathAnchors(q);
+	for (int i = 0; i < qBefore.size(); ++i)
+		QCOMPARE(qAfter.at(i), qBefore.at(i) + QPointF(3, 4));
 }
 
 void TestPESvgEditor::geom_resizeRect()
@@ -1025,6 +1043,78 @@ void TestPESvgEditor::editor_moveSelectedToLayerRefusesAndIsNoop()
 	QCOMPARE(ed.moveSelectedToLayer("silkscreen"), QString());
 	QCOMPARE(ed.document().toString(), snap);
 	QCOMPARE(ed.canUndo(), undoableBefore);              // no empty undo step was pushed
+}
+
+void TestPESvgEditor::editor_pathAndTextAreFirstClass()
+{
+	// F: <path> and <text> are now first-class citizens. Before F they were dropped from the editable set
+	// (localBounds was deferred) so a created path/text painted nothing and could not be selected. Now a
+	// created path/text must (a) be planned as an editable (selectable) unit, (b) have a non-empty box, and
+	// (c) render ink. Each is asserted through the real planner + renderer, not a hand-built element.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<g id='silkscreen'></g></svg>";
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	PESvgEditor ed;
+	ed.setDocument(d, "pcbView");
+
+	const QString pathId = ed.createGraphic("path", QRectF(10, 10, 20, 12));
+	const QString textId = ed.createGraphic("text", QRectF(40, 40, 20, 8));
+	QVERIFY(!pathId.isEmpty());
+	QVERIFY(!textId.isEmpty());
+
+	const QDomElement pathEl = PEPrimGeom::findById(ed.document().documentElement(), pathId);
+	const QDomElement textEl = PEPrimGeom::findById(ed.document().documentElement(), textId);
+	QVERIFY(!pathEl.isNull());
+	QVERIFY(!textEl.isNull());
+
+	// A path now decodes a non-empty box (was deferred/empty), and its anchors decode (node-editable).
+	QRectF pb = PEPrimGeom::localBounds(pathEl);
+	QVERIFY2(pb.width() > 0 || pb.height() > 0, "path localBounds still empty");
+	QVERIFY(PEPrimGeom::pathAnchors(pathEl).size() >= 3);
+	// A text now has a font-metric box.
+	QRectF tb = PEPrimGeom::localBounds(textEl);
+	QVERIFY2(tb.width() > 0 && tb.height() > 0, "text localBounds still empty");
+
+	// The planner must emit both as EDITABLE (selectable) units -- the F selection contract.
+	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(ed.document().documentElement(), {});
+	bool pathPlanned = false, textPlanned = false;
+	for (const PEItemPlan::Planned & p : planned) {
+		if (p.id == pathId) { pathPlanned = true; QVERIFY2(p.editable, "path planned non-editable"); }
+		if (p.id == textId) { textPlanned = true; QVERIFY2(p.editable, "text planned non-editable"); }
+	}
+	QVERIFY2(pathPlanned, "created path not planned");
+	QVERIFY2(textPlanned, "created text not planned");
+
+	// Both must render ink. Path is stroked (author-stroke-width 0.1) and text is filled; at a 1:1 crop a
+	// 0.1-unit stroke rounds below one pixel and inks nothing (a sub-pixel test-rig artifact, NOT an engine
+	// fault -- the engine's path decode is pinned by the RJ45 arc/implicit-lineto goldens). So raster the
+	// path's own box zoomed up so the stroke is >= 1px, exactly as a user viewing a part at real zoom sees.
+	auto darkInk = [](const QImage & im) {
+		int n = 0;
+		for (int y = 0; y < im.height(); ++y)
+			for (int x = 0; x < im.width(); ++x)
+				if (qGray(im.pixel(x, y)) < 128) ++n;
+		return n;
+	};
+	auto renderZoomed = [](const QDomElement & el, const QRectF & src, int zoom) {
+		QGraphicsScene scene;
+		auto * item = new PESelfPaintItem();
+		item->setElement(el);
+		scene.addItem(item);
+		const int W = src.width() * zoom, H = src.height() * zoom;
+		QImage img(W, H, QImage::Format_ARGB32);
+		img.fill(Qt::white);
+		QPainter p(&img);
+		p.setRenderHint(QPainter::Antialiasing, true);   // AA renders a fractional-width stroke as real pixels
+		scene.render(&p, QRectF(0, 0, W, H), src.adjusted(-1, -1, 1, 1));   // src -> zoomed target
+		p.end();
+		return img;
+	};
+	QImage pi = renderZoomed(pathEl, pb, 8);
+	QImage ti = renderZoomed(textEl, tb, 8);
+	QVERIFY2(darkInk(pi) > 0, "created path rendered no ink (zoomed)");
+	QVERIFY2(darkInk(ti) > 0, "created text rendered no ink");
 }
 
 void TestPESvgEditor::editor_realIconTabRenders()
@@ -2200,8 +2290,12 @@ void TestPESvgEditor::editor_createGraphicRefusesUnknownKindAndUnusableDoc()
 	// A kind the renderer cannot draw or PEPrimGeom cannot measure must not be created: the offered list
 	// is exactly the working list, so anything else is a tool that produces invisible or stuck art.
 	QCOMPARE(ed.createGraphic(QStringLiteral("nonsense"), QRectF(0, 0, 5, 5)), QString());
-	QCOMPARE(ed.createGraphic(QStringLiteral("text"), QRectF(0, 0, 5, 5)), QString());
-	QVERIFY(!PESvgEditor::creatableKinds().contains(QStringLiteral("text")));
+	// F: <text> and <path> are NOW first-class -- selectable, movable, renderable -- so they ARE creatable
+	// (this golden previously pinned "text is refused"; that was the pre-F contract and is now wrong).
+	QVERIFY(PESvgEditor::creatableKinds().contains(QStringLiteral("text")));
+	QVERIFY(PESvgEditor::creatableKinds().contains(QStringLiteral("path")));
+	QVERIFY(!ed.createGraphic(QStringLiteral("text"), QRectF(0, 0, 5, 5)).isEmpty());
+	QVERIFY(!ed.createGraphic(QStringLiteral("path"), QRectF(0, 0, 5, 5)).isEmpty());
 
 	// An id-less layer group is the case the old code silently corrupted by appending to the root.
 	QDomDocument idless;

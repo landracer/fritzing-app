@@ -662,8 +662,15 @@ QStringList PESvgEditor::creatableKinds()
 	// element that is planned as non-editable and shows a blank), and <text> has no localBounds at all, so
 	// it could not be moved or resized. Offering tools that create uneditable art would be worse than not
 	// offering them, so the list is exactly what works.
+	// The kinds the self-paint renderer can draw AND that PEPrimGeom can now measure, move, and (for a
+	// path) node-edit, so a created shape is immediately selectable, movable and undoable. <path> is now
+	// first-class: a created rectangle-outline has decodable anchors, so it is selectable, movable
+	// (moveBy), node-editable (editPathAnchor) and its bounds decode. <text> is movable (its x/y),
+	// selectable (its font-metric box) and renders (paintText); it is intentionally NOT box-resizable (a
+	// label is re-typed, not stretched), so it shows no resize grips -- see PEPrimGeom::isResizable.
 	return { QStringLiteral("rect"), QStringLiteral("circle"), QStringLiteral("ellipse"),
-	         QStringLiteral("line"), QStringLiteral("polyline"), QStringLiteral("polygon") };
+	         QStringLiteral("line"), QStringLiteral("polyline"), QStringLiteral("polygon"),
+	         QStringLiteral("path"), QStringLiteral("text") };
 }
 
 // The layer group ids a new graphic can be routed to in THIS view, in tree order, for the create menu.
@@ -897,6 +904,33 @@ QString PESvgEditor::createGraphic(const QString & kind, const QRectF & boxPx, c
 		el.setAttribute(QStringLiteral("fill"), QStringLiteral("none"));
 		el.setAttribute(QStringLiteral("stroke"), QStringLiteral("#000000"));
 		el.setAttribute(QStringLiteral("stroke-width"), QStringLiteral("0.1"));
+	}
+	else if (kind == QLatin1String("path")) {
+		// A closed rectangle outline as absolute coords, in the library's canonical no-space form
+		// ("M x,yL x,yL x,yL x,yZ") -- the same tokenization the shipped PCB svgs and the RJ45 golden use.
+		// Absolute so moveBy (which shifts only absolute pairs) translates it cleanly, and every anchor
+		// decodes, so the created path is immediately selectable, movable and node-editable -- the whole
+		// point of making <path> first-class rather than leaving it create blank uneditable art.
+		const QString d = QStringLiteral("M%1,%2L%3,%2L%3,%4L%1,%4Z")
+		                      .arg(b.left()).arg(b.top()).arg(b.right()).arg(b.bottom());
+		el.setAttribute(QStringLiteral("d"), d);
+		el.setAttribute(QStringLiteral("fill"), QStringLiteral("none"));
+		el.setAttribute(QStringLiteral("stroke"), QStringLiteral("#000000"));
+		// A stroke that is clearly visible at part-view scale (a path is a thin authorable feature, so it
+		// gets a hairier width than the 0.1 a rect gets): 2% of the box's shorter side, floored so a tiny
+		// created path still shows. Sub-pixel is what made a correct path read as "renders blank" in tests.
+		el.setAttribute(QStringLiteral("stroke-width"),
+		                QString::number(qMax(0.25, qMin(b.width(), b.height()) * 0.02)));
+	}
+	else if (kind == QLatin1String("text")) {
+		// x/y is the baseline. Author a visible default size and a placeholder so the created label is
+		// immediately visible, selectable (its font-metric box) and movable; the content lives in a child
+		// text node (el.text() reads it back), not an attribute.
+		el.setAttribute(QStringLiteral("x"), b.left());
+		el.setAttribute(QStringLiteral("y"), b.bottom());
+		el.setAttribute(QStringLiteral("font-size"), QStringLiteral("0.8"));
+		el.setAttribute(QStringLiteral("fill"), QStringLiteral("#000000"));
+		el.appendChild(m_doc.createTextNode(QStringLiteral("text")));
 	}
 	else {
 		return QString();

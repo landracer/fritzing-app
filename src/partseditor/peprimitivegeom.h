@@ -29,9 +29,11 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 
 // Minimal, self-contained per-kind SVG geometry helpers for the sole-renderer editor
 // (docs/design/pe-sole-renderer.md). They rewrite a graphic's OWN geometry attributes in place, preserving each
-// kind's coordinate convention: moveBy translates, resizeTo fits a kind to a box. A <path> is moved/edited only
-// through the path node-editing API (pathAnchors/editPathAnchor below), which decodes its 'd'; those rely on
-// PEPath/petransform decoding, so the standalone editor does link that path-decode stack.
+// kind's coordinate convention: moveBy translates (including a <path>, by shifting the absolute pairs in its
+// 'd'), resizeTo fits a kind to a box. A <path> is additionally node-edited through the path node-editing API
+// (pathAnchors/editPathAnchor below), which decodes its 'd'; those rely on PEPath/petransform decoding, so the
+// standalone editor links that path-decode stack. A <text> is movable (x/y) and measurable (font-metric box)
+// but not box-resizable -- a label is re-typed, not stretched.
 namespace PEPrimGeom {
 
 enum class Kind { Unknown, Group, Rect, Circle, Ellipse, Line, Polyline, Polygon, Path, Text };
@@ -55,7 +57,10 @@ bool resizeTo(QDomElement & element, const QRectF & from, const QRectF & to);
 bool isResizable(const QDomElement & element);
 
 // The bounding box of the element in its OWN local user units (from geometry attrs, not the
-// renderer), used to draw the selection outline and drive resize. Empty when not computable.
+// renderer), used to draw the selection outline and drive resize. Empty when not computable. Since F this
+// also decodes for a <path> (the flattened shape's bbox) and a <text> (the font-metric box), so both are
+// selectable; a <path>'s resize box is intentionally not used (it is node-edited), and a <text> shows no
+// resize grips.
 QRectF localBounds(const QDomElement & element);
 
 // Find the first element (depth-first) whose id == id. Null element if absent.

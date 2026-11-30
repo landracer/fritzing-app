@@ -12,15 +12,17 @@
 namespace PEItemPlan {
 
 // A graphic element is *editable* when it has an id AND its kind is a modelled primitive with
-// computable bounds (rect/circle/ellipse/line/polyline/polygon). `<path>`/`<text>` are not
-// yet editable (no localBounds / deferred path decode), and a `<g>` is a container, not a leaf.
+// computable bounds. Since F, <path> and <text> are first-class: a path's bounds decode (the flattened
+// shape) and it is additionally node-editable via its anchors; a text has a font-metric box and is movable.
+// A <g> is a container, not a leaf.
 static bool isEditableGraphic(const QDomElement & e)
 {
 	const PEPrimGeom::Kind k = PEPrimGeom::kindFor(e);
 	const bool graphic = k != PEPrimGeom::Kind::Group && k != PEPrimGeom::Kind::Unknown;
 	if (e.attribute(QStringLiteral("id")).isEmpty() || !graphic) return false;
-	// A <path> is editable iff its anchors decode (node-editing works on them); localBounds is deferred for
-	// paths, so use pathAnchors instead. Every other primitive is editable iff it has a non-empty box.
+	// A <path> is editable iff its anchors decode (node-editing works on them). localBounds now also decodes
+	// for a path, but the anchors are the tighter, honest edit affordance, so gate on those. Text and every
+	// other primitive is editable iff it has a non-empty box.
 	if (k == PEPrimGeom::Kind::Path) return !PEPrimGeom::pathAnchors(e).isEmpty();
 
 	// "Has a computable box" means the box is non-degenerate in at least ONE axis -- NOT QRectF::isValid().

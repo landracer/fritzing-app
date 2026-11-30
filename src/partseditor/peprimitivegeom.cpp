@@ -7,11 +7,35 @@
 #include "peprimitivegeom.h"
 
 #include "pepath.h"
+#include "petransform.h"
 
 #include <QStringList>
 #include <QLatin1Char>
+#include <QRegularExpression>
+#include <QFont>
+#include <QFontMetricsF>
 
 namespace PEPrimGeom {
+
+// Read a presentation property (font-size, text-anchor, ...) the way the renderer does -- real attribute
+// wins, else lift it out of the CSS style= attribute, walking ancestors. Mirrors PESelfPaintItem's styleOf
+// so localBounds() for a <text> agrees with what paintText() actually draws. The sole-renderer works on the
+// raw source-of-truth DOM, where much library art declares style only in style=, so attributes alone would
+// read the font size as unset and size the selection box wrong.
+static QString styleOrInherited(const QDomElement & el, const QString & prop, const QString & fallback)
+{
+    for (QDomElement e = el; !e.isNull(); e = e.parentNode().toElement()) {
+        const QString v = e.attribute(prop);
+        if (!v.isEmpty()) return v;
+        const QString style = e.attribute(QStringLiteral("style"));
+        if (style.isEmpty()) continue;
+        const QRegularExpression re(QStringLiteral("(^|[;\\s])%1\\s*:\\s*([^;]*)").arg(QRegularExpression::escape(prop)));
+        const QRegularExpressionMatch m = re.match(style);
+        if (m.hasMatch() && !m.captured(2).trimmed().isEmpty()) return m.captured(2).trimmed();
+    }
+    return fallback;
+}
+
 
 // Mirrors PEDocument's tag->kind mapping (pedocument.cpp) so the two models agree.
 Kind kindFor(const QDomElement & element)
@@ -106,9 +130,33 @@ bool moveBy(QDomElement & element, QPointF delta)
             element.setAttribute("points", out.join(QLatin1Char(' ')));
             return true;
         }
-        case Kind::Path:
+        case Kind::Path: {
+            // A <path> is translated by shifting the ABSOLUTE coordinate pairs in its 'd'; a RELATIVE
+            // segment is a delta off the running cursor, so it is translation-invariant and left verbatim
+            // (shifting a relative pair would move the shape by delta AGAIN, once per pair). H shifts x, V
+            // shifts y, Z is a no-op. This is exactly the segment model PEPrimGeom's pathAnchors/editPathAnchor
+            // already decode against (pepath.cpp: anchor()/points() treat each arg pair as an absolute
+            // coordinate for absolute segments), so a translated path's anchors move by exactly `delta`.
+            const QString d = element.attribute(QStringLiteral("d"));
+            if (d.isEmpty()) return false;
+            PEPath path = PEPath::fromD(d);
+            if (!path.ok()) return false;
+            QVector<PEPathSegment> segs = path.segments();
+            for (PEPathSegment & s : segs) {
+                if (s.relative) continue;                       // invariant under translation
+                const QChar c = s.command;
+                if (c == QLatin1Char('Z') || c == QLatin1Char('z')) continue;
+                else if (c == QLatin1Char('H')) { if (!s.args.isEmpty()) s.args[0] += delta.x(); }
+                else if (c == QLatin1Char('V')) { if (!s.args.isEmpty()) s.args[0] += delta.y(); }
+                else { for (int i = 0; i < s.args.count(); ++i) s.args[i] += (i % 2 == 0) ? delta.x() : delta.y(); }
+            }
+            const QString newD = PEPath::fromSegments(segs).serialize();
+            if (newD.isEmpty()) return false;
+            element.setAttribute(QStringLiteral("d"), newD);
+            return true;
+        }
         default:
-            return false;   // path needs the path engine; group/unknown are not geometric
+            return false;   // group/unknown are not geometric
     }
 }
 
@@ -261,8 +309,43 @@ QRectF localBounds(const QDomElement & element)
             if (!any) return QRectF();
             return QRectF(QPointF(minX, minY), QPointF(maxX, maxY));   // already ordered: tl then br
         }
+        case Kind::Text: {
+            // The painted box of a <text>: same font-metric computation the renderer uses to keep
+            // boundingRect() honest (PESelfPaintItem::textBoundsFor), so the selection marquee agrees with
+            // the pixels drawn. Position is the baseline (x,y); text-anchor shifts the box left by the
+            // measured advance; the box is [baseline-ascent, baseline] tall by the font height.
+            const QString content = element.text().trimmed();
+            if (content.isEmpty()) return QRectF();
+            bool okx = false, oky = false;
+            const double x = element.attribute(QStringLiteral("x")).toDouble(&okx);
+            if (!okx) return QRectF();
+            const double y = element.attribute(QStringLiteral("y")).toDouble(&oky);
+            if (!oky) return QRectF();
+            QFont font;
+            font.setStyleStrategy(QFont::StyleStrategy(QFont::PreferAntialias));
+            bool fok = false;
+            const double fs = styleOrInherited(element, QStringLiteral("font-size"), QString()).toDouble(&fok);
+            if (fok && fs > 0.0) font.setPointSizeF(fs);
+            const QFontMetricsF fm(font);
+            const double w = fm.horizontalAdvance(content);
+            const double h = fm.height();
+            const QString anchor = styleOrInherited(element, QStringLiteral("text-anchor"), QStringLiteral("start"));
+            double tx = x;
+            if (anchor == QLatin1String("middle"))   tx = x - w / 2.0;
+            else if (anchor == QLatin1String("end")) tx = x - w;
+            return QRectF(tx, y - h, w, h);
+        }
+        case Kind::Path: {
+            // A path's box is the bounding box of its decoded geometry. shapeFromElement returns the SAME
+            // absolute QPainterPath the renderer paints (and that flatten baked transforms into), so the
+            // marquee, the hit-test, and snapTargets all agree with the pixels -- rather than a hand-rolled
+            // anchor-only box that would ignore control-point bulge and under-cover curved art.
+            QPainterPath path;
+            if (!PETransform::shapeFromElement(element, path) || path.isEmpty()) return QRectF();
+            return path.boundingRect();
+        }
         default:
-            return QRectF();   // text/path bounds need font metrics / path decode; deferred
+            return QRectF();   // group/unknown/leaf-less have no computable box
     }
 }
 
