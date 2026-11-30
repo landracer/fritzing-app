@@ -276,6 +276,12 @@ public:
 	// cancelled save, so the shell IGNORES its closeEvent and the window stays open.
 	bool confirmClose(QWidget * parent);
 
+	// Default Save-As filename derived from a current file, bumping the numeric suffix until the result is
+	// free: "name.svg" -> "name-01.svg" -> "name-02.svg" ... The suffix is scanned (and reset) so a file
+	// already named name-01.svg yields name-02.svg rather than name-01-01.svg. Public + static so the
+	// de-collision rule is unit-testable without a GUI, and shared by the shell's Save As and Save-as-new.
+	static QString uniquePartFile(const QString & currentPath);
+
 	const QDomDocument & document() const { return m_doc; }
 	QString currentFilepath() const { return m_filepath; }
 	void setFilepath(const QString & path) { m_filepath = path; }

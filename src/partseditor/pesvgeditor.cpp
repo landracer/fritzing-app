@@ -856,6 +856,31 @@ bool PESvgEditor::setSelectedFontFamily(const QString & family)
 	return true;
 }
 
+// A free sibling name for currentPath, used as the Save-As / Save-as-new default. Strips any trailing
+// "-NN" run already on the base (so re-saving an existing variant advances it rather than stacking
+// "-01-01"), then appends the smallest -NN whose file does not exist. Pure and static: the whole point is
+// that de-collision is unit-testable without spawning a file dialog.
+QString PESvgEditor::uniquePartFile(const QString & currentPath)
+{
+	QFileInfo fi(currentPath);
+	const QString dir    = fi.absolutePath();
+	const QString suffix = fi.suffix();
+	QString base = fi.completeBaseName();
+	if (base.isEmpty()) base = QStringLiteral("part");
+	// Strip one trailing "-NN" run (repeatedly, so a deeply-stacked name collapses to its stem).
+	static const QRegularExpression trailingRun(QStringLiteral("-\\d+$"));
+	QRegularExpressionMatch m;
+	while ((m = trailingRun.match(base)).hasMatch()) base.chop(m.captured(0).size());
+
+	const QString dot = suffix.isEmpty() ? QString() : QLatin1Char('.') + suffix;
+	for (int n = 1; n < 100000; ++n) {
+		const QString cand = QStringLiteral("%1-%2%3").arg(base).arg(n, 2, 10, QLatin1Char('0')).arg(dot);
+		const QString full = dir.isEmpty() ? cand : dir + QLatin1Char('/') + cand;
+		if (!QFileInfo::exists(full)) return full;
+	}
+	return currentPath;
+}
+
 bool PESvgEditor::confirmClose(QWidget * parent)
 {
 	if (!m_dirty) return true;

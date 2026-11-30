@@ -130,6 +130,7 @@ private slots:
 	void strokeWidth_setReadBackAndUndo();
 	void textEdit_contentSizeFaceRoundTripAndUndo();
 	void textEdit_noOpDoesNotPushUndo();
+	void uniquePartFile_decollides();
 	void displayColor_overridesAuthoredColor();
 	void plan_layerFilterHidesOnlyKnownSiblingLayers();
 	void create_routesShapeToNamedLayerAndRefusesUnknown();
@@ -659,6 +660,28 @@ void TestPESvgEditor::textEdit_noOpDoesNotPushUndo()
 	QVERIFY(!ed.canUndo());
 	QVERIFY(ed.setSelectedText(QStringLiteral("C1")));     // a real change -> now undoable
 	QVERIFY(ed.canUndo());
+}
+
+void TestPESvgEditor::uniquePartFile_decollides()
+{
+	// The Save-As / Save-as-new default name must never collide with an existing file, and must reset (not
+	// stack) an existing -NN suffix so re-saving a variant advances it instead of producing name-01-01.svg.
+	const QString dir = QStringLiteral(SRC_ROOT "/build-tests/_uniqtmp");
+	QDir().mkpath(dir);
+	const QString stem = dir + "/name.svg";
+
+	QVERIFY(!QFileInfo::exists(stem));
+	QCOMPARE(PESvgEditor::uniquePartFile(stem), dir + "/name-01.svg");   // nothing exists -> first variant
+
+	QFile a(dir + "/name-01.svg"); QVERIFY(a.open(QIODevice::WriteOnly)); a.write("x"); a.close();
+	QCOMPARE(PESvgEditor::uniquePartFile(stem), dir + "/name-02.svg");   // 01 taken -> 02
+
+	// A name that already carries -01 must strip it and advance the stem, not append again.
+	QCOMPARE(PESvgEditor::uniquePartFile(dir + "/name-01.svg"), dir + "/name-02.svg");
+	QFile b(dir + "/name-02.svg"); QVERIFY(b.open(QIODevice::WriteOnly)); b.write("x"); b.close();
+	QCOMPARE(PESvgEditor::uniquePartFile(dir + "/name-01.svg"), dir + "/name-03.svg");   // 02 also taken
+
+	QDir(dir).removeRecursively();
 }
 
 void TestPESvgEditor::displayColor_overridesAuthoredColor()

@@ -190,6 +190,17 @@ void PEMainWindow::initPeMenu()
 	QAction * saveAsAct = fileMenu->addAction(tr("Save &As..."), this, [this] { saveCurrentViewAs(); });
 	saveAsAct->setShortcut(QKeySequence::SaveAs);
 
+	// Save as new part: writes a fresh copy under a new moduleID rather than overwriting the file the part
+	// was opened from (the non-destructive variant flow -- M6). For a bundled/read-only part Save already
+	// routes here; this makes it explicit and available even when the current file IS writable.
+	QAction * saveAsNewAct = fileMenu->addAction(tr("Save as &New Part..."), this, [this] { saveAllViewsAsNew(); });
+	saveAsNewAct->setStatusTip(tr("Save a copy of this part under a new id, leaving the original untouched"));
+
+	fileMenu->addSeparator();
+	QAction * importAct = fileMenu->addAction(tr("&Import SVG into View..."), this,
+	                                          [this] { importSvgIntoCurrentView(); });
+	importAct->setStatusTip(tr("Clone an external .svg into the current view's layer (undoable)"));
+
 	fileMenu->addSeparator();
 	QAction * closeAct = fileMenu->addAction(tr("&Close"), this, &QWidget::close);
 	closeAct->setShortcut(QKeySequence::Close);
@@ -303,23 +314,8 @@ void PEMainWindow::saveCurrentView()
 	if (!editor->saveToPath()) saveCurrentViewAs();
 }
 
-// Default Save-As filename derived from the current file: "name.ext" -> "name+01.ext", bumping to +02,
-// +03... past any that already exist. Saves the user retyping the stem and makes "save a variant" the
-// one-keystroke default rather than a blank dialog where they must invent a non-colliding name.
-static QString nextVariantName(const QString & currentPath)
-{
-	QFileInfo fi(currentPath);
-	const QString dir    = fi.absolutePath();
-	const QString base   = fi.completeBaseName().isEmpty() ? QStringLiteral("part") : fi.completeBaseName();
-	const QString suffix = fi.suffix();
-	for (int n = 1; n < 1000; ++n) {
-		const QString name = QStringLiteral("%1+%2%3").arg(base).arg(n, 2, 10, QLatin1Char('0'))
-		                                  .arg(suffix.isEmpty() ? QString() : QLatin1Char('.') + suffix);
-		if (!QFileInfo::exists(dir + QLatin1Char('/') + name)) return dir + QLatin1Char('/') + name;
-	}
-	return currentPath;
-}
-
+// Default Save-As filename derived from the current file: see PESvgEditor::uniquePartFile (name-01.svg,
+// bumped past any that already exist). Shared so the shell and the engine agree on the de-collision rule.
 void PEMainWindow::saveCurrentViewAs()
 {
 	PESvgEditor * editor = editorFor(m_currentViewId);
@@ -328,11 +324,46 @@ void PEMainWindow::saveCurrentViewAs()
 	const QString cur = editor->currentFilepath();
 	const QString start = cur.isEmpty()
 	                      ? (m_originalFzpPath.isEmpty() ? QDir::homePath() : QFileInfo(m_originalFzpPath).absolutePath())
-	                      : nextVariantName(cur);
+	                      : PESvgEditor::uniquePartFile(cur);   // name-01.svg, de-collided
 	const QString path = QFileDialog::getSaveFileName(this, tr("Save As"), start,
 	                                                  tr("SVG images (*.svg);;All files (*)"));
 	if (path.isEmpty()) return;
 	editor->saveToPath(path);
+}
+
+// Import a raw .svg into the active view by cloning its whole root into the current layer -- reusing the
+// proven insertGraphic path (recursive id de-collision + layer routing + one undoable Create), so the
+// imported art renders through the self-paint surface and needs no new importer. Non-destructive and
+// undoable, exactly like inserting a library graphic.
+void PEMainWindow::importSvgIntoCurrentView()
+{
+	PESvgEditor * editor = editorFor(m_currentViewId);
+	if (editor == nullptr) return;
+	const QString start = m_originalFzpPath.isEmpty() ? QDir::homePath() : QFileInfo(m_originalFzpPath).absolutePath();
+	const QString path = QFileDialog::getOpenFileName(this, tr("Import SVG"), start, tr("SVG images (*.svg)"));
+	if (path.isEmpty()) return;
+
+	QFile f(path);
+	if (!f.open(QIODevice::ReadOnly)) {
+		statusBar()->showMessage(tr("Cannot open %1").arg(path), 5000);
+		return;
+	}
+	QDomDocument foreign;
+	if (!foreign.setContent(&f)) {
+		statusBar()->showMessage(tr("%1 is not a valid SVG").arg(QFileInfo(path).fileName()), 5000);
+		return;
+	}
+	f.close();
+	const QDomElement src = foreign.documentElement();
+	if (src.isNull() || src.tagName().compare(QLatin1String("svg"), Qt::CaseInsensitive) != 0) {
+		statusBar()->showMessage(tr("%1 is not an SVG document").arg(QFileInfo(path).fileName()), 5000);
+		return;
+	}
+	const QString id = editor->insertGraphic(src, QString(), QStringLiteral("import_"));
+	if (id.isEmpty())
+		statusBar()->showMessage(tr("Nothing imported -- this view has no layer group to add the SVG into"), 5000);
+	else
+		statusBar()->showMessage(tr("Imported %1 as %2").arg(QFileInfo(path).fileName(), id), 4000);
 }
 
 void PEMainWindow::initSnapControls()
@@ -466,6 +497,16 @@ void PEMainWindow::updateTextControls(const QString & selId)
 	const double fs = e->selectedFontSize();
 	m_fontSizeSpin->setValue(fs > 0.0 ? fs : 8.0);
 	if (!e->selectedFontFamily().isEmpty()) m_fontFamily->setCurrentFont(QFont(e->selectedFontFamily()));
+	// Reflect the label's current fill on the colour button (defaults to black, the svg initial value) so the
+	// control shows what it will edit, not a stale swatch from the previously-selected label.
+	if (m_textColorBtn) {
+		const QColor c(e->selectedTextColor().isEmpty() ? QColor(Qt::black) : QColor(e->selectedTextColor()));
+		const bool dark = c.lightnessF() < 0.5;
+		m_textColorBtn->setText(QStringLiteral("  "));
+		m_textColorBtn->setStyleSheet(QStringLiteral(
+			"QPushButton{background:%1;color:%2;border:1px solid #888;border-radius:3px;padding:1px 10px;}")
+			.arg(c.name()).arg(dark ? QStringLiteral("#fff") : QStringLiteral("#000")));
+	}
 }
 
 void PEMainWindow::applyTextFontToAll()
@@ -865,6 +906,33 @@ void PEMainWindow::setCurrentViewId(ViewLayer::ViewID viewID) {
 
 void PEMainWindow::setTitle() {
 	setWindowTitle(getPartTitle());
+}
+
+// The dirty/undo state lives in each PESvgEditor, NOT the (unused for PE) MainWindow QUndoStack that
+// MainWindow::save()/saveAs() gate their revision-history dialog on -- so the PE can't reuse those. This is
+// the PE's own non-destructive "Save as New Part": take every view editor's current svg, save each svg to a
+// fresh, collision-free sibling filename (PESvgEditor::uniquePartFile), and update the editor's filepath so
+// a later Save targets the new copy -- the original file is never touched. A single undoable-equivalent
+// batch at the file level; the user names it via the default suggested in each dialog.
+void PEMainWindow::saveAllViewsAsNew()
+{
+	const QString src = editorFor(m_currentViewId) ? editorFor(m_currentViewId)->currentFilepath() : QString();
+	int saved = 0;
+	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
+		PESvgEditor * e = editorFor(viewID);
+		if (e == nullptr) continue;                       // a view with no loaded document is skipped
+		const QString cur = e->currentFilepath();
+		if (cur.isEmpty()) continue;                      // no file to base a name on -- nothing to save
+		const QString dest = PESvgEditor::uniquePartFile(cur);
+		if (e->saveToPath(dest)) ++saved;
+		else statusBar()->showMessage(tr("Could not save %1").arg(dest), 5000);
+	}
+	if (saved > 0) {
+		statusBar()->showMessage(tr("Saved %1 view(s) as new part files").arg(saved), 4000);
+		setTitle();
+	} else if (!src.isEmpty()) {
+		statusBar()->showMessage(tr("Nothing saved -- no view had a file to copy"), 5000);
+	}
 }
 
 

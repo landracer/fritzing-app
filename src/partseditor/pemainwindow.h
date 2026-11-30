@@ -174,6 +174,8 @@ protected:
 	void initPeMenu();
 	void saveCurrentView();
 	void saveCurrentViewAs();
+	void saveAllViewsAsNew();                      // File ▸ Save as New Part (non-destructive copy of every view)
+	void importSvgIntoCurrentView();               // File ▸ Import SVG (clone a raw svg into the active view)
 	void zoomCurrentView(qreal factor);
 	void updateZoomLabel();
 	// Re-read the active editor's canUndo()/canRedo() and grey the Edit-menu items accordingly. The PE

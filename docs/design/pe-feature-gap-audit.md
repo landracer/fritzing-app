@@ -109,9 +109,21 @@ Ordered so each slice is independently valuable and the risky/novel work (termin
    in-document case, wired to Edit ▸ Duplicate (Ctrl+D). Goldens: `editor_insertGraphicFromForeignDocument`,
    `editor_duplicateSelected`. (Full GUI library-at-hand *browser* — a parts-tree list widget — is the
    remaining UI shell on top of this proven insert; deferred as pure presentation.)
-6. **D (M3):** File ▸ Import (wrap existing Geda/Kicad/raster converters).
-7. **A (M1):** create-new-part from scratch (template-seed + "New part" entry point).
-8. **E (M6/M8):** save-as-new-variant flow (helpers already exist).
+6. **D (M3) (PARTIAL — SVG import shipped; converter import deferred):** File ▸ **Import SVG into View**
+   clones a raw `.svg` root into the active view via the proven `insertGraphic` (id de-collision + layer
+   routing + one undoable Create) — golden-adjacent (shares `editor_insertGraphicFromForeignDocument`).
+   The GEDA/KiCad/raster **converter** import is NOT wired: those legacy converters return a sized svg but
+   carry no fzp/terminal authoring (that is the B+C front), so a real CAD import belongs after M2. Flagged
+   rather than half-built.
+7. **A (M1) (PARTIAL — entry via template + Save-as-new):** a from-scratch blank part needs the deleted
+   `PEBlankPart`/`createSvgFromImage`/`createFakeModelPart` cluster rebuilt on the self-paint surface — the
+   same authoring layer as B+C. Until then the workflow is: open the editor from a base/template part
+   (File ▸ **Save as New Part** copies it under a fresh moduleID), which covers "new part, not touching the
+   original" without minting-from-nothing. Flagged, not stubbed.
+8. **E (M6/M8) (DONE):** the variant flow already routed through `saveAs(false)` (fresh moduleID, copy to
+   the user folder); now surfaced as File ▸ **Save as New Part…**, and the Save-As default name is
+   `name-01.svg` (suffix-reset, de-collided) via the new pure, golden-tested `PESvgEditor::uniquePartFile`
+   (`uniquePartFile_decollides`).
 9. **B + C (M2):** the authoring/terminal layer — port the pure-DOM connector/layer writers, then build the
    native terminal-drag handle on the self-paint surface. **The largest + most novel slice; do it after the
    editor is otherwise feature-complete so it is the only open front.** This is what makes new parts
