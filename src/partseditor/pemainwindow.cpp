@@ -52,6 +52,12 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QRegularExpression>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QLineEdit>
+#include <QFontComboBox>
+#include <QPushButton>
+#include <QColorDialog>
+#include <QHBoxLayout>
+#include <QCloseEvent>
 #include <QToolButton>
 
 #include <algorithm>
@@ -148,6 +154,7 @@ void PEMainWindow::init(ReferenceModel * referenceModel, bool)
 	// the editors that initSketchWidgets just created.
 	initUnitsReadout();
 	initSnapControls();
+	initTextControls();
 	initPeMenu();
 	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
 		wireEditorUnits(editorFor(viewID));
@@ -296,14 +303,32 @@ void PEMainWindow::saveCurrentView()
 	if (!editor->saveToPath()) saveCurrentViewAs();
 }
 
+// Default Save-As filename derived from the current file: "name.ext" -> "name+01.ext", bumping to +02,
+// +03... past any that already exist. Saves the user retyping the stem and makes "save a variant" the
+// one-keystroke default rather than a blank dialog where they must invent a non-colliding name.
+static QString nextVariantName(const QString & currentPath)
+{
+	QFileInfo fi(currentPath);
+	const QString dir    = fi.absolutePath();
+	const QString base   = fi.completeBaseName().isEmpty() ? QStringLiteral("part") : fi.completeBaseName();
+	const QString suffix = fi.suffix();
+	for (int n = 1; n < 1000; ++n) {
+		const QString name = QStringLiteral("%1+%2%3").arg(base).arg(n, 2, 10, QLatin1Char('0'))
+		                                  .arg(suffix.isEmpty() ? QString() : QLatin1Char('.') + suffix);
+		if (!QFileInfo::exists(dir + QLatin1Char('/') + name)) return dir + QLatin1Char('/') + name;
+	}
+	return currentPath;
+}
+
 void PEMainWindow::saveCurrentViewAs()
 {
 	PESvgEditor * editor = editorFor(m_currentViewId);
 	if (editor == nullptr) return;
 
-	const QString start = m_originalFzpPath.isEmpty()
-	                      ? QDir::homePath()
-	                      : QFileInfo(m_originalFzpPath).absolutePath();
+	const QString cur = editor->currentFilepath();
+	const QString start = cur.isEmpty()
+	                      ? (m_originalFzpPath.isEmpty() ? QDir::homePath() : QFileInfo(m_originalFzpPath).absolutePath())
+	                      : nextVariantName(cur);
 	const QString path = QFileDialog::getSaveFileName(this, tr("Save As"), start,
 	                                                  tr("SVG images (*.svg);;All files (*)"));
 	if (path.isEmpty()) return;
@@ -359,8 +384,110 @@ void PEMainWindow::initSnapControls()
 	}
 }
 
+// Text/label editing chrome: a content field, a font-size spin and a font-family picker, hosted in the
+// status bar next to the thickness spin. A created <text> that you could only ever read back as "text"
+// would be the exact deal-breaker the product owner called out, so every text property the renderer honours
+// (content, size, face) is exposed and writes back through the same undoable DOM path as everything else.
+// The whole group is hidden unless a <text> is selected -- there is no way to type into "nothing".
+void PEMainWindow::initTextControls()
+{
+	if (m_textGroup != nullptr) return;          // idempotent
+	if (m_statusBar == nullptr) return;
+
+	m_textGroup = new QWidget(this);
+	QHBoxLayout * lay = new QHBoxLayout(m_textGroup);
+	lay->setContentsMargins(0, 0, 0, 0);
+	lay->setSpacing(4);
+
+	m_textContent = new QLineEdit(m_textGroup);
+	m_textContent->setObjectName("PETextContent");
+	m_textContent->setPlaceholderText(tr("label text"));
+	m_textContent->setToolTip(tr("Content of the selected label"));
+	m_textContent->setFixedWidth(140);
+	lay->addWidget(new QLabel(tr("text:"), m_textGroup));
+	lay->addWidget(m_textContent);
+
+	m_fontSizeSpin = new QDoubleSpinBox(m_textGroup);
+	m_fontSizeSpin->setObjectName("PEFontSizeSpin");
+	m_fontSizeSpin->setRange(0.1, 10000.0);
+	m_fontSizeSpin->setDecimals(2);
+	m_fontSizeSpin->setSingleStep(0.5);
+	m_fontSizeSpin->setPrefix(tr("size: "));
+	m_fontSizeSpin->setToolTip(tr("Font size of the selected label (svg user units)"));
+	lay->addWidget(m_fontSizeSpin);
+
+	m_fontFamily = new QFontComboBox(m_textGroup);
+	m_fontFamily->setObjectName("PEFontFamily");
+	m_fontFamily->setEditable(true);
+	m_fontFamily->setToolTip(tr("Font family of the selected label"));
+	m_fontFamily->setFixedWidth(140);
+	lay->addWidget(m_fontFamily);
+
+	m_textColorBtn = new QPushButton(tr("colour"), m_textGroup);
+	m_textColorBtn->setObjectName("PETextColorBtn");
+	m_textColorBtn->setToolTip(tr("Fill colour of the selected label"));
+	lay->addWidget(m_textColorBtn);
+
+	m_textGroup->setVisible(false);              // revealed only when a <text> is selected
+	m_statusBar->addPermanentWidget(m_textGroup);
+
+	connect(m_textContent, &QLineEdit::editingFinished, this, [this] {
+		if (PESvgEditor * e = editorFor(m_currentViewId)) e->setSelectedText(m_textContent->text());
+	});
+	connect(m_fontSizeSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+		if (PESvgEditor * e = editorFor(m_currentViewId)) e->setSelectedFontSize(v);
+	});
+	connect(m_fontFamily, &QFontComboBox::currentFontChanged, this, [this](const QFont &) {
+		// The chosen face is a preference for every view tab -- a part's labels should not silently
+		// switch face as you move between breadboard and pcb.
+		applyTextFontToAll();
+	});
+	connect(m_textColorBtn, &QPushButton::clicked, this, [this] {
+		PESvgEditor * e = editorFor(m_currentViewId);
+		if (e == nullptr) return;
+		const QColor init(e->selectedTextColor().isEmpty() ? QColor(Qt::black) : QColor(e->selectedTextColor()));
+		const QColor c = QColorDialog::getColor(init, this, tr("Label colour"));
+		if (c.isValid()) e->setTextColor(c.name());
+	});
+}
+
+// Seed + reveal the text controls from the just-selected element. Called from each editor's
+// elementSelected, so the fields always reflect what is actually selected.
+void PEMainWindow::updateTextControls(const QString & selId)
+{
+	if (m_textGroup == nullptr) return;
+	PESvgEditor * e = editorFor(m_currentViewId);
+	const bool isText = e != nullptr && !selId.isEmpty() && e->selectedKind() == QLatin1String("text");
+	m_textGroup->setVisible(isText);
+	if (!isText) return;
+
+	const QSignalBlocker bc(m_textContent), bs(m_fontSizeSpin), bf(m_fontFamily);  // seed without firing
+	m_textContent->setText(e->selectedText());
+	const double fs = e->selectedFontSize();
+	m_fontSizeSpin->setValue(fs > 0.0 ? fs : 8.0);
+	if (!e->selectedFontFamily().isEmpty()) m_fontFamily->setCurrentFont(QFont(e->selectedFontFamily()));
+}
+
+void PEMainWindow::applyTextFontToAll()
+{
+	if (m_fontFamily == nullptr) return;
+	const QString fam = m_fontFamily->currentFont().family();
+	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
+		if (PESvgEditor * e = editorFor(viewID)) e->setSelectedFontFamily(fam);
+	}
+}
+
 void PEMainWindow::closeEvent(QCloseEvent * event)
 {
+	// An unsaved-changes prompt is a deal-breaker feature, and each view tab is a SEPARATE PESvgEditor
+	// with its own dirty flag -- so "close" must consult every one. Saving only the active tab would
+	// silently discard edits sitting in another tab when the user clicks the window's X. confirmClose
+	// returns false on Cancel (or a failed save), so we ignore the close and keep the window open; the
+	// first dirty tab prompts and, once saved/discarded, is no longer dirty, so exactly one dialog shows.
+	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
+		PESvgEditor * e = editorFor(viewID);
+		if (e != nullptr && !e->confirmClose(this)) { event->ignore(); return; }
+	}
 	QMainWindow::closeEvent(event);
 }
 
@@ -538,6 +665,8 @@ void PEMainWindow::wireEditorUnits(PESvgEditor * editor) {
 				m_strokeSpin->setValue(e->selectedStrokeWidth());
 			}
 		}
+		// Reveal/seed the text-label controls iff the selection is a <text> (content/size/face editable).
+		updateTextControls(id);
 	});
 	// The editor keeps its own undo history; every push/undo/redo re-emits this, so the Edit-menu items
 	// track the active editor's real state instead of the (unused) MainWindow undo stack.
@@ -720,6 +849,15 @@ void PEMainWindow::setCurrentViewId(ViewLayer::ViewID viewID) {
 			updateZoomLabel();
 			updateEditActions();
 			if (m_deleteAct) m_deleteAct->setEnabled(editorFor(viewID) && !editorFor(viewID)->selectedId().isEmpty());
+			// Move-to-layer / duplicate and the text-label controls are all selection-scoped to the
+			// active tab, so a tab switch must refresh them or they show the state of the tab you left.
+			{
+				PESvgEditor * e = editorFor(viewID);
+				const bool has = e && !e->selectedId().isEmpty();
+				if (m_moveToLayerMenu) m_moveToLayerMenu->setEnabled(has);
+				if (m_duplicateAct) m_duplicateAct->setEnabled(has);
+				updateTextControls(has ? e->selectedId() : QString());
+			}
 			return;
 		}
 	}

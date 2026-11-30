@@ -30,6 +30,12 @@
 #include <QCloseEvent>
 #include <QGraphicsView>
 #include <QDebug>
+#include <QWidget>
+#include <QLineEdit>
+#include <QDoubleSpinBox>
+#include <QFontComboBox>
+#include <QLabel>
+#include <QHBoxLayout>
 #include "pesvgeditor.h"
 #include "pesvgpartloader.h"
 #include "peunits.h"
@@ -217,6 +223,53 @@ public:
         connect(m_editor, &PESvgEditor::dirtyChanged, this, [this](bool dirty) {
             m_dirty = dirty;
             updateTitle();
+        });
+
+        // Text/label editing chrome. A placed <text> must be fully editable (content, size, face), so the
+        // tool mirrors the app's status-bar group: shown only when a <text> is selected, writing back
+        // through the same undoable DOM path (PESvgEditor::setSelectedText/FontSize/FontFamily).
+        m_textGroup = new QWidget(this);
+        {
+            QHBoxLayout * lay = new QHBoxLayout(m_textGroup);
+            lay->setContentsMargins(0, 0, 0, 0);
+            lay->setSpacing(4);
+            m_textContent = new QLineEdit(m_textGroup);
+            m_textContent->setPlaceholderText(tr("label text"));
+            m_textContent->setFixedWidth(140);
+            lay->addWidget(new QLabel(tr("text:"), m_textGroup));
+            lay->addWidget(m_textContent);
+            m_fontSizeSpin = new QDoubleSpinBox(m_textGroup);
+            m_fontSizeSpin->setRange(0.1, 10000.0);
+            m_fontSizeSpin->setDecimals(2);
+            m_fontSizeSpin->setSingleStep(0.5);
+            m_fontSizeSpin->setPrefix(tr("size: "));
+            lay->addWidget(m_fontSizeSpin);
+            m_fontFamily = new QFontComboBox(m_textGroup);
+            m_fontFamily->setEditable(true);
+            m_fontFamily->setFixedWidth(140);
+            lay->addWidget(m_fontFamily);
+        }
+        m_textGroup->setVisible(false);
+        statusBar()->addPermanentWidget(m_textGroup);
+        connect(m_textContent, &QLineEdit::editingFinished, this, [this] {
+            m_editor->setSelectedText(m_textContent->text());
+        });
+        connect(m_fontSizeSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+            m_editor->setSelectedFontSize(v);
+        });
+        connect(m_fontFamily, &QFontComboBox::currentFontChanged, this, [this](const QFont &) {
+            m_editor->setSelectedFontFamily(m_fontFamily->currentFont().family());
+        });
+        connect(m_editor, &PESvgEditor::elementSelected, this, [this](const QString & id) {
+            const bool isText = !id.isEmpty() && m_editor->selectedKind() == QLatin1String("text");
+            m_textGroup->setVisible(isText);
+            if (!isText) return;
+            const QSignalBlocker bc(m_textContent), bs(m_fontSizeSpin), bf(m_fontFamily);
+            m_textContent->setText(m_editor->selectedText());
+            const double fs = m_editor->selectedFontSize();
+            m_fontSizeSpin->setValue(fs > 0.0 ? fs : 8.0);
+            if (!m_editor->selectedFontFamily().isEmpty())
+                m_fontFamily->setCurrentFont(QFont(m_editor->selectedFontFamily()));
         });
 
         m_partsRoot  = defaultPartsRoot();
@@ -413,6 +466,11 @@ private:
     QString m_currentFzp;
     QString m_titleBase;
     bool m_dirty = false;
+    // Text/label editing chrome (content/size/face), shown only for a <text> selection.
+    QWidget * m_textGroup = nullptr;
+    QLineEdit * m_textContent = nullptr;
+    QDoubleSpinBox * m_fontSizeSpin = nullptr;
+    QFontComboBox * m_fontFamily = nullptr;
     PESvgPartLoader::View m_activeView = PESvgPartLoader::PcbView;
 };
 

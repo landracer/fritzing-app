@@ -28,6 +28,10 @@ class QAction;
 class QComboBox;
 class QDoubleSpinBox;
 class QToolButton;
+class QLineEdit;
+class QFontComboBox;
+class QPushButton;
+class QWidget;
 
 #include "../mainwindow/mainwindow.h"
 #include "../model/modelpartshared.h"
@@ -181,6 +185,12 @@ protected:
 	void deleteInCurrentView();
 	void moveSelectedToLayer(const QString & targetLayer);   // R5c: Tools ▸ Move selected to layer
 	void duplicateInCurrentView();                           // G: Edit ▸ Duplicate (Ctrl+D)
+	// Text/label editing controls (content, font size, font family), hosted in the status bar next to the
+	// thickness spin. Built once; shown and seeded only when the selection is a <text> (a <text> that you
+	// cannot retype or resize would be the "add text but can't change it" deal-breaker).
+	void initTextControls();
+	void updateTextControls(const QString & selId);
+	void applyTextFontToAll();
 	QAction * m_deleteAct = nullptr;
 	QMenu * m_moveToLayerMenu = nullptr;    // R5c: repopulated per active view on aboutToShow; greyed when nothing selected
 	QAction * m_duplicateAct = nullptr;     // G: Edit ▸ Duplicate, enabled iff a graphic is selected
@@ -188,6 +198,13 @@ protected:
 	QAction * m_redoAct = nullptr;
 	QLabel * m_strokeLabel = nullptr;
 	QDoubleSpinBox * m_strokeSpin = nullptr;
+	// Text/label editing chrome (shown only for a <text> selection). Content, size, and face -- so a
+	// placed label is fully editable, not a fixed "text" placeholder.
+	QWidget * m_textGroup = nullptr;
+	QLineEdit * m_textContent = nullptr;
+	QDoubleSpinBox * m_fontSizeSpin = nullptr;
+	QFontComboBox * m_fontFamily = nullptr;
+	QPushButton * m_textColorBtn = nullptr;
 	QLabel * m_zoomLabel = nullptr;
 	// Connect a freshly created editor's selection/cursor readout to the shared status-bar readout, and
 	// seed it with the current unit.

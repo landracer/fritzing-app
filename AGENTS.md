@@ -5,6 +5,35 @@
 > verify a change, and the conventions this fork follows — so a new session becomes
 > *project-aware* in minutes instead of re-discovering everything.
 
+## 1b. Parts Editor deal-breaker UX (newest, this session)
+
+Mandatory "frosting" wired across the editor, the standalone tool, and golden-tested (81 tests):
+- **Text is fully editable.** A `<text>` you can only read back as "text" was the called-out deal-breaker.
+  `PESvgEditor` now has `selectedKind/Text/FontSize/FontFamily/TextColor` + `setSelectedText/FontSize/FontFamily/setTextColor`,
+  all written as one generic undoable **`UndoEntry::Kind::Property`** (stores raw before/after strings; a
+  sentinel `attrName` `#text#` means "the child text node", otherwise a real attribute -- so content/size/face/
+  colour replay through ONE undo path). A no-op (value unchanged) pushes NO undo step (fields fire on focus-out).
+  The status bar hosts content+size+face+colour controls (app `initTextControls`/`updateTextControls`, mirrored
+  in `tools/peditor`) shown only when the selection is a `<text>`. **Silkscreen top/bottom**: silkscreen
+  top=`silkscreen`(#000)/bottom=`silkscreen0`(#444) are real layers (src/viewlayer.cpp:139,148); text reaches
+  them through the existing **Move-selected-to-layer** + per-layer create menu (both fed by `availableLayers()`).
+- **Unsaved-close prompt.** `PESvgEditor::isDirty()` + `confirmClose(parent)` (Save/Discard/Cancel; Save falls
+  back to Save-As when no path). `PEMainWindow::closeEvent` was a bare passthrough (and used `QMainWindow::closeEvent`
+  with only a forward-declared `QCloseEvent` -- a latent wild-pointer crash); it now gates on **every** view tab's
+  editor (each tab is a separate editor with its own dirty flag, so saving only the active tab would silently
+  discard another tab's edits). The standalone tool already gated close; it reuses the same editor API.
+- **Save As defaults to `name+01.ext`** (bumps `+02`, `+03` past existing files) via `nextVariantName()`.
+- **Meta-lessons:** (1) `QDomNode` has no `operator bool`/`operator!` -- `while (QDomNode n = el.firstChild())`
+  does NOT compile ("could not convert 'n' from QDomNode to bool"); use
+  `for (QDomNode n = el.firstChild(); !n.isNull(); n = el.firstChild()) el.removeChild(n)`.
+  (2) A **0-byte `.o` from an earlier timed-out build** made the whole app fail to link with hundreds of
+  `undefined reference to MainWindow::*` -- none of them your symbols; diagnose with
+  `stat -c%s release/mainwindow.o` (0 bytes) and remove the truncated objects, don't chase your own code.
+  (3) `pkill -f <pat>` kills your OWN shell if the command line contains `<pat>` -- recover by checking
+  `ps`/sizes, never re-issue the self-matching pkill. (4) The app log at
+  `~/.local/share/Fritzing/Fritzing/debug.txt` showed the live `planned=17 -> 18` create the user clicked,
+  confirming the render path end-to-end (not just unit tests).
+
 ## 1. What this repo is
 
 `landracer/fritzing-app` is a **fork-of-record** of the Fritzing EDA application (C++/Qt

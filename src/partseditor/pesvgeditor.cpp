@@ -34,12 +34,30 @@
 #include <QDomElement>
 #include <QPen>
 #include <QLineF>
+#include <QMessageBox>
+#include <QFileDialog>
+#include <QDir>
+#include <QFileInfo>
 #include <QtDebug>
 #include <functional>
 
 // On-screen size (pixels) of a selection grip / node mark square. Zoom-independent: divided by the view
 // scale when placed in scene coords, so it stays this many device px regardless of zoom and is always grabbable.
 static constexpr qreal kGripPx = 7.0;
+
+// The sentinel UndoEntry::attrName that means "this Property edit changed the element's text CONTENT (its
+// child text node), not a named attribute." Defined here (file scope) so both undo() and redo() can replay
+// a Property entry with one shared helper. Kept byte-identical to kTextContentProp in the setter below.
+static const QString kUndoTextContent = QStringLiteral("#text#");
+static void applyPropertyUndo(QDomElement & el, const QString & name, const QString & value)
+{
+	if (name == kUndoTextContent) {
+		for (QDomNode n = el.firstChild(); !n.isNull(); n = el.firstChild()) el.removeChild(n);
+		if (!value.isEmpty()) el.appendChild(el.ownerDocument().createTextNode(value));
+	} else {
+		el.setAttribute(name, value);
+	}
+}
 
 // R4: zoom limits and the per-notch multiplier. The floor keeps a huge pcb view from zooming to
 // sub-pixel mush; the ceiling (400x) is far past any real editing need while still bounding the scene
@@ -448,7 +466,8 @@ void PESvgEditor::rebuildScene()
 
 	const QDomElement root = m_doc.documentElement();
 	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(root, m_visibleLayers);
-	int added = 0;
+	int added = 0;                          // counted for the diagnostic below; only read under the log guard
+	Q_UNUSED(added);                        // the standalone tool compiles the guard out -> silence -Wunused
 	for (const PEItemPlan::Planned & p : planned) {
 		// Use the planned element HANDLE directly -- do NOT re-resolve by id. Synthetic (id-less) units all
 		// share one synthetic id per tag, so findById would collapse a run of id-less siblings (e.g. the
@@ -732,6 +751,127 @@ bool PESvgEditor::setSelectedStrokeWidth(double width)
 	e.strokeFrom = from; e.strokeTo = width;
 	pushUndo(e);
 	rebuildScene();
+	return true;
+}
+
+// Text/label editing. A <text>'s content lives in its child text node; font-size / font-family are
+// presentation attributes the renderer (paintText) and the geometry (localBounds) both read. All three go
+// through the ONE generic "Property" undo entry: it stores the raw before/after strings, so undo/redo set
+// the text node (content) or the attribute (font) back exactly, with no type-specific replay -- the same
+// discipline that made the Stroke entry robust. Writes go to the writable findById handle, not the preview
+// copy, so the DOM stays the single source of truth.
+static const QString kTextContentProp = kUndoTextContent;   // same sentinel the undo/redo replay matches on
+
+QString PESvgEditor::selectedKind() const
+{
+	const QDomElement el = selectedElement();
+	return el.isNull() ? QString() : el.tagName().toLower();
+}
+
+QString PESvgEditor::selectedText() const
+{
+	const QDomElement el = selectedElement();
+	if (el.isNull()) return QString();
+	return el.text();
+}
+
+double PESvgEditor::selectedFontSize() const
+{
+	const QDomElement el = selectedElement();
+	if (el.isNull()) return 0.0;
+	return styleAttrOrInherited(el, QStringLiteral("font-size")).toDouble();
+}
+
+QString PESvgEditor::selectedFontFamily() const
+{
+	const QDomElement el = selectedElement();
+	if (el.isNull()) return QString();
+	return styleAttrOrInherited(el, QStringLiteral("font-family"));
+}
+
+QString PESvgEditor::selectedTextColor() const
+{
+	const QDomElement el = selectedElement();
+	if (el.isNull()) return QString();
+	return styleAttrOrInherited(el, QStringLiteral("fill"));
+}
+
+bool PESvgEditor::setTextColor(const QString & color)
+{
+	QDomElement writable = PEPrimGeom::findById(m_doc.documentElement(), m_selectedId);
+	if (writable.isNull()) return false;
+	if (color.isEmpty()) return false;
+	const QString from = writable.attribute(QStringLiteral("fill"));
+	if (from == color) return true;                        // no-op
+	UndoEntry e; e.kind = UndoEntry::Kind::Property; e.id = m_selectedId;
+	e.attrName = QStringLiteral("fill"); e.attrFrom = from; e.attrTo = color;
+	writable.setAttribute(QStringLiteral("fill"), color);
+	pushUndo(e);
+	rebuildScene();
+	return true;
+}
+
+bool PESvgEditor::setSelectedText(const QString & text)
+{
+	QDomElement writable = PEPrimGeom::findById(m_doc.documentElement(), m_selectedId);
+	if (writable.isNull()) return false;
+	const QString from = writable.text();
+	if (from == text) return true;                       // no-op: don't push an empty undo step
+	UndoEntry e; e.kind = UndoEntry::Kind::Property; e.id = m_selectedId;
+	e.attrName = kTextContentProp; e.attrFrom = from; e.attrTo = text;
+	for (QDomNode n = writable.firstChild(); !n.isNull(); n = writable.firstChild()) writable.removeChild(n);
+	if (!text.isEmpty()) writable.appendChild(m_doc.createTextNode(text));
+	pushUndo(e);
+	rebuildScene();
+	return true;
+}
+
+bool PESvgEditor::setSelectedFontSize(double pt)
+{
+	QDomElement writable = PEPrimGeom::findById(m_doc.documentElement(), m_selectedId);
+	if (writable.isNull()) return false;
+	if (pt <= 0.0) return false;
+	const QString from = writable.attribute(QStringLiteral("font-size"));
+	const QString to = QString::number(pt);
+	if (from == to) return true;                         // no-op
+	UndoEntry e; e.kind = UndoEntry::Kind::Property; e.id = m_selectedId;
+	e.attrName = QStringLiteral("font-size"); e.attrFrom = from; e.attrTo = to;
+	writable.setAttribute(QStringLiteral("font-size"), to);
+	pushUndo(e);
+	rebuildScene();
+	return true;
+}
+
+bool PESvgEditor::setSelectedFontFamily(const QString & family)
+{
+	QDomElement writable = PEPrimGeom::findById(m_doc.documentElement(), m_selectedId);
+	if (writable.isNull()) return false;
+	const QString from = writable.attribute(QStringLiteral("font-family"));
+	if (from == family) return true;                     // no-op
+	UndoEntry e; e.kind = UndoEntry::Kind::Property; e.id = m_selectedId;
+	e.attrName = QStringLiteral("font-family"); e.attrFrom = from; e.attrTo = family;
+	writable.setAttribute(QStringLiteral("font-family"), family);
+	pushUndo(e);
+	rebuildScene();
+	return true;
+}
+
+bool PESvgEditor::confirmClose(QWidget * parent)
+{
+	if (!m_dirty) return true;
+	auto ret = QMessageBox::question(parent, QObject::tr("Unsaved changes"),
+	                                 QObject::tr("You have unsaved changes. Save before closing?"),
+	                                 QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+	                                 QMessageBox::Save);
+	if (ret == QMessageBox::Cancel) return false;
+	if (ret == QMessageBox::Save) {
+		if (!saveToPath()) {                             // no current path -> offer Save As
+			const QString start = m_filepath.isEmpty() ? QDir::homePath() : QFileInfo(m_filepath).absolutePath();
+			const QString path = QFileDialog::getSaveFileName(parent, QObject::tr("Save As"), start,
+			                                                  QObject::tr("SVG images (*.svg);;All files (*)"));
+			if (path.isEmpty() || !saveToPath(path)) return false;   // cancelled/failed -> stay open
+		}
+	}
 	return true;
 }
 
@@ -1620,6 +1760,7 @@ void PESvgEditor::undo()
 			case UndoEntry::Kind::Resize: PEPrimGeom::resizeTo(el, PEPrimGeom::localBounds(el), e.from); break;
 			case UndoEntry::Kind::Anchor: PEPrimGeom::editPathAnchor(el, e.segmentIndex, e.anchorFrom); break;
 			case UndoEntry::Kind::Stroke: el.setAttribute(QStringLiteral("stroke-width"), QString::number(e.strokeFrom)); break;
+			case UndoEntry::Kind::Property: applyPropertyUndo(el, e.attrName, e.attrFrom); break;
 			case UndoEntry::Kind::Create:
 			case UndoEntry::Kind::Delete:
 			case UndoEntry::Kind::MoveToLayer: break;   // handled above, before any id lookup
@@ -1677,6 +1818,7 @@ void PESvgEditor::redo()
 			case UndoEntry::Kind::Resize: PEPrimGeom::resizeTo(el, PEPrimGeom::localBounds(el), e.to); break;
 			case UndoEntry::Kind::Anchor: PEPrimGeom::editPathAnchor(el, e.segmentIndex, e.anchorTo); break;
 			case UndoEntry::Kind::Stroke: el.setAttribute(QStringLiteral("stroke-width"), QString::number(e.strokeTo)); break;
+			case UndoEntry::Kind::Property: applyPropertyUndo(el, e.attrName, e.attrTo); break;
 			case UndoEntry::Kind::Create:
 			case UndoEntry::Kind::Delete:
 			case UndoEntry::Kind::MoveToLayer: break;   // handled above, before any id lookup

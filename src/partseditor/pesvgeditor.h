@@ -240,6 +240,42 @@ public:
 	// element's id ("" if nothing is selected or the selection isn't a copyable graphic).
 	QString duplicateSelected(const QPointF & offset = QPointF(1, 1));
 
+	// ---- text / label editing ---------------------------------------------------
+	// A created <text> is NOT a "text you can't change". These edit the selected element in place, the
+	// same raw-DOM / undoable way every other edit works, so a label's CONTENT, SIZE and FACE are all
+	// editable -- and the renderer (PESelfPaintItem::paintText / PEPrimGeom::localBounds) reads exactly
+	// these attributes, so the change shows on screen and resizes the selection box.
+	// The lowercase tag of the selected element ("text", "rect", ...) or "" with no selection. Lets a
+	// shell show the text-only controls only when a <text> is actually selected.
+	QString selectedKind() const;
+	// The selected <text>'s content (its text node). Returns "" when nothing / a non-text is selected.
+	QString selectedText() const;
+	// Replace the selected <text>'s content (one undoable edit; no-op when unchanged). Returns false when
+	// nothing is selected (content is not restricted to <text> -- retyping an id'd graphic is harmless).
+	bool setSelectedText(const QString & text);
+	// The selected element's font-size / font-family, resolved the way the renderer does (attribute, else
+	// style=, walking ancestors) so the field shows the painted value. 0 / "" when unset.
+	double    selectedFontSize() const;
+	QString   selectedFontFamily() const;
+	bool setSelectedFontSize(double pt);        // writes font-size; false with no selection
+	bool setSelectedFontFamily(const QString & family);   // writes font-family; false with no selection
+	// The selected element's fill colour as authored (the SVG cascade: attribute, else style=, walking
+	// ancestors), or "" when unset. setTextFillColor writes the fill attribute (and is undoable) -- a label
+	// you cannot recolour is only half-editable.
+	QString selectedTextColor() const;
+	bool setTextColor(const QString & color);   // any svg colour string ("#rrggbb" / name); false with no selection
+
+	// ---- dirty / close ----------------------------------------------------------
+	// True when there are unsaved edits (every mutation sets it; saveToPath clears it). Public so a shell
+	// can gate a close.
+	bool isDirty() const { return m_dirty; }
+	// If the document is clean, returns true (safe to close). If dirty, pops Save / Discard / Cancel on
+	// `parent` (the window owning this editor -- the PE must not reach into the shell's own save logic)
+	// and returns true only when the user chose to close: Discard, or a Save that actually wrote (falling
+	// back to a Save-As prompt when there is no current filepath). Returns false on Cancel or a failed /
+	// cancelled save, so the shell IGNORES its closeEvent and the window stays open.
+	bool confirmClose(QWidget * parent);
+
 	const QDomDocument & document() const { return m_doc; }
 	QString currentFilepath() const { return m_filepath; }
 	void setFilepath(const QString & path) { m_filepath = path; }
@@ -338,13 +374,19 @@ private:
 		// the document to find, and after a create an undo has to REMOVE it. So they carry the element
 		// (a shallow clone plus its recorded parent index) and reverse themselves by re-inserting or
 		// removing that clone. Id-based kinds leave `element` null and are unaffected.
-		enum class Kind { Move, Resize, Anchor, Create, Delete, Stroke, MoveToLayer };
+		enum class Kind { Move, Resize, Anchor, Create, Delete, Stroke, MoveToLayer, Property };
 		Kind kind = Kind::Move;
 		QString id;
 		QPointF delta;              // Move (applied forward on redo, negated on undo)
 		QRectF  from, to;           // Resize (restore `from` on undo, apply `to` on redo)
 		double  strokeFrom = 0.0;   // Stroke (restore on undo)
 		double  strokeTo = 0.0;     // Stroke (apply on redo)
+		// Property: a generic named presentation attribute (font-size, font-family, text content via the
+		// sentinel). Stores the raw before/after strings so undo/redo set the attribute (or text node)
+		// directly and exactly, with no type-specific replay logic.
+		QString attrName;
+		QString attrFrom;
+		QString attrTo;
 		int     segmentIndex = -1;  // Anchor
 		QPointF anchorFrom;         // Anchor (restore on undo)
 		QPointF anchorTo;           // Anchor (apply on redo)

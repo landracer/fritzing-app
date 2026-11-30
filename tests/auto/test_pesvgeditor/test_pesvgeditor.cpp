@@ -128,6 +128,8 @@ private slots:
 	void editor_realIconTabRenders();
 	void selfPaint_readsColorFromStyleAttribute();
 	void strokeWidth_setReadBackAndUndo();
+	void textEdit_contentSizeFaceRoundTripAndUndo();
+	void textEdit_noOpDoesNotPushUndo();
 	void displayColor_overridesAuthoredColor();
 	void plan_layerFilterHidesOnlyKnownSiblingLayers();
 	void create_routesShapeToNamedLayerAndRefusesUnknown();
@@ -600,6 +602,63 @@ void TestPESvgEditor::strokeWidth_setReadBackAndUndo()
 	QVERIFY(ed.canRedo());
 	ed.redo();
 	QCOMPARE(ed.selectedStrokeWidth(), 7.0);        // redo re-applied
+}
+
+void TestPESvgEditor::textEdit_contentSizeFaceRoundTripAndUndo()
+{
+	// The "add text but can't change it" deal-breaker, pinned: a selected <text> must be fully editable --
+	// content, font size and font family all round-trip and undo/redo exactly. Content lives in the child
+	// text node (not an attribute), so the text-Property replay (remove children + recreate node) is the
+	// part under test; a broken replay would silently lose the label on the next undo step.
+	PESvgEditor ed;
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 90 45'>"
+		"<g id='schematic'>"
+		"<text id='lbl' x='10' y='10' font-size='1'>text</text>"
+		"</g></svg>")));
+	ed.setDocument(d, "schematicView");
+	ed.handlePress(QPointF(10, 10));                 // select the text by its glyph box
+	QCOMPARE(ed.selectedKind(), QString("text"));
+	QCOMPARE(ed.selectedText(), QString("text"));
+
+	QVERIFY(ed.setSelectedText(QStringLiteral("R1")));
+	QCOMPARE(ed.selectedText(), QString("R1"));
+	QVERIFY(ed.setSelectedFontSize(6.0));
+	QCOMPARE(ed.selectedFontSize(), 6.0);
+	QVERIFY(ed.setSelectedFontFamily(QStringLiteral("Monospace")));
+	QCOMPARE(ed.selectedFontFamily(), QString("Monospace"));
+	QVERIFY(ed.setTextColor(QStringLiteral("#ff0000")));
+	QCOMPARE(ed.selectedTextColor(), QString("#ff0000"));
+
+	// Four edits -> four undo steps, each reverting exactly one property.
+	ed.undo();  QCOMPARE(ed.selectedTextColor(), QString(""));     // fill restored to unset
+	ed.undo();  QCOMPARE(ed.selectedFontFamily(), QString(""));   // font family restored to unset
+	ed.undo();  QCOMPARE(ed.selectedFontSize(), 1.0);             // size back to authored 1
+	ed.undo();  QCOMPARE(ed.selectedText(), QString("text"));     // content back to placeholder
+	QVERIFY(ed.canRedo());
+	ed.redo();  QCOMPARE(ed.selectedText(), QString("R1"));
+	ed.redo();  QCOMPARE(ed.selectedFontSize(), 6.0);
+	ed.redo();  QCOMPARE(ed.selectedFontFamily(), QString("Monospace"));
+	ed.redo();  QCOMPARE(ed.selectedTextColor(), QString("#ff0000"));
+}
+
+void TestPESvgEditor::textEdit_noOpDoesNotPushUndo()
+{
+	// A field that pushes an empty undo on every focus-out would flood the history with no-ops the user
+	// must step through. Setting a value that is already current must NOT create an undo step.
+	PESvgEditor ed;
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 90 45'>"
+		"<text id='lbl' x='10' y='10' font-size='4'>R1</text></svg>")));
+	ed.setDocument(d, "schematicView");
+	ed.handlePress(QPointF(10, 10));
+	QVERIFY(!ed.canUndo());
+	QVERIFY(ed.setSelectedText(QStringLiteral("R1")));     // unchanged -> accepted, but no step
+	QVERIFY(!ed.canUndo());
+	QVERIFY(ed.setSelectedFontSize(4.0));                  // unchanged -> no step
+	QVERIFY(!ed.canUndo());
+	QVERIFY(ed.setSelectedText(QStringLiteral("C1")));     // a real change -> now undoable
+	QVERIFY(ed.canUndo());
 }
 
 void TestPESvgEditor::displayColor_overridesAuthoredColor()
