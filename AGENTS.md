@@ -22,7 +22,10 @@ Mandatory "frosting" wired across the editor, the standalone tool, and golden-te
   with only a forward-declared `QCloseEvent` -- a latent wild-pointer crash); it now gates on **every** view tab's
   editor (each tab is a separate editor with its own dirty flag, so saving only the active tab would silently
   discard another tab's edits). The standalone tool already gated close; it reuses the same editor API.
-- **Save As defaults to `name+01.ext`** (bumps `+02`, `+03` past existing files) via `nextVariantName()`.
+- **Save As defaults to a de-collided sibling** via the pure static `PESvgEditor::uniquePartFile`
+  (`name.svg` -> `name-01.svg`, STRIPPING a trailing `-NN` so re-saving a variant advances it rather than
+  stacking `-01-01`); golden `uniquePartFile_decollides`. File ▸ Save as New Part copies every view svg to
+  such a sibling (non-destructive). File ▸ Import SVG clones a raw svg root into the active view (insertGraphic).
 - **Meta-lessons:** (1) `QDomNode` has no `operator bool`/`operator!` -- `while (QDomNode n = el.firstChild())`
   does NOT compile ("could not convert 'n' from QDomNode to bool"); use
   `for (QDomNode n = el.firstChild(); !n.isNull(); n = el.firstChild()) el.removeChild(n)`.
@@ -33,6 +36,11 @@ Mandatory "frosting" wired across the editor, the standalone tool, and golden-te
   `ps`/sizes, never re-issue the self-matching pkill. (4) The app log at
   `~/.local/share/Fritzing/Fritzing/debug.txt` showed the live `planned=17 -> 18` create the user clicked,
   confirming the render path end-to-end (not just unit tests).
+  (5) **A property field must commit on `editingFinished` (spin/line-edit) or `activated` (combo), NEVER
+  `valueChanged`/`currentFontChanged`** -- those fire while the field is being SEEDed on selection, so merely
+  clicking a shape would push an undo step and mark the document dirty (the setters are no-op-safe, but
+  `pushUndo` sets `m_dirty` even for a no-op). This is the same principle as the `QSignalBlocker` around
+  seeding: a seed must not look like an edit.
 
 ## 1. What this repo is
 

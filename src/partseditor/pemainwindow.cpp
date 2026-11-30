@@ -465,12 +465,13 @@ void PEMainWindow::initTextControls()
 	connect(m_textContent, &QLineEdit::editingFinished, this, [this] {
 		if (PESvgEditor * e = editorFor(m_currentViewId)) e->setSelectedText(m_textContent->text());
 	});
-	connect(m_fontSizeSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
-		if (PESvgEditor * e = editorFor(m_currentViewId)) e->setSelectedFontSize(v);
+	connect(m_fontSizeSpin, &QDoubleSpinBox::editingFinished, this, [this] {
+		if (PESvgEditor * e = editorFor(m_currentViewId)) e->setSelectedFontSize(m_fontSizeSpin->value());
 	});
-	connect(m_fontFamily, &QFontComboBox::currentFontChanged, this, [this](const QFont &) {
-		// The chosen face is a preference for every view tab -- a part's labels should not silently
-		// switch face as you move between breadboard and pcb.
+	connect(m_fontFamily, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+		// activated fires only on genuine user interaction, never on the programmatic setCurrentFont() we
+		// do while seeding -- so selecting a label can't itself push a font change. The chosen face applies
+		// to every view tab: a part's labels should not silently switch face as you move between views.
 		applyTextFontToAll();
 	});
 	connect(m_textColorBtn, &QPushButton::clicked, this, [this] {

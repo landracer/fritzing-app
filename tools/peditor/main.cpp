@@ -254,10 +254,13 @@ public:
         connect(m_textContent, &QLineEdit::editingFinished, this, [this] {
             m_editor->setSelectedText(m_textContent->text());
         });
-        connect(m_fontSizeSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
-            m_editor->setSelectedFontSize(v);
+        // Commit on editingFinished (Enter/focus-out), NOT valueChanged: the spin's valueChanged also fires
+        // while we SEED it on selection, which would mark the document dirty (and push an undo step) merely
+        // by clicking a label. Same reasoning as the app shell.
+        connect(m_fontSizeSpin, &QDoubleSpinBox::editingFinished, this, [this] {
+            m_editor->setSelectedFontSize(m_fontSizeSpin->value());
         });
-        connect(m_fontFamily, &QFontComboBox::currentFontChanged, this, [this](const QFont &) {
+        connect(m_fontFamily, &QFontComboBox::activated, this, [this](int) {
             m_editor->setSelectedFontFamily(m_fontFamily->currentFont().family());
         });
         connect(m_editor, &PESvgEditor::elementSelected, this, [this](const QString & id) {
