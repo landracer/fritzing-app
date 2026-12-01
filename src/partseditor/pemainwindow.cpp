@@ -32,6 +32,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "peunits.h"
 #include "pealign.h"
 #include "peviewwriter.h"
+#include "pefzputil.h"
 
 #include "../debugdialog.h"
 #include "../referencemodel/referencemodel.h"
@@ -39,6 +40,9 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "../utils/folderutils.h"
 #include "../items/paletteitem.h"
 #include "../model/modelpart.h"
+#include "../svg/kicadmodule2svg.h"
+#include "../svg/kicadschematic2svg.h"
+#include "../svg/gedaelement2svg.h"
 
 #include <QtDebug>
 #include <QInputDialog>
@@ -183,6 +187,12 @@ void PEMainWindow::initPeMenu()
 {
 	QMenu * fileMenu = menuBar()->addMenu(tr("&File"));
 
+	// New part: opens the always-shipped resistor template as a fresh, unsaved part (new moduleID/family/
+	// variant). The first Save becomes a complete standalone-part Save-As. Ctrl+N.
+	QAction * newAct = fileMenu->addAction(tr("&New Part..."), this, [this] { newPart(); });
+	newAct->setShortcut(QKeySequence::New);
+	newAct->setStatusTip(tr("Start a new part from a template (all view tabs render and have real layers)"));
+
 	QAction * saveAct = fileMenu->addAction(tr("&Save"), this, [this] { saveCurrentView(); });
 	saveAct->setShortcut(QKeySequence::Save);
 	saveAct->setStatusTip(tr("Write the edited graphics back to the file they were loaded from"));
@@ -200,6 +210,17 @@ void PEMainWindow::initPeMenu()
 	QAction * importAct = fileMenu->addAction(tr("&Import SVG into View..."), this,
 	                                          [this] { importSvgIntoCurrentView(); });
 	importAct->setStatusTip(tr("Clone an external .svg into the current view's layer (undoable)"));
+
+	// CAD-converter import: convert a native KiCad footprint / KiCad symbol / GEDA element to SVG and clone it
+	// into the active view. Same insert path (undoable, id-de-collided) as "Import SVG"; only the converter in
+	// front differs. Kept in a submenu so the three formats don't clutter the top level.
+	QMenu * cadMenu = fileMenu->addMenu(tr("Import &CAD into View"));
+	cadMenu->addAction(tr("KiCad &Footprint (.kicad_mod)..."), this,
+	                   [this] { importCadIntoCurrentView(CadKicadFootprint); });
+	cadMenu->addAction(tr("KiCad &Symbol (.lib)..."), this,
+	                   [this] { importCadIntoCurrentView(CadKicadSchematic); });
+	cadMenu->addAction(tr("&GEDA Element (.e)..."), this,
+	                   [this] { importCadIntoCurrentView(CadGeda); });
 
 	fileMenu->addSeparator();
 	QAction * closeAct = fileMenu->addAction(tr("&Close"), this, &QWidget::close);
@@ -362,6 +383,68 @@ void PEMainWindow::importSvgIntoCurrentView()
 	const QString id = editor->insertGraphic(src, QString(), QStringLiteral("import_"));
 	if (id.isEmpty())
 		statusBar()->showMessage(tr("Nothing imported -- this view has no layer group to add the SVG into"), 5000);
+	else
+		statusBar()->showMessage(tr("Imported %1 as %2").arg(QFileInfo(path).fileName(), id), 4000);
+}
+
+// Parse a converter's SVG output into a document and hand back its <svg> root (null if it isn't an SVG
+// document). Kept static + side-effect-free so the "converter output is a real, insertable svg" property is
+// golden-testable without a window -- the import slot just wraps this with convert()/insertGraphic().
+QDomElement PEMainWindow::parseCadSvg(const QString & svg, QDomDocument * docOut)
+{
+	QDomDocument doc;
+	if (!doc.setContent(svg)) return QDomElement();
+	QDomElement root = doc.documentElement();
+	if (root.isNull() || root.tagName().compare(QLatin1String("svg"), Qt::CaseInsensitive) != 0)
+		return QDomElement();
+	if (docOut) *docOut = doc;
+	return root;
+}
+
+// Convert a KiCad footprint (.kicad_mod) or schematic symbol (.lib) or a GEDA element (.e) to SVG and clone
+// the result into the active view -- reusing the same proven insertGraphic path as "Import SVG" (recursive id
+// de-collision + layer routing + one undoable create), so imported CAD art renders through the self-paint
+// surface, is selectable/movable, and is undone in one step. The converter (KicadModule2Svg /
+// KicadSchematic2Svg / GedaElement2Svg) is pure file->svg-string; this slot is only the choose-convert-insert
+// glue. When a footprint/symbol file holds several items, the first is offered; a richer picker is a later
+// refinement (the converter also exposes listModules/listDefs).
+void PEMainWindow::importCadIntoCurrentView(CadFormat format)
+{
+	PESvgEditor * editor = editorFor(m_currentViewId);
+	if (editor == nullptr) return;
+
+	const QString filter = (format == CadGeda) ? tr("GEDA element (*.e)")
+	                   : (format == CadKicadSchematic) ? tr("KiCad symbol library (*.lib)")
+	                                                   : tr("KiCad footprint (*.kicad_mod)");
+	const QString start = m_originalFzpPath.isEmpty() ? QDir::homePath() : QFileInfo(m_originalFzpPath).absolutePath();
+	const QString path = QFileDialog::getOpenFileName(this, tr("Import CAD graphic"), start, filter);
+	if (path.isEmpty()) return;
+
+	QString svg;
+	if (format == CadGeda) {
+		GedaElement2Svg conv;
+		svg = conv.convert(path, true);            // allowPadsAndPins: an imported footprint's pads are geometry
+	} else if (format == CadKicadSchematic) {
+		const QStringList defs = KicadSchematic2Svg::listDefs(path);
+		if (defs.isEmpty()) { statusBar()->showMessage(tr("No symbols found in %1").arg(QFileInfo(path).fileName()), 5000); return; }
+		KicadSchematic2Svg conv;
+		svg = conv.convert(path, defs.first());
+	} else {
+		const QStringList mods = KicadModule2Svg::listModules(path);
+		if (mods.isEmpty()) { statusBar()->showMessage(tr("No footprints found in %1").arg(QFileInfo(path).fileName()), 5000); return; }
+		KicadModule2Svg conv;
+		svg = conv.convert(path, mods.first(), true);
+	}
+
+	QDomDocument foreign;
+	const QDomElement src = parseCadSvg(svg, &foreign);
+	if (src.isNull()) {
+		statusBar()->showMessage(tr("Nothing imported -- %1 did not convert to an SVG graphic").arg(QFileInfo(path).fileName()), 6000);
+		return;
+	}
+	const QString id = editor->insertGraphic(src, QString(), QStringLiteral("cad_"));
+	if (id.isEmpty())
+		statusBar()->showMessage(tr("Nothing imported -- this view has no layer group to add the graphic into"), 5000);
 	else
 		statusBar()->showMessage(tr("Imported %1 as %2").arg(QFileInfo(path).fileName(), id), 4000);
 }
@@ -960,6 +1043,10 @@ bool PEMainWindow::setInitialItem(PaletteItem * paletteItem) {
 	}
 	if (originalModelPart == nullptr) return false;
 
+	// Populate the "where did this come from / can I write it back" context, then hand off to the shared
+	// adopt path. Kept separate from adoptLoadedPart because "New Part" adopts a TEMPLATE model part while
+	// deliberately NOT adopting its save context (the new part starts unsaved and must not overwrite the
+	// template), so it sets its own context and calls adoptLoadedPart directly.
 	m_originalFzpPath = originalModelPart->path();
 	m_originalModuleID = originalModelPart->moduleID();
 
@@ -973,7 +1060,18 @@ bool PEMainWindow::setInitialItem(PaletteItem * paletteItem) {
 
 	if (!loadFzp(originalModelPart->path())) return false;
 
+	return adoptLoadedPart(originalModelPart);
+}
+
+// Adopt an already-loaded m_fzpDocument (m_originalFzpPath / m_originalModuleID / m_canSave set by the
+// caller): stamp provenance + author/date, fold @p originalModelPart's properties and connector local-names
+// into the fzp, ensure family/variant, then render every view tab, the Metadata tab and the Connectors tab.
+// Shared by setInitialItem (open a part from the library) and newPart() (start from a template), so the two
+// load paths cannot drift -- the tail here is exactly what used to live inline in setInitialItem.
+bool PEMainWindow::adoptLoadedPart(ModelPart * originalModelPart)
+{
 	QDomElement fzpRoot = m_fzpDocument.documentElement();
+	QFileInfo info(originalModelPart->path());
 	if (fzpRoot.attribute(ReferenceFileString).isEmpty()) {
 		fzpRoot.setAttribute(ReferenceFileString, info.fileName());
 	}
@@ -1044,6 +1142,53 @@ bool PEMainWindow::setInitialItem(PaletteItem * paletteItem) {
 	initConnectors(true);
 	setTitle();
 	return true;
+}
+
+// File ▸ New Part. Start a fresh part from the always-shipped resistor template (the same proven default the
+// blank launch falls back to -- see kBlankLaunchDefaultModuleID): it guarantees all four view tabs render and
+// every tab has a real layer group to author into. The document is rewritten to a new moduleID/family/variant
+// BEFORE the tabs are (re)built, so no editor ever shows the template's own id, and the editors are rebuilt
+// against the same <layers image> paths which still resolve to the template svgs.
+//
+// The new part starts UNSAVED (m_canSave=false, no original path), so File ▸ Save routes to saveAs(false) --
+// the existing complete standalone-part writer that stamps a fresh moduleID, writes each edited view svg and
+// the part.fzp into the folder the user chooses. The template file is never touched.
+void PEMainWindow::newPart()
+{
+	// Don't silently discard edits sitting in the current part (each tab is its own dirty editor).
+	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
+		PESvgEditor * e = editorFor(viewID);
+		if (e != nullptr && !e->confirmClose(this)) return;   // Cancel / failed save: keep the current part
+	}
+
+	ModelPart * templatePart = m_referenceModel ? m_referenceModel->retrieveModelPart(kBlankLaunchDefaultModuleID)
+	                                            : nullptr;
+	if (templatePart == nullptr) {
+		statusBar()->showMessage(tr("Cannot start a new part: the template part is not available"), 6000);
+		return;
+	}
+	if (!loadFzp(templatePart->path())) return;
+
+	QDomDocument fresh = PEFzpUtil::buildNewPartFzp(m_fzpDocument, m_guid, getPartTitle(), QString(getenvUser()));
+	m_fzpDocument = fresh;
+
+	// Deliberately a NEW part: no original file, and not writable-in-place, so the first Save becomes a
+	// complete Save-As (folder + name) via the existing standalone-part writer rather than overwriting core.
+	m_originalFzpPath.clear();
+	m_originalModuleID.clear();
+	m_userPartsFolderSvgPath = m_userPartsFolderPath;
+	m_canSave = false;
+
+	// Rebuild every view tab against the new (same-image) fzp, then the Metadata + Connectors tabs. The
+	// editors already exist (init()), so this repopulates them rather than creating tabs.
+	if (m_metadataView) m_metadataView->initMetadata(m_fzpDocument);
+	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
+		loadViewDocument(viewID);
+	}
+	setCurrentViewId(ViewLayer::BreadboardView);
+	initConnectors(true);
+	setTitle();
+	statusBar()->showMessage(tr("New part started from a template -- use File > Save to choose where to store it"), 6000);
 }
 
 ////////////////////////////////////////////////////

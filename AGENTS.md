@@ -41,6 +41,23 @@ Mandatory "frosting" wired across the editor, the standalone tool, and golden-te
   clicking a shape would push an undo step and mark the document dirty (the setters are no-op-safe, but
   `pushUndo` sets `m_dirty` even for a no-op). This is the same principle as the `QSignalBlocker` around
   seeding: a seed must not look like an edit.
+  (6) **`QDomDocument` copies SHARE one node tree -- they are NOT copy-on-write.** `QDomDocument out = doc;`
+  then `out.documentElement().setAttribute(...)` MUTATES `doc` too. `buildNewPartFzp` initially did exactly this
+  and silently rewrote the caller's template fzp; the `tmpl`-stays-untouched assertion caught it. To get an
+  independent editable tree, round-trip through bytes: `QDomDocument out; out.setContent(doc.toString());`
+  (this is also the cheapest deep clone). QDom's value-ness is a handle to shared nodes, not a snapshot.
+  (7) **The canonical FZP id is the `moduleId` ATTRIBUTE on `<module>`, not a `<moduleID>` child element.**
+  All 1547 shipped parts and `palettemodel.cpp` use the attribute; renew a new part's id there
+  (`root.setAttribute("moduleId", …)`). `PEMainWindow::saveAs()` still reads/writes a **child** `<moduleID>`
+  (a latent duplicate-id/empty-svg-name bug) -- align it to the attribute in the B slice. (8) **The PE's
+  pure authoring logic goes in a window-free unit, not `PEMainWindow`:** the fzp transform now lives in
+  `src/partseditor/pefzputil.cpp` (`PEFzpUtil`) so `test_pesvgeditor` can golden-test it -- that suite links
+  ONLY pure units and CANNOT link `pemainwindow.cpp` (it pulls the whole `MainWindow` spine), exactly as it
+  refuses `pesvgeditor.cpp`'s widget stack. When you want a golden for PE window logic, extract it to a pure
+  unit first. (9) **Don't drag a heavy converter into a headless suite:** `KicadModule2Svg`'s `convert()` pulls
+  an unbounded link closure (`fsvgrenderer→SvgIdLayer→PointRect` + `svgfilesplitter→svgpath*` + viewlayer)
+  because it merely *includes* `fsvgrenderer.h`; golden-test the converter via the standalone `tools/peditor`
+  build instead, not a Boost/QtTest suite. A `find` that lists a header is not proof it's cheap to link.
 
 ## 1. What this repo is
 

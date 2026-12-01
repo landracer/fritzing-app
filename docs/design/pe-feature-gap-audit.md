@@ -109,30 +109,55 @@ Ordered so each slice is independently valuable and the risky/novel work (termin
    in-document case, wired to Edit ▸ Duplicate (Ctrl+D). Goldens: `editor_insertGraphicFromForeignDocument`,
    `editor_duplicateSelected`. (Full GUI library-at-hand *browser* — a parts-tree list widget — is the
    remaining UI shell on top of this proven insert; deferred as pure presentation.)
-6. **D (M3) (PARTIAL — SVG import shipped; converter import deferred):** File ▸ **Import SVG into View**
-   clones a raw `.svg` root into the active view via the proven `insertGraphic` (id de-collision + layer
-   routing + one undoable Create) — golden-adjacent (shares `editor_insertGraphicFromForeignDocument`).
-   The GEDA/KiCad/raster **converter** import is NOT wired: those legacy converters return a sized svg but
-   carry no fzp/terminal authoring (that is the B+C front), so a real CAD import belongs after M2. Flagged
-   rather than half-built.
-7. **A (M1) (PARTIAL — entry via template + Save-as-new):** a from-scratch blank part needs the deleted
-   `PEBlankPart`/`createSvgFromImage`/`createFakeModelPart` cluster rebuilt on the self-paint surface — the
-   same authoring layer as B+C. Until then the workflow is: open the editor from a base/template part
-   (File ▸ **Save as New Part** copies it under a fresh moduleID), which covers "new part, not touching the
-   original" without minting-from-nothing. Flagged, not stubbed.
+6. **D (M3) (DONE):** File ▸ **Import SVG into View** clones a raw `.svg` root into the active view via the
+   proven `insertGraphic` (id de-collision + layer routing + one undoable Create) — golden via
+   `editor_insertGraphicFromForeignDocument`. **CAD-converter import also shipped:** File ▸ **Import CAD into
+   View** ▸ {KiCad Footprint `.kicad_mod`, KiCad Symbol `.lib`, GEDA Element `.e`} runs the existing
+   `KicadModule2Svg`/`KicadSchematic2Svg`/`GedaElement2Svg` converters (pure file→svg-string, already linked into
+   the app) then clones the result through the *same* `insertGraphic` path (`PEMainWindow::importCadIntoCurrentView`
+   + a `parseCadSvg` helper). Caveat kept honest: the converters target the LEGACY `$MODULE`/`.e` formats, throw
+   on malformed input (caught → status message), and a multi-item file imports the first entry only (a richer
+   picker is a later refinement via the converters' `listModules`/`listDefs`). The imported graphic is geometry
+   only — its connector terminals are minted correctly only after the B/C authoring layer (see 9), exactly as
+   the original note predicted; importing art is useful on its own, netlist-authoring is not implied.
+7. **A (M1) (DONE — template-based; from-blank terminal-minting deferred to B/C):** File ▸ **New Part… (Ctrl+N)**
+   starts a fresh, unsaved part from the always-shipped resistor template (the same `kBlankLaunchDefaultModuleID`
+   the blank launch falls back to, so all four tabs render with real layer groups). The fzp identity transform
+   is a NEW pure window-free unit `src/partseditor/pefzputil.{h,cpp}` (`PEFzpUtil::buildNewPartFzp`) — renewed
+   `moduleId`/title/date/author/referenceFile + de-duplicated family/variant, KEEPING the template's connectors +
+   `<layers>` so every tab has a target layer. Golden: `newPartFzp_renewsIdentityKeepsLayers`. The new part starts
+   unsaved (no original path), so File ▸ Save becomes a complete standalone-part Save-As via the existing
+   `saveAs(false)`; the template file is never touched (the transform deep-clones — see the QDom lesson in
+   AGENTS.md). What is STILL deferred: a from-*nothing* part has only the template's pins until the B/C handle
+   adds real terminals, so from-blank terminal/connector authoring (M2) remains the one open authoring front.
 8. **E (M6/M8) (DONE):** the variant flow already routed through `saveAs(false)` (fresh moduleID, copy to
    the user folder); now surfaced as File ▸ **Save as New Part…**, and the Save-As default name is
    `name-01.svg` (suffix-reset, de-collided) via the new pure, golden-tested `PESvgEditor::uniquePartFile`
    (`uniquePartFile_decollides`).
-9. **B + C (M2):** the authoring/terminal layer — port the pure-DOM connector/layer writers, then build the
-   native terminal-drag handle on the self-paint surface. **The largest + most novel slice; do it after the
-   editor is otherwise feature-complete so it is the only open front.** This is what makes new parts
-   netlist/DRC-correct, so it is verified against the real app (does the authored part connect in a sketch).
+9. **B + C (M2) — THE SOLE REMAINING FRONT:** the authoring/terminal layer that makes new/modified parts
+   netlist- and DRC-correct. It has two halves:
+   - **(B) the pure-DOM writers** to port from the recovered `obsolete/partseditorview.cpp` cluster (git
+     `bbb9f60d^`): `addConnectorsIfNeeded` / `addRectToSvg` / `addNewTerminalPoints` / `updateTerminalPoints` /
+     `addDefaultLayerIfNotInSvg` — all inject/maintain `<connector>` fzp entries and the `<g id="connectors">`
+     terminal-point primitives in the **QDomDocument** (no `ModelPart`), so they port onto the current DOM
+     spine unchanged. These are low-risk and golden-testable headlessly (DOM-in/DOM-out) and should land FIRST.
+   - **(C) the native terminal-drag handle** on the self-paint surface — a selectable/draggable grip per view,
+     bound to a terminal id, whose drag position (not a `ConnectorItem` overlay) feeds (B)'s writers. This is
+     the one genuinely NOVEL interaction (the old input came from the deleted `ConnectorItem` overlay); it is
+     the risky bit and must be verified against the REAL app (does a part authored here connect + route in a
+     sketch, does DRC see its terminals), not just in unit tests.
+     Land order: **B (writers + goldens) → C (handle) → wire newPart()/import to mint real terminals → A's
+     from-blank + D's terminal-awareness follow automatically.** Once C is in, A and D need no further work —
+     they already produce loadable parts; they just get netlist-correct terminals instead of template pins.
+   Related pre-existing gap to fix during B: `PEMainWindow::saveAs()` reads the svg name + writes back a **child**
+   `<moduleID>` element, but the canonical id is the `moduleId` **attribute** on `<module>` (every shipped part +
+   `palettemodel.cpp` use the attribute) — align saveAs to the attribute as part of the B slice.
 10. **H (M7):** fix-unavailable-fonts on open.
 
-Do R5c → F → G → D → A → E first (all low-risk, mostly reuse/ports), then B+C last as the single big front.
-Nothing in 3–8 requires ItemBase or risks the renderer; only B+C touches new interaction, and even it renders
+Do R5c → F → G → D → A → E first (DONE — all low-risk reuse/ports), then **B+C as the single remaining front**.
+Nothing in 3–8 requires ItemBase or risks the renderer; only C touches new interaction, and even it renders
 through the fixed self-paint path.
+
 
 ## 5. Guardrails carried from the render saga
 - Reproduce against the EXACT file (title→fzp→`<layers image>`→svg); re-render all four tabs after any shared-render change.

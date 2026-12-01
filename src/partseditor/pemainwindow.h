@@ -176,6 +176,19 @@ protected:
 	void saveCurrentViewAs();
 	void saveAllViewsAsNew();                      // File ▸ Save as New Part (non-destructive copy of every view)
 	void importSvgIntoCurrentView();               // File ▸ Import SVG (clone a raw svg into the active view)
+	void newPart();                                // File ▸ New Part (start from the resistor template, unsaved)
+	// The CAD converter formats the Import CAD submenu offers. One slot dispatches on this so the three
+	// menu entries share the choose-file / convert / parse / insert glue.
+	enum CadFormat { CadKicadFootprint, CadKicadSchematic, CadGeda };
+	void importCadIntoCurrentView(CadFormat format);  // File ▸ Import CAD (convert KiCad/GEDA then clone)
+	// Parse a converter's SVG output, returning its <svg> root (null if not an SVG document). Pure/static so
+	// the "converter output is an insertable svg" property is golden-testable without a window.
+	static QDomElement parseCadSvg(const QString & svg, QDomDocument * docOut);
+	// Shared load tail: stamp provenance/author/date, fold in the model part's properties + connector names,
+	// ensure family/variant, render every view tab + Metadata + Connectors. setInitialItem and newPart both
+	// run through this so the two load paths cannot drift. Caller sets m_fzpDocument / m_originalFzpPath /
+	// m_originalModuleID / m_canSave first.
+	bool adoptLoadedPart(ModelPart * originalModelPart);
 	void zoomCurrentView(qreal factor);
 	void updateZoomLabel();
 	// Re-read the active editor's canUndo()/canRedo() and grey the Edit-menu items accordingly. The PE

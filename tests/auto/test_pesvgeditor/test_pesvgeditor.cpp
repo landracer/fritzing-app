@@ -57,6 +57,8 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "peselfpaintitem.h"
 #include "pesvgeditor.h"
 #include "pepath.h"
+#include "pefzputil.h"
+#include "utils/textutils.h"
 
 // A minimal but faithful PCB svg: an outer copper0 group nesting a copper1 group (the hazard the
 // colouriser must confine colour to), a silkscreen group, and a plain <path>. The copper pad starts
@@ -205,6 +207,9 @@ private slots:
 	void editor_pathAndTextAreFirstClass();
 	void editor_insertGraphicFromForeignDocument();
 	void editor_duplicateSelected();
+
+	// A: the pure fzp transform behind File > New Part. Window-free (PEFzpUtil), so it golden-tests here.
+	void newPartFzp_renewsIdentityKeepsLayers();
 };
 
 void TestPESvgEditor::colourise_recognisesPcbLayers()
@@ -2489,6 +2494,62 @@ void TestPESvgEditor::editor_createGraphicRefusesUnknownKindAndUnusableDoc()
 		QVERIFY2(made.parentNode().toElement() != ed2.document().documentElement(),
 		         "new art was appended at the <svg> root, outside the part's layer groups");
 	}
+}
+
+// A: File > New Part builds a fresh fzp from a template. The two halves that matter -- and that a fixture
+// hand-written fzp can pin exactly -- are (1) the IDENTITY is renewed (new moduleID/title/referenceFile/date/
+// author and a de-duplicated family/variant, so it is a distinct part, not an in-place copy that would
+// collide with the template on save), and (2) the STRUCTURE is KEPT (the view <layers image> + <layerId> list
+// survives, because those layer groups are what give each tab a real target layer to author into and are why
+// the tabs render instead of coming up blank). Asserting only "moduleID changed" would green-light a version
+// that also dropped the layers -- the exact regression that made tabs blank -- so both directions are pinned.
+void TestPESvgEditor::newPartFzp_renewsIdentityKeepsLayers()
+{
+	QDomDocument tmpl;
+	const QString tmplXml =
+		"<module fritzingVersion=\"0.1.1201\" moduleId=\"TemplateModuleID\">"
+		"<version>0.2</version>"
+		"<title>Template Widget</title>"
+		"<author>Someone</author>"
+		"<date>2020-01-01</date>"
+		"<properties><property name=\"family\">widgetfamily</property>"
+		"<property name=\"variant\">variant 7</property></properties>"
+		"<views><pcbView><layers image=\"pcb/tmpl.svg\"><layer layerId=\"copper0\"/>"
+		"<layer layerId=\"copper1\"/><layer layerId=\"silkscreen\"/></layers></pcbView></views>"
+		"<connectors><connector id=\"connector0\" type=\"male\" name=\"Pin 0\"/></connectors>"
+		"</module>";
+	QVERIFY(tmpl.setContent(tmplXml));
+
+	const QDomDocument out = PEFzpUtil::buildNewPartFzp(tmpl, QStringLiteral("GUID123"),
+	                                                    QStringLiteral("My New Part"), QStringLiteral("Tester"));
+	const QDomElement root = out.documentElement();
+
+	// (1) identity renewed -- moduleId lives on the <module> ATTRIBUTE (the canonical home every shipped part
+	// and palettemodel.cpp use), so the renewed id must show up there, not only in some child element.
+	QCOMPARE(root.attribute("moduleId"), QString("newPart_GUID123"));
+	QCOMPARE(root.firstChildElement("title").text(), QString("My New Part"));
+	QVERIFY2(root.attribute("referenceFile") == "newPart_GUID123.fzp",
+	         qPrintable("referenceFile not renewed: " + root.attribute("referenceFile")));
+	QCOMPARE(root.firstChildElement("author").text(), QString("Tester"));
+	QVERIFY2(root.firstChildElement("date").text() != "2020-01-01", "date was not stamped to today");
+	QDomElement props = root.firstChildElement("properties");
+	QCOMPARE(TextUtils::findElementWithAttribute(props, "name", "family").text(), QString("GUID123"));
+	QCOMPARE(TextUtils::findElementWithAttribute(props, "name", "variant").text(), QString("variant 1"));
+
+	// (2) structure kept -- the pcb layer list survived the transform intact
+	const QDomElement layers = root.firstChildElement("views")
+	                           .firstChildElement("pcbView").firstChildElement("layers");
+	QVERIFY2(!layers.isNull(), "the pcbView <layers> group was dropped by the transform");
+	QCOMPARE(layers.attribute("image"), QString("pcb/tmpl.svg"));
+	int layerCount = 0;
+	for (QDomElement l = layers.firstChildElement("layer"); !l.isNull(); l = l.nextSiblingElement("layer"))
+		++layerCount;
+	QCOMPARE(layerCount, 3);   // copper0 + copper1 + silkscreen, exactly as the template declared
+
+	// The template document itself is untouched. This is load-bearing, not bookkeeping: QDomDocument copies
+	// share one node tree, so a naive "QDomDocument out = tmpl;" inside the transform mutated the caller's
+	// template in place (this exact assertion caught that). buildNewPartFzp must deep-clone to stay pure.
+	QCOMPARE(tmpl.documentElement().attribute("moduleId"), QString("TemplateModuleID"));
 }
 
 QTEST_MAIN(TestPESvgEditor)
