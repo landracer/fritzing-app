@@ -10,6 +10,7 @@
 #include "peunits.h"
 #include "pealign.h"
 #include "peviewlayermap.h"
+#include "peterminal.h"
 #include "../viewlayer.h"
 #include "../utils/textutils.h"
 // The editor is embedded in two shells: the full app (PEMainWindow, links DebugDialog) and the standalone
@@ -28,6 +29,7 @@
 #include <cmath>
 #include <QGraphicsRectItem>
 #include <QGraphicsLineItem>
+#include <QGraphicsEllipseItem>
 #include <QLabel>
 #include <QVBoxLayout>
 #include <QResizeEvent>
@@ -393,6 +395,8 @@ void PESvgEditor::movePreviewTo(const QPointF & offset)
 // snapping is switched off -- the three moments at which a guide must not remain on screen.
 void PESvgEditor::clearSnapState()
 {
+	m_dragTerminalId.clear();   // terminal drag (C): no in-flight re-anchor survives a doc swap / drag end
+	m_pendingTerminal = UndoEntry();
 	// Only announce a change that actually happened. This runs on setDocument() and on every drag end, so
 	// emitting unconditionally meant a shell connected to snapGuidesChanged() -- e.g. one that clears a
 	// "aligned to <id>" status label, or toggles guide visibility -- got a spurious callback for a drag that
@@ -449,6 +453,7 @@ void PESvgEditor::rebuildScene()
 	m_selection = nullptr;            // clear() deleted them; drop the dangling pointers so updateSelectionVisual
 	m_handles.clear();                // (called at the end here) never iterates freed items.
 	m_guideItems.clear();             // R3: same reason for the guide lines.
+	m_terminalItems.clear();          // C: terminal-handle dots were scene items too -- drop the freed pointers.
 
 	if (m_doc.isNull()) {
 		m_needInitialFit = true;   // nothing fitted yet; the first real document must fit
@@ -648,6 +653,91 @@ void PESvgEditor::updateSelectionVisual()
 	// carries the move preview. No-op (it clears) when there is no snap to show.
 	updateSnapGuides();
 	if (m_dragging && !m_draggingResize && m_dragAnchor < 0) movePreviewTo(m_dragDeltaScene);
+
+	// Terminal handles are scene chrome like the grips, and rebuildScene()/a zoom delete the scene's items,
+	// so re-assert them whenever the chrome is refreshed (no-op unless terminal editing is on).
+	drawTerminalHandles();
+}
+
+void PESvgEditor::setConnectors(const QStringList & connectorIds)
+{
+	m_connectorIds = connectorIds;
+	drawTerminalHandles();   // reflect the new connector set immediately if editing is already on
+}
+
+void PESvgEditor::setTerminalEditing(bool on)
+{
+	if (m_terminalEditing == on) return;
+	m_terminalEditing = on;
+	if (!on) {
+		for (QGraphicsEllipseItem * it : m_terminalItems) {
+			if (it->scene()) it->scene()->removeItem(it);
+			delete it;
+		}
+		m_terminalItems.clear();
+		return;
+	}
+	drawTerminalHandles();
+}
+
+bool PESvgEditor::terminalHandlePos(const QString & cid, QPointF * pos) const
+{
+	const QString termId = PETerminal::terminalIdForConnector(cid);
+	QPointF p;
+	if (PETerminal::terminalCenter(m_doc, termId, &p)) {   // explicit terminal already placed
+		if (pos) *pos = p;
+		return true;
+	}
+	// No terminal yet: seed the handle at the connector's svg pad centre (the id the FZP references as
+	// svgId="connectorNpin"), so dragging starts from where the connector visually is rather than (0,0).
+	const QDomElement pin = PEPrimGeom::findById(m_doc.documentElement(), cid + QStringLiteral("pin"));
+	if (!pin.isNull()) {
+		const QRectF b = PEPrimGeom::localBounds(pin);
+		if (!b.isNull() && (b.width() > 0 || b.height() > 0)) {
+			if (pos) *pos = QPointF(b.x() + b.width() / 2.0, b.y() + b.height() / 2.0);
+			return true;
+		}
+	}
+	return false;
+}
+
+QString PESvgEditor::hitTerminalHandle(const QPointF & scenePoint) const
+{
+	if (!m_terminalEditing) return QString();
+	const qreal s = (m_view && m_view->transform().m11() != 0.0) ? m_view->transform().m11() : 1.0;
+	const qreal tol = kGripPx / s;
+	for (const QString & cid : m_connectorIds) {
+		QPointF p;
+		if (!terminalHandlePos(cid, &p)) continue;
+		if (QLineF(p, scenePoint).length() <= tol) return cid;
+	}
+	return QString();
+}
+
+void PESvgEditor::drawTerminalHandles()
+{
+	for (QGraphicsEllipseItem * it : m_terminalItems) {
+		if (it->scene()) it->scene()->removeItem(it);
+		delete it;
+	}
+	m_terminalItems.clear();
+	if (!m_terminalEditing || !m_scene) return;
+
+	const qreal s = (m_view && m_view->transform().m11() != 0.0) ? m_view->transform().m11() : 1.0;
+	const qreal half = (kGripPx / s);
+	QPen pen(QColor(0xd0, 0x30, 0x30));
+	pen.setWidth(0);
+	pen.setCosmetic(true);
+	for (const QString & cid : m_connectorIds) {
+		QPointF p;
+		if (!terminalHandlePos(cid, &p)) continue;
+		auto * dot = new QGraphicsEllipseItem(QRectF(p.x() - half, p.y() - half, half * 2, half * 2));
+		dot->setPen(pen);
+		dot->setBrush(QColor(0xd0, 0x30, 0x30));
+		dot->setZValue(1002);   // above the marquee/grips so a handle is always grabbable
+		m_scene->addItem(dot);
+		m_terminalItems.append(dot);
+	}
 }
 
 void PESvgEditor::fitToWindow()
@@ -959,6 +1049,16 @@ static QDomElement createParentFor(PESvgEditor * editor, const QDomElement & roo
 		}
 	}
 	return parent;
+}
+
+QDomElement PESvgEditor::terminalLayerGroup() const
+{
+	// A terminal rect must live in the view's own layer group so the self-paint planner plans it and the
+	// main app resolves terminalId within the right <g>. Reuse createGraphic's router with no explicit
+	// target so the terminal lands exactly where a new graphic for this view lands.
+	QDomElement root = m_doc.documentElement();
+	if (root.isNull()) return QDomElement();
+	return createParentFor(const_cast<PESvgEditor *>(this), root, QString());
 }
 
 // Position `i` among the element children of `parent` (insertBefore semantics take an element anchor).
@@ -1418,6 +1518,27 @@ void PESvgEditor::pushUndo(const UndoEntry & e)
 
 void PESvgEditor::handlePress(const QPointF & scenePos)
 {
+	// Terminal authoring (C): a grabbed terminal handle takes top priority -- it re-anchors a connector, an
+	// operation independent of (and more urgent than) selecting/resizing the graphic under it.
+	if (m_terminalEditing) {
+		const QString cid = hitTerminalHandle(scenePos);
+		if (!cid.isEmpty()) {
+			m_dragging = true;
+			m_dragMoved = false;
+			m_dragTerminalId = cid;
+			m_dragSceneStart = scenePos;
+			QPointF cur;
+			terminalHandlePos(cid, &cur);
+			UndoEntry e;
+			e.kind = UndoEntry::Kind::Terminal;
+			e.id = cid;
+			e.termFrom = cur;
+			e.termTo = cur;
+			m_pendingTerminal = e;
+			return;
+		}
+	}
+
 	// If a grip/node of the CURRENT selection is grabbed, that takes priority over re-hitting the body.
 	if (!m_selectedId.isEmpty()) {
 		const QDomElement sel = selectedElement();
@@ -1497,6 +1618,28 @@ qreal PESvgEditor::snapTolerance() const
 
 void PESvgEditor::handleMove(const QPointF & scenePos)
 {
+	// Terminal authoring (C): a terminal drag does not need a graphic selected -- it re-anchors a connector.
+	// Live-preview by writing the in-progress rect into the DOM (PETerminal repositions in place, so no
+	// duplicate) then redrawing the chrome via updateSelectionVisual -- the same path the body/resize drags
+	// use. That keeps the visible handle in sync with the pointer at any zoom (drawTerminalHandles derives the
+	// size from the current view scale) and commits nothing until handleRelease decides whether to keep the edit.
+	if (!m_dragTerminalId.isEmpty()) {
+		if (!m_dragging) return;
+		m_dragMoved = true;
+		QPointF p = scenePos;
+		if (m_snapEnabled && m_gridPx > 0.0) {
+			p = QPointF(qRound(p.x() / m_gridPx) * m_gridPx, qRound(p.y() / m_gridPx) * m_gridPx);
+		}
+		m_pendingTerminal.termTo = p;
+		const QDomElement group = terminalLayerGroup();
+		if (!group.isNull()) {
+			PETerminal::setTerminalRect(m_doc, group.attribute("id"),
+			                            PETerminal::terminalIdForConnector(m_dragTerminalId), p);
+		}
+		updateSelectionVisual();   // redrawTerminalHandles() shows the handle at the live position
+		return;
+	}
+
 	if (!m_dragging || m_selectedId.isEmpty()) return;
 	m_dragMoved = true;        // R3: a move happened, so the (possibly snapped) preview delta is authoritative
 
@@ -1621,6 +1764,37 @@ void PESvgEditor::handleRelease(const QPointF & scenePos)
 {
 	if (!m_dragging) return;
 	m_dragging = false;
+
+	// Terminal authoring (C): finish a re-anchor. handleMove already live-wrote the terminal rect into the
+	// DOM, so the geometry is already at the release point -- this only decides whether to KEEP it. A real
+	// move pushes an undoable Terminal entry; a no-move click or a view with no valid layer group reverts the
+	// preview by rewriting the original centre. Either way no geometry is lost either way.
+	if (!m_dragTerminalId.isEmpty()) {
+		const QString cid = m_dragTerminalId;
+		m_dragTerminalId.clear();
+		const QPointF to = m_pendingTerminal.termTo;
+		const QPointF from = m_pendingTerminal.termFrom;
+		m_pendingTerminal = UndoEntry();
+		const QDomElement group = terminalLayerGroup();
+		if (to == from || group.isNull()) {
+			// Nothing moved (or nowhere valid to put it): drop the preview by restoring the original point.
+			if (!group.isNull()) {
+				PETerminal::setTerminalRect(m_doc, group.attribute("id"),
+				                            PETerminal::terminalIdForConnector(cid), from);
+			}
+			updateSelectionVisual();
+			return;
+		}
+		UndoEntry e;
+		e.kind = UndoEntry::Kind::Terminal;
+		e.id = cid;
+		e.termFrom = from;
+		e.termTo = to;
+		pushUndo(e);
+		rebuildScene();
+		updateSelectionVisual();   // redraw the handle at the committed position
+		return;
+	}
 
 	const QString id = m_selectedId;
 	if (id.isEmpty()) return;
@@ -1777,6 +1951,21 @@ void PESvgEditor::undo()
 		rebuildScene();
 		return;
 	}
+	// Terminal (C): replay by rewriting the tiny locator rect -- the terminal lives at connectorNterminal,
+	// NOT connectorN, so the shared id lookup below (which uses e.id = connectorN) would miss it. Rewrite
+	// the whole rect via PETerminal so the geometry (x/y/w/h) stays coherent with the stored centre.
+	if (e.kind == UndoEntry::Kind::Terminal) {
+		const QDomElement group = terminalLayerGroup();
+		if (!group.isNull()) {
+			PETerminal::setTerminalRect(m_doc, group.attribute("id"),
+			                             PETerminal::terminalIdForConnector(e.id), e.termFrom);
+		}
+		m_selectedId = e.id;
+		m_dirty = true;
+		emit undoRedoChanged();
+		rebuildScene();
+		return;
+	}
 	QDomElement el = PEPrimGeom::findById(m_doc.documentElement(), e.id);
 	if (!el.isNull()) {
 		switch (e.kind) {
@@ -1788,7 +1977,8 @@ void PESvgEditor::undo()
 			case UndoEntry::Kind::Property: applyPropertyUndo(el, e.attrName, e.attrFrom); break;
 			case UndoEntry::Kind::Create:
 			case UndoEntry::Kind::Delete:
-			case UndoEntry::Kind::MoveToLayer: break;   // handled above, before any id lookup
+			case UndoEntry::Kind::MoveToLayer:
+			case UndoEntry::Kind::Terminal: break;   // handled above, before any id lookup
 		}
 	}
 	m_selectedId = e.id;
@@ -1835,6 +2025,19 @@ void PESvgEditor::redo()
 		rebuildScene();
 		return;
 	}
+	// Terminal (C): redo re-applies the re-anchored centre to the connectorNterminal rect (see undo path).
+	if (e.kind == UndoEntry::Kind::Terminal) {
+		const QDomElement group = terminalLayerGroup();
+		if (!group.isNull()) {
+			PETerminal::setTerminalRect(m_doc, group.attribute("id"),
+			                             PETerminal::terminalIdForConnector(e.id), e.termTo);
+		}
+		m_selectedId = e.id;
+		m_dirty = true;
+		emit undoRedoChanged();
+		rebuildScene();
+		return;
+	}
 	QDomElement el = PEPrimGeom::findById(m_doc.documentElement(), e.id);
 	if (!el.isNull()) {
 		switch (e.kind) {
@@ -1846,7 +2049,8 @@ void PESvgEditor::redo()
 			case UndoEntry::Kind::Property: applyPropertyUndo(el, e.attrName, e.attrTo); break;
 			case UndoEntry::Kind::Create:
 			case UndoEntry::Kind::Delete:
-			case UndoEntry::Kind::MoveToLayer: break;   // handled above, before any id lookup
+			case UndoEntry::Kind::MoveToLayer:
+			case UndoEntry::Kind::Terminal: break;   // handled above, before any id lookup
 		}
 	}
 	m_selectedId = e.id;

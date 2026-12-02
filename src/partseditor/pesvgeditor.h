@@ -35,6 +35,7 @@ class QGraphicsScene;
 class QGraphicsView;
 class QGraphicsRectItem;
 class QGraphicsLineItem;
+class QGraphicsEllipseItem;
 class QLabel;
 class QVBoxLayout;
 
@@ -63,6 +64,11 @@ public:
 	~PESvgEditor() override;
 
 	void setDocument(const QDomDocument & doc, const QString & svgLabel);
+	void setConnectors(const QStringList & connectorIds);   // the view's connector ids, for terminal-handle authoring (C)
+	void setTerminalEditing(bool on);                       // show the draggable terminal handles (File > Terminal Mode)
+	// The visible handle position for connector @p cid: its stored terminal centre if one exists, else the
+	// centre of its svg pad (the id the FZP references as svgId="connectorNpin"), else false (nothing to show).
+	bool terminalHandlePos(const QString & cid, QPointF * pos) const;
 	// The svgLabel setDocument was given is ViewLayer::viewIDXmlName() of the view this editor shows, so
 	// the editor can name its own view without the shell having to say so twice (it is UnknownView for a
 	// bare openSvg() load, which has no part-view semantics at all).
@@ -371,6 +377,15 @@ private:
 	// The marquee rect (selected element's absolute bounds) in scene coords, or empty if none.
 	QRectF selectionRect() const;
 
+	// ---- Terminal authoring (roadmap C) -----------------------------------------
+	// (terminalHandlePos is public -- see above; the shell and tests read the handle position through it.)
+	// Which connector's terminal handle is under @p scenePoint (within grip tolerance), or "" if none.
+	QString hitTerminalHandle(const QPointF & scenePoint) const;
+	// The <g> a terminal rect for this view must live in (its layer group); null when there is no valid one.
+	QDomElement terminalLayerGroup() const;
+	// (Re)draw the terminal-handle dots from the current connector set + stored terminals. No-op when off.
+	void drawTerminalHandles();
+
 	// One undoable edit. The tag picks which fields apply: Move stores a translation delta (undo = -delta);
 	// Resize stores the box before (undo) and after (redo); Anchor stores which segment moved and its anchor
 	// before (undo) and after (redo); Create and Delete store the element itself (see below).
@@ -380,10 +395,11 @@ private:
 		// the document to find, and after a create an undo has to REMOVE it. So they carry the element
 		// (a shallow clone plus its recorded parent index) and reverse themselves by re-inserting or
 		// removing that clone. Id-based kinds leave `element` null and are unaffected.
-		enum class Kind { Move, Resize, Anchor, Create, Delete, Stroke, MoveToLayer, Property };
+		enum class Kind { Move, Resize, Anchor, Create, Delete, Stroke, MoveToLayer, Property, Terminal };
 		Kind kind = Kind::Move;
 		QString id;
 		QPointF delta;              // Move (applied forward on redo, negated on undo)
+		QPointF termFrom, termTo;   // Terminal: the connector terminal point before (undo) / after (redo)
 		QRectF  from, to;           // Resize (restore `from` on undo, apply `to` on redo)
 		double  strokeFrom = 0.0;   // Stroke (restore on undo)
 		double  strokeTo = 0.0;     // Stroke (apply on redo)
@@ -468,6 +484,14 @@ private:
 	QVector<UndoEntry> m_undo;     // tagged move/resize/anchor history
 	int m_undoPos = 0;             // number of committed edits that can be undone
 	bool m_dirty = false;
+
+	// Terminal authoring (roadmap C): the connectors this view exposes handles for (supplied by the shell
+	// from the FZP), whether the handles are shown, and the connector whose handle is currently being dragged.
+	QStringList m_connectorIds;
+	bool m_terminalEditing = false;
+	QString m_dragTerminalId;      // connector id whose terminal handle is mid-drag, "" otherwise
+	UndoEntry m_pendingTerminal;   // the in-flight terminal-drag entry (termFrom set at press, termTo at release)
+	QVector<QGraphicsEllipseItem *> m_terminalItems;   // the visible handles (scene chrome), rebuilt on demand
 };
 
 #endif // PESVGEDITOR_H

@@ -58,13 +58,9 @@ QDomDocument buildNewPartFzp(const QDomDocument & templateDoc, const QString & g
 
 	const QString moduleId = QStringLiteral("newPart_") + guid;
 	// The canonical moduleId is the ATTRIBUTE on <module> (all shipped parts and palettemodel.cpp read it
-	// from there). Renew it here so the new part is a distinct id. Note: PEMainWindow::saveAs() still reads a
-	// *child* <moduleID> element for the svg filename (a pre-existing gap -- child vs attribute); newPart()
-	// routes the first Save through Save-As where the user names the destination, so that path is not hit by
-	// the new-part flow. Aligning saveAs() to the attribute is a separate follow-up, flagged here not hidden.
+	// from there). PEMainWindow::saveAs() now stamps the same attribute when writing the standalone part, so
+	// the svg filename and the fzp identity agree; renew it here so the new part starts as a distinct id.
 	root.setAttribute(QStringLiteral("moduleId"), moduleId);
-	QDomElement mid = root.firstChildElement("moduleID");
-	if (!mid.isNull()) TextUtils::replaceChildText(mid, moduleId);
 
 	QDomElement titleEl = root.firstChildElement("title");
 	if (titleEl.isNull()) {

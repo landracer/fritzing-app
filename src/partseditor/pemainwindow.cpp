@@ -287,6 +287,16 @@ void PEMainWindow::initPeMenu()
 	fitAct->setShortcut(QKeySequence(tr("Ctrl+0")));
 
 	viewMenu->addSeparator();
+	QAction * termAct = viewMenu->addAction(tr("Show Terminal Handles"));
+	termAct->setCheckable(true);
+	termAct->setStatusTip(tr("Drag the red handles to anchor where each connector connects to this part"));
+	connect(termAct, &QAction::toggled, this, [this](bool on) {
+		for (ViewLayer::ViewID vid : m_viewOrder)
+			if (PESvgEditor * e = editorFor(vid)) e->setTerminalEditing(on);
+	});
+	m_terminalModeAct = termAct;
+
+	viewMenu->addSeparator();
 	m_zoomLabel = new QLabel(tr("zoom: --"), this);
 	m_zoomLabel->setObjectName(QStringLiteral("PEZoomLabel"));
 	menuBar()->setCornerWidget(m_zoomLabel, Qt::TopRightCorner);
@@ -954,8 +964,43 @@ bool PEMainWindow::loadViewDocument(ViewLayer::ViewID viewID) {
 	}
 	editor->setDefaultVisibleLayers(declaredLayers);
 	editor->setDocument(viewDocument(viewID), ViewLayer::viewIDXmlName(viewID));
+	// Terminal authoring (C): hand the editor the connector ids whose terminals this view anchors, read from
+	// each connector's <p layer="..."/> (so the breadboard editor gets breadboard-layer connectors, the pcb
+	// editor copper ones, etc). The handles only appear in Terminal Mode (View menu); seeding here means
+	// toggling it on needs no fzp re-read.
+	editor->setConnectors(connectorIdsForView(viewID));
 	DebugDialog::debug(QString("PE loadViewDocument: %1 loaded ok (layers=%2)").arg(viewName, declaredLayers.join(",")));
 	return true;
+}
+
+QStringList PEMainWindow::connectorIdsForView(ViewLayer::ViewID viewID)
+{
+	// A connector belongs to a view if any of its <p> elements names a layer this view declares (matching
+	// the same fzp <layers> the image was resolved from). Returns the connector's id, in fzp order.
+	QStringList ids;
+	QDomElement root = m_fzpDocument.documentElement();
+	QDomElement views = root.firstChildElement("views");
+	QDomElement view = views.firstChildElement(ViewLayer::viewIDXmlName(viewID));
+	if (view.isNull()) return ids;
+	QDomElement layers = view.firstChildElement("layers");
+	QSet<QString> declared;
+	for (QDomElement ly = layers.firstChildElement("layer"); !ly.isNull(); ly = ly.nextSiblingElement("layer"))
+		declared.insert(ly.attribute("layerId"));
+
+	QDomElement connectors = root.firstChildElement("connectors");
+	for (QDomElement c = connectors.firstChildElement("connector"); !c.isNull(); c = c.nextSiblingElement("connector")) {
+		QDomElement cviews = c.firstChildElement("views");
+		bool inThisView = false;
+		QDomNodeList ps = cviews.elementsByTagName("p");
+		for (int n = 0; n < ps.count(); ++n) {
+			if (declared.contains(ps.at(n).toElement().attribute("layer"))) { inThisView = true; break; }
+		}
+		if (inThisView) {
+			const QString cid = c.attribute("id");
+			if (!cid.isEmpty()) ids << cid;
+		}
+	}
+	return ids;
 }
 
 
@@ -1785,8 +1830,8 @@ QString PEMainWindow::getSvgReferenceFile() {
 	return referenceFile;
 }
 
-QString PEMainWindow::makeSvgFileName(const QDomElement & moduleIDElement) {
-	return getSvgReferenceFile() + moduleIDElement.text() + ".svg";
+QString PEMainWindow::makeSvgFileName(const QString & moduleID) {
+	return getSvgReferenceFile() + moduleID + ".svg";
 }
 
 QString PEMainWindow::makeNewVariant(const QString & family)
@@ -1946,13 +1991,15 @@ bool PEMainWindow::saveAs(bool overWrite)
 		QDir().mkdir(svgBasePath);
 	}
 
+	QString svgModuleID = fzpRoot.attribute("moduleId");
+	if (svgModuleID.isEmpty()) svgModuleID = fzpRoot.firstChildElement("moduleID").text();   // legacy fallback
 	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
 		if (viewDocument(viewID).isNull()) continue;
 		// The authoritative graphic is what the view's editor currently holds (it edits its own copy);
 		// fall back to the master doc only if somehow no editor exists for that view.
 		PESvgEditor * editor = editorFor(viewID);
 		const QDomDocument & liveDoc = editor ? editor->document() : viewDocument(viewID);
-		QString svgFileName = makeSvgFileName(fzpRoot.firstChildElement("moduleID"));
+		QString svgFileName = makeSvgFileName(svgModuleID);
 		if (!PEViewWriter::writeViewSvg(liveDoc, svgBasePath + svgFileName)) {
 			QMessageBox::critical(this, tr("Unable to write file", "dialog title"),
 			                      tr("Unable to write the part's SVG view to %1.").arg(svgBasePath + svgFileName));
@@ -1965,17 +2012,25 @@ bool PEMainWindow::saveAs(bool overWrite)
 		}
 	}
 
-	QDomElement moduleIDElement = fzpRoot.firstChildElement("moduleID");
-	QString oldModuleID = moduleIDElement.text();
-	moduleIDElement.firstChild().toText().setData(targetModuleID);
+	// The canonical part identity is the moduleId ATTRIBUTE on <module> (every shipped part, textutils.cpp,
+	// fzpinfo.cpp and palettemodel.cpp read it). The old writer read/wrote a child <moduleID> element that no
+	// shipped part actually carries -- so svgFileName and the stamped id silently disagreed. Write the
+	// attribute (keeping a child element in sync if this part happens to carry one, for legacy consumers).
+	QString oldModuleID = fzpRoot.attribute("moduleId");
+	if (oldModuleID.isEmpty()) oldModuleID = fzpRoot.firstChildElement("moduleID").text();
+	fzpRoot.setAttribute("moduleId", targetModuleID);
+	QDomElement midChild = fzpRoot.firstChildElement("moduleID");
+	if (!midChild.isNull() && midChild.firstChild().isText()) midChild.firstChild().toText().setData(targetModuleID);
 	QString saveToPath = m_userPartsFolderPath + targetModuleID + "/";
 	if (!writeXml(saveToPath + "part.fzp", m_fzpDocument.toString(), false)) {
 		QMessageBox::critical(this, tr("Unable to write file", "dialog title"),
 		                      tr("Unable to write the part to %1.").arg(saveToPath + "part.fzp"));
-		moduleIDElement.firstChild().toText().setData(oldModuleID);
+		fzpRoot.setAttribute("moduleId", oldModuleID);
+		if (!midChild.isNull() && midChild.firstChild().isText()) midChild.firstChild().toText().setData(oldModuleID);
 		return false;
 	}
-	moduleIDElement.firstChild().toText().setData(oldModuleID);
+	fzpRoot.setAttribute("moduleId", oldModuleID);
+	if (!midChild.isNull() && midChild.firstChild().isText()) midChild.firstChild().toText().setData(oldModuleID);
 
 	m_canSave = true;
 	m_undoStack->setClean();

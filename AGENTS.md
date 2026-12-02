@@ -388,7 +388,33 @@ State-of-record at the time of writing:
   `src/svg/`. Build order (audit §4): R5c layer-move → text/path first-class → library-at-hand → import →
   create-new-part → save-as-variant → **terminal/authoring layer last** (the one novel/risky front). Missing pieces
   all existed in the deleted `PEToolView`/`PESvgImport`/`PEBlankPart` cluster (4,912 lines, recovered from git
-  `bbb9f60d^`) and have NOT been rebuilt on the new renderer. **R6** Metadata/Icon
+  `bbb9f60d^`) and have NOT been rebuilt on the new renderer.
+  **B+C (terminal authoring) DONE (newest).** Netlist-correct authoring is now on the self-paint surface. The
+  contract a part must satisfy (verified against the shipped `resistor.fzp`): fzp `<p svgId="connectorNpin"
+  terminalId="connectorNterminal" layer="..."/>` + svg `<rect id="connectorNterminal">` on the view layer group.
+  (1) **The FZP side was ALREADY live** -- `PEMainWindow::connectorCountChanged` clones `<connector>` elements and
+  stamps `svgId="connectorNpin"`, so it was NOT re-ported from the obsolete cluster; only the **svg terminal-rect**
+  side was missing. (2) **B** = new pure unit `src/partseditor/peterminal.{h,cpp}` (`PETerminal::setTerminalRect`
+  upserts the tiny locator rect into the layer group located by id -- like the old `addRectToSvgAux` -- repositions
+  in place, refuses an unknown layer rather than misfiling on the `<svg>` root; `terminalCenter`;
+  `terminalIdForConnector`). (3) **C** = `PESvgEditor::setConnectors/setTerminalEditing/terminalHandlePos` draw a
+  draggable handle per connector (seeded from the stored terminal, else the `connectorNpin` pad centre); the drag
+  live-writes the rect + commits a new `UndoEntry::Kind::Terminal`. **Terminal undo MUST rewrite the
+  `connectorNterminal` rect directly** -- the shared undo id-lookup keys on `e.id` = `connectorN` (the pad), which
+  is a different node than the terminal, so a generic id-replay silently misses it (handled before the id block).
+  (4) **Terminal handles are scene chrome** -- `rebuildScene()` calls `m_scene->clear()`, so the dot pointers must
+  be dropped there AND the dots re-asserted from `updateSelectionVisual()` (which `rebuildScene` calls at its end);
+  a forgotten clear = dangling-pointer delete crash on the next rebuild. (5) `PEMainWindow::loadViewDocument` seeds
+  each view editor via the new `connectorIdsForView(viewID)` (connector ids whose `<p>` declares a layer this view
+  owns), and **View > Show Terminal Handles** toggles every editor. **Fixed during B: the saveAs child-vs-attribute
+  moduleId bug (see below) and confirmed `saveAs()` now stamps the `moduleId` ATTRIBUTE.** REAL-app sketch/route/DRC
+  verification is the remaining manual step. (6) **`makeSvgFileName`/`saveAs` must key off the `moduleId`
+  ATTRIBUTE, not a `<moduleID>` child** -- 0 of 1794 shipped `.fzp` carry the child; every reader
+  (`textutils.cpp`/`fzpinfo.cpp`/`palettemodel.cpp`/`modelpartshared.cpp`) reads the attribute. The old writer read
+  the child for the svg filename AND wrote the child back for the stamped id, so they silently disagreed; it now
+  reads + stamps the attribute (legacy child kept in sync only if present). `PEFzpUtil::buildNewPartFzp` was
+  simplified to renew only the attribute (dead child write removed).
+  **R6** Metadata/Icon
   blank + Schematic-not-showing (root cause: the no-palette-item fallback
   `retrieveModelPart("generic_ic_dip_8_300mil")` names a moduleId that **does not exist** in the bundled tree → blank
   default launch). Note separately that `PESvgPartLoader::View` has **no `IconView`**, so the standalone

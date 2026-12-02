@@ -132,9 +132,12 @@ protected:
 	// Resolve the <layers image> target for @p viewID relative to the loaded fzp and load it into both the
 	// view QDomDocument and that view's PESvgEditor.
 	bool loadViewDocument(ViewLayer::ViewID viewID);
+	// The connector ids whose terminals this view anchors (from each connector's <p layer=.../>), used to
+	// seed a view editor's terminal handles (roadmap C).
+	QStringList connectorIdsForView(ViewLayer::ViewID viewID);
 	void setCurrentViewId(ViewLayer::ViewID viewID);
 
-	QString makeSvgFileName(const QDomElement & moduleIDElement);
+	QString makeSvgFileName(const QString & moduleID);
 	QString saveFzp();
 	void initConnectors(bool updateConnectorsView);
 	void fillInMetadata(const QDomElement & connector, ConnectorMetadata & cmd);
@@ -221,6 +224,7 @@ protected:
 	QFontComboBox * m_fontFamily = nullptr;
 	QPushButton * m_textColorBtn = nullptr;
 	QLabel * m_zoomLabel = nullptr;
+	QAction * m_terminalModeAct = nullptr;   // View ▸ Show Terminal Handles (roadmap C)
 	// Connect a freshly created editor's selection/cursor readout to the shared status-bar readout, and
 	// seed it with the current unit.
 	void wireEditorUnits(PESvgEditor * editor);

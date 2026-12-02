@@ -134,24 +134,35 @@ Ordered so each slice is independently valuable and the risky/novel work (termin
    the user folder); now surfaced as File ▸ **Save as New Part…**, and the Save-As default name is
    `name-01.svg` (suffix-reset, de-collided) via the new pure, golden-tested `PESvgEditor::uniquePartFile`
    (`uniquePartFile_decollides`).
-9. **B + C (M2) — THE SOLE REMAINING FRONT:** the authoring/terminal layer that makes new/modified parts
-   netlist- and DRC-correct. It has two halves:
-   - **(B) the pure-DOM writers** to port from the recovered `obsolete/partseditorview.cpp` cluster (git
-     `bbb9f60d^`): `addConnectorsIfNeeded` / `addRectToSvg` / `addNewTerminalPoints` / `updateTerminalPoints` /
-     `addDefaultLayerIfNotInSvg` — all inject/maintain `<connector>` fzp entries and the `<g id="connectors">`
-     terminal-point primitives in the **QDomDocument** (no `ModelPart`), so they port onto the current DOM
-     spine unchanged. These are low-risk and golden-testable headlessly (DOM-in/DOM-out) and should land FIRST.
-   - **(C) the native terminal-drag handle** on the self-paint surface — a selectable/draggable grip per view,
-     bound to a terminal id, whose drag position (not a `ConnectorItem` overlay) feeds (B)'s writers. This is
-     the one genuinely NOVEL interaction (the old input came from the deleted `ConnectorItem` overlay); it is
-     the risky bit and must be verified against the REAL app (does a part authored here connect + route in a
-     sketch, does DRC see its terminals), not just in unit tests.
-     Land order: **B (writers + goldens) → C (handle) → wire newPart()/import to mint real terminals → A's
-     from-blank + D's terminal-awareness follow automatically.** Once C is in, A and D need no further work —
-     they already produce loadable parts; they just get netlist-correct terminals instead of template pins.
-   Related pre-existing gap to fix during B: `PEMainWindow::saveAs()` reads the svg name + writes back a **child**
-   `<moduleID>` element, but the canonical id is the `moduleId` **attribute** on `<module>` (every shipped part +
-   `palettemodel.cpp` use the attribute) — align saveAs to the attribute as part of the B slice.
+9. **B + C (M2) (DONE — writers + drag handle + shell wiring; REAL-app verification pending):** the
+   authoring/terminal layer that makes new/modified parts netlist- and DRC-correct. Two halves:
+   - **(B) DONE — pure-DOM terminal writer.** New window-free unit `src/partseditor/peterminal.{h,cpp}`
+     (`PETerminal::setTerminalRect` / `terminalCenter` / `terminalIdForConnector`): upserts the tiny
+     `<rect id="connectorNterminal">` locator into the view's declared layer group (located by id exactly as
+     the old `addRectToSvgAux`), repositions in place (never stacks a duplicate), and **refuses an unknown
+     layer** rather than misfiling onto the `<svg>` root. Golden-tested in `test_pesvgeditor`
+     (`terminal_setReadBackCenter`, `terminal_repositionUpdatesInPlaceNoDuplicate`,
+     `terminal_unknownLayerIsRefused`). The FZP `<connector>`/`<p>` side was ALREADY live
+     (`PEMainWindow::connectorCountChanged` clones `<connector>` elements + stamps `svgId="connectorNpin"`),
+     so it was not re-ported; the netlist contract (`terminalId="connectorNterminal"`) was already declared by
+     the shipped template (e.g. `resistor.fzp` schematic `<p ... terminalId="connector0terminal"/>`).
+   - **(C) DONE — native terminal-drag handle on the self-paint surface.** `PESvgEditor` gained
+     `setConnectors(ids)` + `setTerminalEditing(bool)` + public `terminalHandlePos(cid,&pos)`; in Terminal Mode
+     it draws a red handle per connector (seeded from the stored terminal, else the `connectorNpin` pad centre),
+     and `handlePress/Move/Release` drag it — committing through `PETerminal::setTerminalRect` and a new
+     `UndoEntry::Kind::Terminal` (undo/redo rewrite the `connectorNterminal` rect exactly). Handle is scene
+     chrome re-asserted from `updateSelectionVisual` and its freed pointers dropped in `rebuildScene`.
+     Golden: `terminal_handleSeedsFromPadThenReadsStored`. Shell wiring: `PEMainWindow::loadViewDocument`
+     seeds each view editor via `connectorIdsForView(viewID)` (the connector ids whose `<p>` declares a layer
+     this view owns), and **View ▸ Show Terminal Handles** toggles every editor at once.
+   - **PENDING (manual, per the guardrail):** verify against the REAL app — a part authored here connects +
+     routes in a sketch and DRC sees its terminals. Unit + render goldens prove the round-trip and the netlist
+     geometry contract; the end-to-end sketch/route/DRC check is the remaining confidence step for C.
+   **Fixed during B:** `PEMainWindow::saveAs()` read the svg name from + wrote back a **child** `<moduleID>`
+   element that **no shipped part carries** (verified: 0 of 1794 core `.fzp` use it; `textutils.cpp`,
+   `fzpinfo.cpp`, `palettemodel.cpp`, `modelpartshared.cpp` all read the `moduleId` **attribute**). It now reads
+   + stamps the `moduleId` attribute (legacy child kept in sync if present), and `makeSvgFileName` takes the id
+   string. `PEFzpUtil::buildNewPartFzp` was simplified to renew only the attribute (the dead child write removed).
 10. **H (M7):** fix-unavailable-fonts on open.
 
 Do R5c → F → G → D → A → E first (DONE — all low-risk reuse/ports), then **B+C as the single remaining front**.

@@ -16,6 +16,7 @@ SOURCES += main.cpp \
            $$PWD/../../src/partseditor/pepath.cpp \
            $$PWD/../../src/partseditor/peunits.cpp \
            $$PWD/../../src/partseditor/pealign.cpp \
+           $$PWD/../../src/partseditor/peterminal.cpp \
            $$PWD/../../src/partseditor/peviewlayermap.cpp \
            $$PWD/../../src/viewlayer.cpp \
            $$PWD/../../src/svg/svgpathlexer.cpp \
@@ -36,6 +37,7 @@ HEADERS += $$PWD/../../src/partseditor/pesvgeditor.h \
            $$PWD/../../src/partseditor/pepath.h \
            $$PWD/../../src/partseditor/peunits.h \
            $$PWD/../../src/partseditor/pealign.h \
+           $$PWD/../../src/partseditor/peterminal.h \
            $$PWD/../../src/svg/svgpathlexer.h \
            $$PWD/../../src/svg/svgpathgrammar_p.h \
            $$PWD/../../src/svg/svgpathparser.h \

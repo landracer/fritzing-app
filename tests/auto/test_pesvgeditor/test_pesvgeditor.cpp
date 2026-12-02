@@ -58,6 +58,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "pesvgeditor.h"
 #include "pepath.h"
 #include "pefzputil.h"
+#include "peterminal.h"
 #include "utils/textutils.h"
 
 // A minimal but faithful PCB svg: an outer copper0 group nesting a copper1 group (the hazard the
@@ -77,6 +78,18 @@ static const char * kSynthPcb =
 static QDomElement byId(const QDomDocument & doc, const QString & id)
 {
 	return PEPrimGeom::findById(doc.documentElement(), id);
+}
+
+// Count every element in the tree carrying a given id -- used to prove a terminal re-write MOVES the single
+// rect rather than stacking a duplicate (a connector has exactly one terminal per view).
+static int countById(const QDomElement & parent, const QString & id)
+{
+	int n = 0;
+	for (QDomElement e = parent.firstChildElement(); !e.isNull(); e = e.nextSiblingElement()) {
+		if (e.attribute("id") == id) ++n;
+		if (e.hasChildNodes()) n += countById(e, id);
+	}
+	return n;
 }
 
 class TestPESvgEditor : public QObject
@@ -210,6 +223,17 @@ private slots:
 
 	// A: the pure fzp transform behind File > New Part. Window-free (PEFzpUtil), so it golden-tests here.
 	void newPartFzp_renewsIdentityKeepsLayers();
+
+	// B: the pure svg terminal-rect writer (PETerminal). Golden-tests the netlist geometry contract that a
+	// draggable terminal handle (C) drives -- rect lands on the right layer group, repositioning is in place
+	// (never duplicates), and an unknown layer is refused rather than misfiled onto the svg root.
+	void terminal_setReadBackCenter();
+	void terminal_repositionUpdatesInPlaceNoDuplicate();
+	void terminal_unknownLayerIsRefused();
+
+	// C: a terminal handle is seeded from the connector's svg pad when no terminal exists yet, and after a
+	// re-anchor the handle reports the new stored centre (the round trip the drag UI drives).
+	void terminal_handleSeedsFromPadThenReadsStored();
 };
 
 void TestPESvgEditor::colourise_recognisesPcbLayers()
@@ -2550,6 +2574,95 @@ void TestPESvgEditor::newPartFzp_renewsIdentityKeepsLayers()
 	// share one node tree, so a naive "QDomDocument out = tmpl;" inside the transform mutated the caller's
 	// template in place (this exact assertion caught that). buildNewPartFzp must deep-clone to stay pure.
 	QCOMPARE(tmpl.documentElement().attribute("moduleId"), QString("TemplateModuleID"));
+}
+
+// B: writing a connector terminal rect -- the geometry half of a netlist-correct part. The rect must land
+// INSIDE the named layer group (so the self-paint planner plans it and availableLayers() can resolve it), and
+// reading it back must return the point that was written (the tiny locator box is centred on it).
+void TestPESvgEditor::terminal_setReadBackCenter()
+{
+	QDomDocument doc;
+	QVERIFY(doc.setContent(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+		"<g id='schematic'><rect id='connector0pin' x='1' y='1' width='2' height='2'/></g>"
+		"</svg>"));
+
+	QVERIFY(PETerminal::setTerminalRect(doc, QStringLiteral("schematic"),
+	                                    QStringLiteral("connector0terminal"), QPointF(4.5, 3.25)));
+
+	QVERIFY2(!byId(doc, QStringLiteral("connector0terminal")).isNull(),
+	         "terminal rect was not written inside the layer tree");
+	// It lives under the schematic group, not the <svg> root.
+	QDomElement layer = doc.documentElement().firstChildElement(QStringLiteral("g"));
+	QCOMPARE(layer.attribute("id"), QString("schematic"));
+	QCOMPARE(countById(layer, QStringLiteral("connector0terminal")), 1);
+
+	QPointF back;
+	QVERIFY(PETerminal::terminalCenter(doc, QStringLiteral("connector0terminal"), &back));
+	QCOMPARE(back, QPointF(4.5, 3.25));
+}
+
+// B: re-writing the same connector's terminal must MOVE the one rect, never stack a second one -- a connector
+// has exactly one terminal per view, so a duplicate would both corrupt the geometry and confuse id lookup.
+void TestPESvgEditor::terminal_repositionUpdatesInPlaceNoDuplicate()
+{
+	QDomDocument doc;
+	QVERIFY(doc.setContent(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+		"<g id='schematic'/></svg>"));
+
+	QVERIFY(PETerminal::setTerminalRect(doc, QStringLiteral("schematic"),
+	                                    QStringLiteral("connector1terminal"), QPointF(2, 2)));
+	QVERIFY(PETerminal::setTerminalRect(doc, QStringLiteral("schematic"),
+	                                    QStringLiteral("connector1terminal"), QPointF(7, 8)));
+
+	QCOMPARE(countById(doc.documentElement(), QStringLiteral("connector1terminal")), 1);
+
+	QPointF back;
+	QVERIFY(PETerminal::terminalCenter(doc, QStringLiteral("connector1terminal"), &back));
+	QCOMPARE(back, QPointF(7, 8));
+}
+
+// B: an unknown layer group is refused -- the writer must NOT silently append a terminal onto the <svg> root
+// (that would create a selectable stray on the wrong layer). Proves the guard, not just the happy path.
+void TestPESvgEditor::terminal_unknownLayerIsRefused()
+{
+	QDomDocument doc;
+	QVERIFY(doc.setContent(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+		"<g id='silkscreen'/></svg>"));
+
+	QVERIFY2(!PETerminal::setTerminalRect(doc, QStringLiteral("schematic"),
+	                                      QStringLiteral("connector0terminal"), QPointF(1, 1)),
+	         "a terminal for an absent layer group was silently accepted");
+
+	QVERIFY2(doc.documentElement().firstChildElement(QStringLiteral("rect")).isNull(),
+	         "a refused terminal still left a <rect> appended at the svg root");
+}
+
+// C: the handle the drag UI drives. With no terminal written yet it must seed from the connector's svg pad
+// centre (so it appears on the pad, not at 0,0); once a terminal exists it must read the stored centre. This
+// is the exact contract handlePress/handleMove/handleRelease use to anchor a connector.
+void TestPESvgEditor::terminal_handleSeedsFromPadThenReadsStored()
+{
+	PESvgEditor ed;
+	QDomDocument doc;
+	QVERIFY(doc.setContent(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+		"<g id='schematic'>"
+		"<rect id='connector0pin' x='3' y='4' width='4' height='2'/>"
+		"</g></svg>"));
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+
+	QPointF pos;
+	QVERIFY2(ed.terminalHandlePos(QStringLiteral("connector0"), &pos),
+	         "handle did not seed from the connector's svg pad");
+	QCOMPARE(pos, QPointF(5, 5));   // centre of the pin rect (3+4/2, 4+2/2)
+
+	// A connector with neither a terminal nor a pad has no place to draw a handle.
+	QVERIFY2(!ed.terminalHandlePos(QStringLiteral("connector9"), &pos),
+	         "a connector with no pad/terminal must not report a handle");
 }
 
 QTEST_MAIN(TestPESvgEditor)

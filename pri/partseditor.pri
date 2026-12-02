@@ -60,6 +60,7 @@ HEADERS += \
     src/partseditor/pecommands.h \
     src/partseditor/peviewwriter.h \
     src/partseditor/pefzputil.h \
+    src/partseditor/peterminal.h \
     src/partseditor/peconnectorsview.h \
     src/partseditor/peutils.h \
     src/partseditor/kicadmoduledialog.h \
@@ -106,6 +107,7 @@ SOURCES += \
     src/partseditor/pecommands.cpp \
     src/partseditor/peviewwriter.cpp \
     src/partseditor/pefzputil.cpp \
+    src/partseditor/peterminal.cpp \
     src/partseditor/peconnectorsview.cpp \
     src/partseditor/peutils.cpp \
     src/partseditor/kicadmoduledialog.cpp \
