@@ -151,6 +151,8 @@ private slots:
 	void editor_realIconTabRenders();
 	void selfPaint_readsColorFromStyleAttribute();
 	void strokeWidth_setReadBackAndUndo();
+	void numericBox_moveResizeAndUndo();
+	void numericBox_textMovesOnly();
 	void textEdit_contentSizeFaceRoundTripAndUndo();
 	void textEdit_noOpDoesNotPushUndo();
 	void uniquePartFile_decollides();
@@ -654,9 +656,84 @@ void TestPESvgEditor::strokeWidth_setReadBackAndUndo()
 	QCOMPARE(ed.selectedStrokeWidth(), 7.0);        // redo re-applied
 }
 
+void TestPESvgEditor::numericBox_moveResizeAndUndo()
+{
+	// Measurement M1: typing an exact box moves AND resizes the selection, and both steps undo/redo exactly.
+	// This is the write path behind the X/Y/W/H fields -- routed through moveBy + resizeTo so it behaves
+	// identically to a drag. A rect is box-resizable, so both position and size are honoured.
+	PESvgEditor ed;
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<rect id='r' x='10' y='10' width='20' height='20' fill='none' stroke='#000'/>"
+		"</svg>")));
+	ed.setDocument(d, "t");
+	ed.handlePress(QPointF(15, 15));                 // select the rect (10..30)
+	QCOMPARE(boxOf(ed, "r"), QRectF(10, 10, 20, 20));
+	QVERIFY(ed.selectionResizable());
+
+	QRectF sigRes;
+	QObject::connect(&ed, &PESvgEditor::selectionResized, [&sigRes] { sigRes = QRectF(1, 1, 1, 1); });
+
+	// Move-only: reposition without touching the size (resize==false).
+	QVERIFY(ed.setSelectedBox(QRectF(40, 50, 20, 20), false));
+	QCOMPARE(boxOf(ed, "r"), QRectF(40, 50, 20, 20));
+	QVERIFY(!sigRes.isNull());                       // the live re-seed signal fired
+	sigRes = QRectF();
+
+	// Size change (resize==true), from wherever it now sits.
+	QVERIFY(ed.setSelectedBox(QRectF(40, 50, 30, 25), true));
+	QCOMPARE(boxOf(ed, "r"), QRectF(40, 50, 30, 25));
+
+	// Undo the resize (last entry) then the move -- two separate steps, each exact.
+	ed.undo();
+	QCOMPARE(boxOf(ed, "r"), QRectF(40, 50, 20, 20));
+	ed.undo();
+	QCOMPARE(boxOf(ed, "r"), QRectF(10, 10, 20, 20));
+	ed.redo();
+	QCOMPARE(boxOf(ed, "r"), QRectF(40, 50, 20, 20));
+	ed.redo();
+	QCOMPARE(boxOf(ed, "r"), QRectF(40, 50, 30, 25));
+}
+
+void TestPESvgEditor::numericBox_textMovesOnly()
+{
+	// A <text> has an honest box (localBounds = its font-metric box) so X/Y move it precisely -- the exact
+	// "shapes AND text need an editable x/y" the roadmap demands. But text is NOT box-resizable, so a size
+	// request must be IGNORED (never distort the label); selectionResizable() reports that to the shell so
+	// the W/H fields grey out. This pins both halves.
+	PESvgEditor ed;
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<g id='schematic'><text id='lbl' x='10' y='20' font-size='8'>Hello</text></g>"
+		"</svg>")));
+	ed.setDocument(d, "t");
+	// Select the text via its glyph box (baseline y=20, so the box sits just above it).
+	const QRectF start = boxOf(ed, "lbl");
+	QVERIFY(!start.isNull());
+	ed.handlePress(QPointF(start.center().x(), start.center().y()));
+	QCOMPARE(ed.selectedId(), QStringLiteral("lbl"));
+	QVERIFY(!ed.selectionResizable());               // text is move-only
+
+	QRectF want(30, 40, start.width(), start.height());
+	QVERIFY(ed.setSelectedBox(want, true));          // resize==true, but text ignores the size
+	const QRectF moved = boxOf(ed, "lbl");
+	// Position honoured: moveBy advances x/y by (30 - start.x()), so the parsed attrs carry a double that is
+	// within a hair of 30/40 but not bit-exact -- assert to a tolerance, not bit-equality (a golden that only
+	// passes when a float round-trip happens to be exact hides the very arithmetic it is meant to pin).
+	QVERIFY2(qAbs(moved.x() - 30.0) < 1e-4 && qAbs(moved.y() - 40.0) < 1e-4,
+	         qPrintable(QStringLiteral("text not moved to (30,40): got (%1,%2)").arg(moved.x()).arg(moved.y())));
+	// Size preserved: text is not box-resizable, so it keeps its OWN font-metric box (== the authored
+	// `start`), never a value routed through the (rejected) resize request.
+	QCOMPARE(moved.width(), start.width());          // size preserved (not distorted)
+	QCOMPARE(moved.height(), start.height());
+
+	ed.undo();                                       // undo the move restores the original spot
+	QVERIFY2(qAbs(boxOf(ed, "lbl").x() - start.x()) < 1e-4 && qAbs(boxOf(ed, "lbl").y() - start.y()) < 1e-4,
+	         "undo did not restore the text's authored position");
+}
+
 void TestPESvgEditor::textEdit_contentSizeFaceRoundTripAndUndo()
 {
-	// The "add text but can't change it" deal-breaker, pinned: a selected <text> must be fully editable --
 	// content, font size and font family all round-trip and undo/redo exactly. Content lives in the child
 	// text node (not an attribute), so the text-Property replay (remove children + recreate node) is the
 	// part under test; a broken replay would silently lose the label on the next undo step.

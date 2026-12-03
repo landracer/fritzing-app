@@ -209,6 +209,15 @@ protected:
 	void initTextControls();
 	void updateTextControls(const QString & selId);
 	void applyTextFontToAll();
+	// Measurement M1: numeric geometry entry. A status-bar group of four unit-aware X/Y/W/H fields that show
+	// the CURRENT tab's selection and, on edit, move/resize it precisely through PESvgEditor::setSelectedBox.
+	// Built once (idempotent); seeded + enabled from the selection (X/Y always when something is selected;
+	// W/H only for a box-resizable kind), and re-seeded live as a drag or another field commits.
+	void initPositionControls();
+	void updatePositionControls();
+	// Re-seed every editor's numeric position fields (live re-read of selectedBox) after a commit, and
+	// re-format them for the current unit -- called from each editor's selectionResized()/unitsChanged().
+	void wireEditorPosition(PESvgEditor * editor);
 	QAction * m_deleteAct = nullptr;
 	QMenu * m_moveToLayerMenu = nullptr;    // R5c: repopulated per active view on aboutToShow; greyed when nothing selected
 	QAction * m_duplicateAct = nullptr;     // G: Edit ▸ Duplicate, enabled iff a graphic is selected
@@ -216,6 +225,10 @@ protected:
 	QAction * m_redoAct = nullptr;
 	QLabel * m_strokeLabel = nullptr;
 	QDoubleSpinBox * m_strokeSpin = nullptr;
+	// Measurement M1: the numeric geometry group (X / Y / W / H). Shown when something is selected; W/H
+	// enabled only for a box-resizable kind. Values are shown in the current readout unit.
+	QWidget * m_posGroup = nullptr;
+	QDoubleSpinBox * m_posSpin[4] = { nullptr, nullptr, nullptr, nullptr };  // 0=X 1=Y 2=W 3=H
 	// Text/label editing chrome (shown only for a <text> selection). Content, size, and face -- so a
 	// placed label is fully editable, not a fixed "text" placeholder.
 	QWidget * m_textGroup = nullptr;

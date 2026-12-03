@@ -232,18 +232,39 @@ palette click in the running app.
 
 - ✅ Resize resizes (all supported kinds), live preview, undoable.
 - ✅ Units px/in/mm/mil readout for selection + cursor; unit switchable + pinned in tests (R2).
-- Drag-in alignment guides + snap (edge/center, optional grid), golden-tested.
+- ✅ **Numeric X/Y/W/H entry (M1).** Four unit-aware fields (app status bar + standalone tool) seed from the
+  selection and WRITE it live and undoably through the one new editor call `setSelectedBox(box, resize)` --
+  composed from the proven `moveBy`+`resizeTo` so a typed value behaves exactly like a drag and replays on
+  undo. Works for **every editable kind including `<text>`** (a typed X/Y repositions a label precisely --
+  the "shapes and text need an editable x/y" gap), W/H grey out for a move-only kind (circle/text/path) so
+  the panel never offers a size it would distort. Live re-seed via `selectionResized()`. Goldens:
+  `numericBox_moveResizeAndUndo`, `numericBox_textMovesOnly`. This is the real fix for R2 being "mostly
+  blind" -- R2 could only *read* a number, never *set* one.
+- Alignment guides + grid snap (edge/center), golden-tested (R3) -- **but no on-canvas ruler yet, and no live
+  on-canvas dimension labels** (see M2/M3 below; the readout is status-bar-only, so measurement is still
+  partly blind to where you are on the canvas).
 - Zoom via wheel (at cursor) + slider; chrome stays zoom-independent.
 - Toolbox creates rect/circle/ellipse/line/path/text into the DOM (undoable) and inserts existing part graphics.
 - Metadata tab populated; Icon renders; Schematic renders (for parts that have one).
 - Full suite green from a fresh dir; no double-paint; raw colours preserved; each slice committed separately.
 
+### Measurement roadmap (the "make it actually usable" follow-on, after M1)
+- ✅ **M1 — numeric X/Y/W/H entry** (above). The write path the whole measurement UX needed.
+- ⬜ **M2 — live on-canvas dimension labels.** The selection marquee should print its W/H (and origin) right
+  on the canvas in the current unit, updating during a move/resize -- measure by eye without hunting the
+  status bar. Build on the existing marquee + `selectionResized()`; chrome stays zoom-independent.
+- ⬜ **M3 — on-canvas rulers with an origin.** Top/left ruler strips with ticks + labels that follow zoom and
+  the current unit, plus an origin marker at the svg (0,0). Reuses `PEUnits` for tick spacing/labels and the
+  view's `m_zoom` for scale; draw in `PESvgEditorView` so it never bakes into the raw SVG.
+
 ## 4. Order of attack (suggested)
 
-R1, R2, R3 (alignment guides + grid snap) and R6 (blank Metadata / blank-launch default) are done.
-Remaining: R4 (zoom) → R5 (toolbox, the biggest). R4 is the next quick win that makes manual QA of the rest easier. Everything is
-on `feature/vector-editor`; commit each remaining slice as you go (Conventional Commits, `feat(partseditor):`/
-`fix(partseditor):`/`test(partseditor):`).
+R1, R2, R3 (alignment guides + grid snap), R6 (blank Metadata / blank-launch default) and **M1 (numeric
+X/Y/W/H entry)** are done. Remaining measurement UX: **M2 (on-canvas dimension labels) → M3 (rulers)** --
+the two that turn "numbers exist" into "you can measure on the canvas." Then R5 (toolbox) for creation.
+Everything is on `feature/vector-editor`; commit each remaining slice as you go (Conventional Commits,
+`feat(partseditor):` / `fix(partseditor):` / `test(partseditor):`).
+
 
 ## 5. Gotchas / hazards to not repeat
 

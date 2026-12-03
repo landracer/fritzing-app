@@ -159,9 +159,11 @@ void PEMainWindow::init(ReferenceModel * referenceModel, bool)
 	initUnitsReadout();
 	initSnapControls();
 	initTextControls();
+	initPositionControls();
 	initPeMenu();
 	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
 		wireEditorUnits(editorFor(viewID));
+		wireEditorPosition(editorFor(viewID));
 	}
 
 	m_undoView = new QUndoView();
@@ -603,6 +605,97 @@ void PEMainWindow::updateTextControls(const QString & selId)
 	}
 }
 
+// ---- Measurement M1: numeric X / Y / W / H entry ---------------------------------
+//
+// The roadmap's "shapes and text need an editable x/y, some way" -- until now the ONLY numeric view of a
+// selection was a read-only status string, so positioning was drag-only ("mostly blind"). This adds four
+// unit-aware spin fields that both SHOW the current selection and WRITE it: type a value and the shape
+// moves/resizes precisely on the canvas, in px/in/mm/mil, undoably. W/H grey out for a move-only kind
+// (circle/text/path) because the canvas has no honest per-axis box resize for them -- so the panel never
+// offers a width it would silently distort.
+void PEMainWindow::initPositionControls()
+{
+	if (m_posGroup != nullptr) return;          // idempotent
+	if (m_statusBar == nullptr) return;
+
+	m_posGroup = new QWidget(this);
+	QHBoxLayout * lay = new QHBoxLayout(m_posGroup);
+	lay->setContentsMargins(0, 0, 0, 0);
+	lay->setSpacing(3);
+
+	// 0=X 1=Y 2=W 3=H. Negative is legal for X/Y (geometry lives left/above the svg origin); size fields are
+	// clamped >= 0 by their range. Wide enough to not scroll on a mm value with 3 decimals.
+	static const char * const kLabels[4] = { "X", "Y", "W", "H" };
+	for (int i = 0; i < 4; ++i) {
+		QDoubleSpinBox * sp = new QDoubleSpinBox(m_posGroup);
+		sp->setObjectName(QString::fromLatin1("PEPosField%1").arg(QLatin1String(kLabels[i])));
+		sp->setRange(i < 2 ? -100000.0 : 0.0, 100000.0);
+		sp->setDecimals(3);
+		sp->setButtonSymbols(QAbstractSpinBox::NoButtons);
+		sp->setFixedWidth(78);
+		sp->setPrefix(QString::fromLatin1("%1:").arg(QLatin1String(kLabels[i])));
+		sp->setToolTip(tr("%1 of the selection, in the current unit").arg(QLatin1String(kLabels[i])));
+		lay->addWidget(sp);
+		m_posSpin[i] = sp;
+
+		QDoubleSpinBox * captured = sp;
+		const int axis = i;
+		connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this, captured, axis](double v) {
+			PESvgEditor * e = editorFor(m_currentViewId);
+			if (e == nullptr || e->selectedId().isEmpty()) return;
+			// Convert the shown value from the readout unit into svg user units, and fold it into the
+			// selection's current box so only THIS field's component changes (a Y edit must not disturb X).
+			const double px = PEUnits::unitsToPx(v, m_readoutUnits);
+			QRectF cur = e->selectedBox();
+			if (cur.isNull()) return;
+			switch (axis) {
+				case 0: cur.moveTopLeft(QPointF(px, cur.top())); break;
+				case 1: cur.moveTopLeft(QPointF(cur.left(), px)); break;
+				case 2: cur.setWidth(px); break;
+				case 3: cur.setHeight(px); break;
+			}
+			e->setSelectedBox(cur, axis >= 2);
+		});
+	}
+
+	m_posGroup->setVisible(false);              // revealed only when a graphic is selected
+	m_statusBar->addPermanentWidget(m_posGroup);
+}
+
+void PEMainWindow::updatePositionControls()
+{
+	if (m_posGroup == nullptr) return;
+	PESvgEditor * e = editorFor(m_currentViewId);
+	const bool has = e != nullptr && !e->selectedId().isEmpty();
+	m_posGroup->setVisible(has);
+	if (!has) return;
+
+	const QRectF b = e->selectedBox();
+	if (b.isNull()) { m_posGroup->setVisible(false); return; }
+	const bool resizable = e->selectionResizable();
+
+	// Seed without firing valueChanged (which would push a redundant undo step for a value we just wrote).
+	const QSignalBlocker bl(m_posSpin[0]), bl2(m_posSpin[1]), bl3(m_posSpin[2]), bl4(m_posSpin[3]);
+	m_posSpin[0]->setValue(PEUnits::pxToUnits(b.x(), m_readoutUnits));
+	m_posSpin[1]->setValue(PEUnits::pxToUnits(b.y(), m_readoutUnits));
+	m_posSpin[2]->setValue(PEUnits::pxToUnits(b.width(), m_readoutUnits));
+	m_posSpin[3]->setValue(PEUnits::pxToUnits(b.height(), m_readoutUnits));
+	// Position is always editable; size only for a kind the canvas can box-resize.
+	m_posSpin[0]->setEnabled(true);
+	m_posSpin[1]->setEnabled(true);
+	m_posSpin[2]->setEnabled(resizable);
+	m_posSpin[3]->setEnabled(resizable);
+}
+
+// Live re-seed after the selection's box changes (drag commit / grip resize / a numeric write from the
+// editor side) and a unit change, so the fields never go stale mid-edit and re-format with the unit.
+void PEMainWindow::wireEditorPosition(PESvgEditor * editor)
+{
+	if (editor == nullptr) return;
+	connect(editor, &PESvgEditor::selectionResized, this, [this] { updatePositionControls(); });
+	connect(editor, &PESvgEditor::unitsChanged, this, [this](const QString &) { updatePositionControls(); });
+}
+
 void PEMainWindow::applyTextFontToAll()
 {
 	if (m_fontFamily == nullptr) return;
@@ -802,6 +895,8 @@ void PEMainWindow::wireEditorUnits(PESvgEditor * editor) {
 		}
 		// Reveal/seed the text-label controls iff the selection is a <text> (content/size/face editable).
 		updateTextControls(id);
+		// Reveal + seed the numeric X/Y/W/H fields for the new selection (M1).
+		updatePositionControls();
 	});
 	// The editor keeps its own undo history; every push/undo/redo re-emits this, so the Edit-menu items
 	// track the active editor's real state instead of the (unused) MainWindow undo stack.
@@ -902,6 +997,8 @@ void PEMainWindow::applyUnitsToAll(const QString & unit) {
 	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
 		if (PESvgEditor * editor = editorFor(viewID)) editor->setUnits(unit);
 	}
+	// M1: the numeric fields are shown in the readout unit, so a unit switch must re-format them.
+	updatePositionControls();
 }
 
 
@@ -1027,6 +1124,7 @@ void PEMainWindow::setCurrentViewId(ViewLayer::ViewID viewID) {
 				if (m_moveToLayerMenu) m_moveToLayerMenu->setEnabled(has);
 				if (m_duplicateAct) m_duplicateAct->setEnabled(has);
 				updateTextControls(has ? e->selectedId() : QString());
+				updatePositionControls();
 			}
 			return;
 		}

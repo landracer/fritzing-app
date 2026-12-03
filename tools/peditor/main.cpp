@@ -275,6 +275,61 @@ public:
                 m_fontFamily->setCurrentFont(QFont(m_editor->selectedFontFamily()));
         });
 
+        // Measurement M1: numeric X/Y/W/H entry, mirroring the app shell so the standalone tool (and a
+        // PED_SHOT capture) exercises the identical write path (PESvgEditor::setSelectedBox).
+        m_posGroup = new QWidget(this);
+        {
+            QHBoxLayout * lay = new QHBoxLayout(m_posGroup);
+            lay->setContentsMargins(0, 0, 0, 0);
+            lay->setSpacing(3);
+            static const char * const kLabels[4] = { "X", "Y", "W", "H" };
+            for (int i = 0; i < 4; ++i) {
+                auto * sp = new QDoubleSpinBox(m_posGroup);
+                sp->setRange(i < 2 ? -100000.0 : 0.0, 100000.0);
+                sp->setDecimals(3);
+                sp->setButtonSymbols(QAbstractSpinBox::NoButtons);
+                sp->setFixedWidth(78);
+                sp->setPrefix(QString::fromLatin1("%1:").arg(QLatin1String(kLabels[i])));
+                lay->addWidget(sp);
+                m_posSpin[i] = sp;
+                const int axis = i;
+                connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this, axis](double v) {
+                    if (m_editor->selectedId().isEmpty()) return;
+                    const double px = PEUnits::unitsToPx(v, m_editor->units());
+                    QRectF cur = m_editor->selectedBox();
+                    if (cur.isNull()) return;
+                    switch (axis) {
+                        case 0: cur.moveTopLeft(QPointF(px, cur.top())); break;
+                        case 1: cur.moveTopLeft(QPointF(cur.left(), px)); break;
+                        case 2: cur.setWidth(px); break;
+                        case 3: cur.setHeight(px); break;
+                    }
+                    m_editor->setSelectedBox(cur, axis >= 2);
+                });
+            }
+            m_posGroup->setVisible(false);
+            statusBar()->addPermanentWidget(m_posGroup);
+        }
+        auto seedPosFields = [this] {
+            if (m_editor->selectedId().isEmpty()) { m_posGroup->setVisible(false); return; }
+            const QRectF b = m_editor->selectedBox();
+            if (b.isNull()) { m_posGroup->setVisible(false); return; }
+            const bool resizable = m_editor->selectionResizable();
+            const QString unit = m_editor->units();
+            const QSignalBlocker b0(m_posSpin[0]), b1(m_posSpin[1]), b2(m_posSpin[2]), b3(m_posSpin[3]);
+            m_posSpin[0]->setValue(PEUnits::pxToUnits(b.x(), unit));
+            m_posSpin[1]->setValue(PEUnits::pxToUnits(b.y(), unit));
+            m_posSpin[2]->setValue(PEUnits::pxToUnits(b.width(), unit));
+            m_posSpin[3]->setValue(PEUnits::pxToUnits(b.height(), unit));
+            m_posSpin[2]->setEnabled(resizable);
+            m_posSpin[3]->setEnabled(resizable);
+            m_posGroup->setVisible(true);
+        };
+        connect(m_editor, &PESvgEditor::selectionResized, this, seedPosFields);
+        connect(m_editor, &PESvgEditor::unitsChanged, this, [seedPosFields](const QString &) { seedPosFields(); });
+        // elementSelected is connected above (text group); reseed the position fields off the same signal.
+        connect(m_editor, &PESvgEditor::elementSelected, this, [seedPosFields](const QString &) { seedPosFields(); });
+
         m_partsRoot  = defaultPartsRoot();
         m_svgDirRoot = m_partsRoot + "/svg/core";
         m_fzpDir     = m_partsRoot.isEmpty() ? QDir::homePath() : m_partsRoot + "/core";
@@ -474,6 +529,9 @@ private:
     QLineEdit * m_textContent = nullptr;
     QDoubleSpinBox * m_fontSizeSpin = nullptr;
     QFontComboBox * m_fontFamily = nullptr;
+    // Measurement M1: numeric X/Y/W/H entry (mirrors the app shell; 0=X 1=Y 2=W 3=H).
+    QWidget * m_posGroup = nullptr;
+    QDoubleSpinBox * m_posSpin[4] = { nullptr, nullptr, nullptr, nullptr };
     PESvgPartLoader::View m_activeView = PESvgPartLoader::PcbView;
 };
 

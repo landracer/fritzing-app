@@ -573,6 +573,71 @@ QRectF PESvgEditor::selectionRect() const
 	return PEPrimGeom::localBounds(selectedElement());
 }
 
+// M1: the kind gate for the numeric W/H fields. Mirrors the resize-grip rule exactly -- the shell must not
+// offer a box width the canvas cannot resize, so a circle/text/path report "not resizable" and their W/H
+// fields grey out (they still move via X/Y).
+bool PESvgEditor::selectionResizable() const
+{
+	if (m_selectedId.isEmpty()) return false;
+	const QDomElement el = selectedElement();
+	return !el.isNull() && PEPrimGeom::isResizable(el);
+}
+
+// M1: position (and optionally size) the selected element to an exact box. Composed entirely from the two
+// proven primitives the drag paths already use -- moveBy for the translate, resizeTo for the size -- so a
+// typed value goes through the SAME code a grip drag does, and a Move/Resize UndoEntry replays it identically
+// on undo. It is deliberately NOT a raw attribute write: the whole point of the raw-source-of-truth editor is
+// that the DOM stays the single model, and routing through moveBy/resizeTo keeps every kind's coordinate
+// convention correct (line endpoints, circle cx/cy, polygon point list, path d, text x/y) for free.
+bool PESvgEditor::setSelectedBox(const QRectF & box, bool resize)
+{
+	if (m_selectedId.isEmpty()) return false;
+	const QDomElement live = selectedElement();
+	if (live.isNull()) return false;
+	if (!box.isValid()) return false;              // a negative/NaN size is never an honest edit
+
+	QDomElement writable = PEPrimGeom::findById(m_doc.documentElement(), m_selectedId);
+	if (writable.isNull()) return false;
+
+	const QRectF cur = PEPrimGeom::localBounds(writable);
+	if (cur.isNull()) return false;
+
+	bool changed = false;
+
+	// 1) Position. Move by the difference of the desired and current top-left. A zero delta is not an edit,
+	//    so a size-only change (or a no-op retype) pushes no Move entry.
+	const QPointF delta = box.topLeft() - cur.topLeft();
+	if (qAbs(delta.x()) > 1e-9 || qAbs(delta.y()) > 1e-9) {
+		if (PEPrimGeom::moveBy(writable, delta)) {
+			UndoEntry e; e.kind = UndoEntry::Kind::Move; e.id = m_selectedId; e.delta = delta;
+			pushUndo(e);
+			changed = true;
+		}
+	}
+
+	// 2) Size. Only for a box-resizable kind, and only when the requested size actually differs. A move-only
+	//    kind (circle/text/path) is intentionally NOT distorted -- it just keeps its authored size at the new
+	//    position, which is why the shell greys W/H for those. Re-read the box after the move so resizeTo's
+	//    `from` is the moved geometry.
+	if (resize) {
+		const QRectF after = PEPrimGeom::localBounds(writable);
+		const bool sizeDiffers = !qFuzzyCompare(after.width(), box.width())
+		                      || !qFuzzyCompare(after.height(), box.height());
+		if (sizeDiffers && PEPrimGeom::isResizable(writable)) {
+			if (PEPrimGeom::resizeTo(writable, after, box)) {
+				UndoEntry e; e.kind = UndoEntry::Kind::Resize; e.id = m_selectedId; e.from = after; e.to = box;
+				pushUndo(e);
+				changed = true;
+			}
+		}
+	}
+
+	if (!changed) return false;                    // no-op: nothing written, no rebuild, no dirty
+	rebuildScene();
+	emit selectionResized();
+	return true;
+}
+
 // The 8 resize handles over the selection's absolute bounds, each a small square centred on a corner or
 // edge midpoint. Size is zoom-independent (a constant on-screen pixel size divided by the view scale), so a
 // grip is as grabbable zoomed out as zoomed in. Corner masks combine two edges (e.g. GripTop|GripLeft).
@@ -1917,6 +1982,7 @@ void PESvgEditor::handleRelease(const QPointF & scenePos)
 			UndoEntry e; e.kind = UndoEntry::Kind::Resize; e.id = id; e.from = m_resizeOrigin; e.to = to;
 			pushUndo(e);
 			rebuildScene();
+			emit selectionResized();
 		}
 		clearSnapState();
 		return;
@@ -1936,6 +2002,7 @@ void PESvgEditor::handleRelease(const QPointF & scenePos)
 	UndoEntry e; e.kind = UndoEntry::Kind::Move; e.id = id; e.delta = userDelta;
 	pushUndo(e);
 	rebuildScene();
+	emit selectionResized();
 	clearSnapState();          // R3: the drag is over -- a guide line must never outlive it
 }
 

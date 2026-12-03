@@ -203,6 +203,27 @@ public:
 	// The kinds the create menu offers, in display order.
 	static QStringList creatableKinds();
 
+	// ---- Measurement M1: numeric geometry entry (X / Y / W / H) ---------------------
+	// Read the selection's absolute box (svg user units) for the numeric-entry fields. Equivalent to
+	// selectionRect(); named to make the *write* pair read as a get/set. Empty rect when nothing is
+	// selected, so the shell shows disabled/blank fields rather than a fabricated position.
+	QRectF selectedBox() const { return selectionRect(); }
+	// Whether the selected kind can be box-resized (rect/ellipse/line/polyline/polygon). The shell greys
+	// the W/H fields for a move-only kind (a <circle> keeps its radius; a <text> its font), so the panel
+	// never offers a box width you cannot honour.
+	bool selectionResizable() const;
+	// Move -- and, when `resize == true` and the kind is resizable -- resize the selected element so its
+	// absolute box becomes exactly `box` (svg user units). This is the ONE entry point the numeric X/Y/W/H
+	// fields commit through, and it works for every editable kind INCLUDING <text>: the move is a plain
+	// translate (PEPrimGeom::moveBy), and text has an honest box (localBounds = its font-metric box), so a
+	// typed X/Y repositions a label precisely -- exactly the "shapes and text need an editable x/y" the
+	// roadmap asks for. A move-only kind (circle/text/path) moves but ignores a size change (it keeps its
+	// authored size), never silently distorting geometry. No-op (returns false) with no selection or a
+	// degenerate box. Fully undoable: a position change pushes a Move entry and a size change a Resize
+	// entry, both replayed by the existing undo machinery, so Ctrl+Z steps a typed value exactly like a
+	// drag. When both changed it pushes Move then Resize (Ctrl+Z undoes the size, then the position).
+	bool setSelectedBox(const QRectF & box, bool resize);
+
 	// ---- R5b: stroke width (line/pad thickness) ------------------------------------
 	// Set the selected element's stroke-width (svg user units), live and undoable (one undo entry per
 	// committed change). Returns false with no selection / a non-stroked element. `width` is clamped >= 0.
@@ -309,6 +330,10 @@ public Q_SLOTS:
 Q_SIGNALS:
 	void elementSelected(const QString & elementId);
 	void selectionInfo(const QString & text);   // "id · kind · <bounds in the current unit>" for the status bar
+	// M1: the selection's box changed position or size -- fired after a committed move/resize (a drag's
+	// commit, a grip resize, or a numeric-entry write) so a shell that hosts numeric X/Y/W/H fields re-seeds
+	// them live rather than going stale mid-edit. No payload: the shell re-reads selectedBox().
+	void selectionResized();
 	void dirtyChanged(bool dirty);
 	void undoRedoChanged();
 	void saved(const QString & path);            // emitted after a successful saveToPath
