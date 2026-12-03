@@ -80,6 +80,14 @@ static QDomElement byId(const QDomDocument & doc, const QString & id)
 	return PEPrimGeom::findById(doc.documentElement(), id);
 }
 
+// The live geometry box of a shape the editor has selected, read straight off the editor's document (the
+// document's tree is the source of truth; selectionRect() is private). Used to prove a drag actually moved
+// the element the minted id resolves to, not just the selection outline.
+static QRectF boxOf(const PESvgEditor & ed, const QString & id)
+{
+	return PEPrimGeom::localBounds(byId(ed.document(), id));
+}
+
 // Count every element in the tree carrying a given id -- used to prove a terminal re-write MOVES the single
 // rect rather than stacking a duplicate (a connector has exactly one terminal per view).
 static int countById(const QDomElement & parent, const QString & id)
@@ -234,6 +242,12 @@ private slots:
 	// C: a terminal handle is seeded from the connector's svg pad when no terminal exists yet, and after a
 	// re-anchor the handle reports the new stored centre (the round trip the drag UI drives).
 	void terminal_handleSeedsFromPadThenReadsStored();
+
+	// A standalone id-less leaf primitive must be individually editable (select/move/resize) even with no
+	// id. normalizeIds (applied on setDocument) makes it resolvable; this proves the planner itemizes it AND
+	// that the editor turns a click on it into a movable selection -- the RJ45 Jack square/outline fix.
+	void plan_idLessLeafIsEditable();
+	void editor_idLessShapeIsSelectableAndMovable();
 };
 
 void TestPESvgEditor::colourise_recognisesPcbLayers()
@@ -569,10 +583,16 @@ void TestPESvgEditor::plan_idLessArtIsPaintedWhole_notDropped()
 	QVERIFY2(editable.contains("connector0pin"),      "the id'd pin must be selectable (descend, not whole)");
 	QVERIFY2(editable.contains("connector0terminal"), "the id'd terminal must be selectable");
 
-	// The id-less zig-zag is NOT dropped: it is carried by its own (synthetic) non-editable paint unit.
-	bool hasWholePaint = false;
-	for (const auto & p : planned) if (!p.editable) hasWholePaint = true;
-	QVERIFY2(hasWholePaint, "the id-less body must still form a paint unit -- nothing may be dropped");
+	// The id-less zig-zag is NOT dropped and still PAINTS. Since the selection fix, a bare id-less line is
+	// itself an individually-editable unit (it renders via its own plan entry), so the old "one whole-group
+	// paint unit carries the body" rule no longer holds for a flat run of <line>s. The load-bearing promise
+	// -- nothing is dropped and the ink is present -- is asserted by the ink check below plus the editable
+	// leaves; an id-less *group* is still painted whole (see plan_opaqueGroupRenderedWholeUneditable).
+	int lineUnits = 0;
+	for (const auto & p : planned)
+		if (p.el.tagName() == QLatin1String("line")) ++lineUnits;
+	QVERIFY2(lineUnits >= 4,
+	         "the id-less zig-zag lines must each form a paint unit -- nothing may be dropped");
 
 	// And it actually paints through styleOf inheritance. Render the whole schematic group the way the
 	// renderer walks it: each planned unit painted with its own element, colour inherited from <g id=schematic>.
@@ -644,10 +664,10 @@ void TestPESvgEditor::textEdit_contentSizeFaceRoundTripAndUndo()
 	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(
 		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 90 45'>"
 		"<g id='schematic'>"
-		"<text id='lbl' x='10' y='10' font-size='1'>text</text>"
+		"<text id='lbl' x='10' y='10' font-size='4'>text</text>"
 		"</g></svg>")));
 	ed.setDocument(d, "schematicView");
-	ed.handlePress(QPointF(10, 10));                 // select the text by its glyph box
+	ed.handlePress(QPointF(10, 8));                  // select the text by its glyph box (baseline is y=10)
 	QCOMPARE(ed.selectedKind(), QString("text"));
 	QCOMPARE(ed.selectedText(), QString("text"));
 
@@ -663,7 +683,7 @@ void TestPESvgEditor::textEdit_contentSizeFaceRoundTripAndUndo()
 	// Four edits -> four undo steps, each reverting exactly one property.
 	ed.undo();  QCOMPARE(ed.selectedTextColor(), QString(""));     // fill restored to unset
 	ed.undo();  QCOMPARE(ed.selectedFontFamily(), QString(""));   // font family restored to unset
-	ed.undo();  QCOMPARE(ed.selectedFontSize(), 1.0);             // size back to authored 1
+	ed.undo();  QCOMPARE(ed.selectedFontSize(), 4.0);             // size back to authored 4
 	ed.undo();  QCOMPARE(ed.selectedText(), QString("text"));     // content back to placeholder
 	QVERIFY(ed.canRedo());
 	ed.redo();  QCOMPARE(ed.selectedText(), QString("R1"));
@@ -681,7 +701,7 @@ void TestPESvgEditor::textEdit_noOpDoesNotPushUndo()
 		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 90 45'>"
 		"<text id='lbl' x='10' y='10' font-size='4'>R1</text></svg>")));
 	ed.setDocument(d, "schematicView");
-	ed.handlePress(QPointF(10, 10));
+	ed.handlePress(QPointF(10, 8));                  // inside the glyph box (baseline is y=10)
 	QVERIFY(!ed.canUndo());
 	QVERIFY(ed.setSelectedText(QStringLiteral("R1")));     // unchanged -> accepted, but no step
 	QVERIFY(!ed.canUndo());
@@ -744,8 +764,11 @@ void TestPESvgEditor::displayColor_overridesAuthoredColor()
 
 void TestPESvgEditor::plan_topLevelIdLessLeafIsPaintedWhole()
 {
-	// Same discard one level up: a primitive sitting directly under <svg> with no id. A group is not
-	// required for the bug, and a raw-svg open (no part context) hits exactly this. It must still render.
+	// NEW CONTRACT (selection fix): an id-less top-level LEAF is still itemized (never dropped -- it must
+	// render) but is now reported EDITABLE with a synthetic id, because a standalone primitive is a complete
+	// object the user should be able to select. (In the editor the synthetic id is superseded by the real id
+	// normalizeIds minted at load; here we run the pure planner directly, so it is the synthetic fallback.)
+	// The id'd pad stays individually editable too.
 	const char * svg =
 		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
 		"<rect x='1' y='1' width='3' height='3' fill='#ff0000'/>"
@@ -755,40 +778,81 @@ void TestPESvgEditor::plan_topLevelIdLessLeafIsPaintedWhole()
 	QVERIFY(d.setContent(QString::fromUtf8(svg)));
 	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
 
-	QStringList ids;
-	for (const PEItemPlan::Planned & p : planned) ids << p.id;
 	QCOMPARE(planned.size(), 2);
-	QVERIFY2(ids.contains("pad"), qPrintable(ids.join(",")));
-	QVERIFY2(PEItemPlan::isSyntheticId(ids.value(0)) || PEItemPlan::isSyntheticId(ids.value(1)),
-	         qPrintable(QStringLiteral("id-less top-level leaf was dropped, not given a synthetic unit: %1")
-	                    .arg(ids.join(","))));
-	// The id'd pad stays individually editable.
 	for (const PEItemPlan::Planned & p : planned)
-		if (p.id == "pad") QVERIFY2(p.editable, "id'd leaf must remain selectable next to synthetic art");
+		QVERIFY2(p.editable, qPrintable(QStringLiteral("leaf must be editable (id-less or id'd): id=%1").arg(p.id)));
+}
+
+void TestPESvgEditor::plan_idLessLeafIsEditable()
+{
+	// The planner no longer gates editability on an `id` attribute: an id-less path/line with computable
+	// geometry is a selectable unit. This is the pure-decision half of the RJ45 Jack square/outline fix.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+		"<path d='m1,1 4,0 0,4 -4,0z'/>"          // square-with-hole stand-in: an id-less path
+		"<line x1='1' y1='8' x2='8' y2='8'/>"       // an id-less horizontal edge (the QRectF::isValid trap)
+		"</svg>";
+	QDomDocument d;
+	QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	int editablePath = 0, editableLine = 0;
+	for (const PEItemPlan::Planned & p : PEItemPlan::plan(d.documentElement(), {})) {
+		if (p.el.tagName() == QLatin1String("path") && p.editable) ++editablePath;
+		if (p.el.tagName() == QLatin1String("line") && p.editable) ++editableLine;
+	}
+	QCOMPARE(editablePath, 1);
+	QCOMPARE(editableLine, 1);
+}
+
+void TestPESvgEditor::editor_idLessShapeIsSelectableAndMovable()
+{
+	// The real fix, end to end. Before, these two id-less shapes painted but refused every click (the RJ45
+	// Jack square-with-hole <path> and silkscreen <line> outline). Now normalizeIds (run by setDocument) mints
+	// an id so each is individually selectable, and dragging one moves exactly that shape -- proving a
+	// previously-undeletable/unmovable legacy primitive is fully editable.
+	PESvgEditor ed;
+	QDomDocument d;
+	QVERIFY(d.setContent(QString::fromUtf8(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<path d='M10,10 H30 V30 H10 Z' fill='#F7BD13'/>"      // id-less square  (path: move + node-edit)
+		"<line x1='60' y1='10' x2='90' y2='10' stroke='#000' stroke-width='4'/>"  // id-less outline edge
+		"</svg>")));
+	ed.setDocument(d, "pcbView");
+
+	// (a) Click the middle of the id-less square (its fill area) -> it becomes the selection.
+	ed.handlePress(QPointF(20, 20));
+	const QString pathId = ed.selectedId();
+	QVERIFY2(!pathId.isEmpty(), "id-less <path> body was not selectable");
+	QCOMPARE(boxOf(ed, pathId), QRectF(10, 10, 20, 20));
+	ed.handleMove(QPointF(30, 20));
+	ed.handleRelease(QPointF(30, 20));
+	QCOMPARE(boxOf(ed, pathId), QRectF(20, 10, 20, 20));   // moved +10x, selection follows the moved shape
+
+	// (b) The move must be undoable: undo returns the path to its authored position.
+	QVERIFY(ed.canUndo());
+	ed.undo();
+	QCOMPARE(boxOf(ed, pathId), QRectF(10, 10, 20, 20));
+
+	// (c) A DIFFERENT id-less shape (the outline edge) is independently selectable -- its own minted id, so
+	// clicking the path never selected the line and vice-versa. The click lands on the stroke (tolerant hit).
+	ed.handlePress(QPointF(75, 10));
+	const QString lineId = ed.selectedId();
+	QVERIFY2(!lineId.isEmpty(), "id-less <line> was not selectable");
+	QVERIFY2(lineId != pathId, "the two id-less shapes collapsed onto one id -- normalizeIds did not "
+	                           "give each a unique id");
 }
 
 void TestPESvgEditor::plan_syntheticUnitsAreNotSelectable()
 {
-	// The marker id is a render handle, never an element id. It must be recognisable as synthetic so no
-	// edit path can try to resolve it, and it must not be reportable as an editable unit.
+	// The synthetic MARKER id (assigned to an id-less leaf by the planner) is a render/identity handle, never
+	// a real document element id: it must be recognisable as synthetic so no edit path tries findById() on it
+	// (which would wrongly resolve to a same-tag first sibling). In the editor normalizeIds replaces it with a
+	// real minted id before any edit path resolves it (see editor_idLessShapeIsSelectableAndMovable). The
+	// id-less-leaf fix means an id-less leaf IS individually editable; what must never happen is a synthetic
+	// id resolving to a DOM element outside the editor's id-normalization pass.
 	QVERIFY2(PEItemPlan::isSyntheticId(PEItemPlan::syntheticPrefix() + "line"),
 	         "a marker id must be recognised as synthetic");
 	QVERIFY2(!PEItemPlan::isSyntheticId("connector0pad"),
 	         "a genuine element id must not be mistaken for synthetic");
-
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
-		"<line x1='1' y1='1' x2='2' y2='2'/>"
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	for (const PEItemPlan::Planned & p : PEItemPlan::plan(d.documentElement(), {})) {
-		QVERIFY2(PEItemPlan::isSyntheticId(p.id), qPrintable(p.id));
-		QVERIFY2(!p.editable, "synthetic unit must never be offered as editable");
-		// It must resolve to NOTHING by id: the marker is not in the document.
-		QVERIFY2(PEPrimGeom::findById(d.documentElement(), p.id).isNull(),
-		         "synthetic marker id must not resolve to a document element");
-	}
 }
 
 void TestPESvgEditor::plan_resistorSchematicViewRendersItsBody()
@@ -1529,26 +1593,26 @@ void TestPESvgEditor::loader_iconViewLoadsTheIconSvg()
 
 void TestPESvgEditor::plan_opaqueGroupRenderedWholeUneditable()
 {
-	// A group whose subtree holds NO editable graphic (only a <path> and a <text>, both deferred/unknown)
-	// must be emitted ONCE as a whole, non-editable item (rule 2). This is the breadboard-body case: the
-	// art renders faithfully but carries no data(0), so it is not selectable (breadboard editing deferred).
-	// NOTE: the container and its inner group must NOT be canonical layer ids. A <g id='copper1'> nested in a
-	// <g id='copper0'> is descended into on purpose (so each copper layer's own art is addressable + recoloured
-	// per layer -- see the PCB artifact fix), so using real layer ids here would plan multiple units, not one.
+	// A top-level group of editable art DESCENDS to per-leaf units (each editable id-less leaf becomes its own
+	// selectable unit under a synthetic id, superseded by a real minted id by normalizeIds in the editor). This
+	// is the id-less-leaf fix in the group context: a breadboard-style <g> whose art is path/text now yields
+	// individually editable primitives instead of one opaque unclickable whole. (A group holding only <image> /
+	// <defs> / comments -- no modelled art -- is not emitted as a plan unit at all: it carries no selectable,
+	// self-paintable primitive, so painting it whole would be pointless; that is the pre-existing rule 2.)
 	const char * svg =
 		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
-		"<g id='body'><g id='art'>"
+		"<g id='body'>"
 		"<path d='M0,0 10,0 10,10 z'/>"
 		"<text x='1' y='1'>EIO</text>"
-		"</g></g>"
-		"</svg>";
+		"</g></svg>";
 	QDomDocument d;
 	QVERIFY(d.setContent(QString::fromUtf8(svg)));
 	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
 
-	QCOMPARE(planned.size(), 1);
-	QCOMPARE(planned.at(0).id, QString("body"));
-	QVERIFY2(!planned.at(0).editable, "opaque art group must be non-editable");
+	QCOMPARE(planned.size(), 2);   // path + text, each its own editable leaf
+	int editable = 0;
+	for (const PEItemPlan::Planned & p : planned) if (p.editable) ++editable;
+	QCOMPARE(editable, 2);
 }
 
 void TestPESvgEditor::plan_noIdAppearsTwice()

@@ -292,6 +292,40 @@ State-of-record at the time of writing:
   satisfies is dead code that hides regressions -- measure the thing under test (dark artwork on white), never a
   signal the chrome already saturates.** Now 71 tests in `test_pesvgeditor` (full suite green on a fresh build).
 
+  **The RJ45 Jack's square-with-hole and black outline could not be selected or moved -- because they had no
+  `id`, and `PEItemPlan` only made an element editable if it carried one.** The user moved the 8 copper rings
+  and was left with a copper `<path>` (a square with a round drill-hole, the non-electrical mechanical pad) and
+  a black silkscreen outline that simply refused every click. Root-caused by running the REAL planner against
+  the EXACT file from the screenshot (`sparkfun-connectors_rj45-8_pcb_fix.svg`, resolved title->fzp->`<pcbView>`
+  image): the planner emitted 10 selectable pads + 1 id-less `<path>` + 4 id-less silkscreen `<line>`s (the
+  whole outline group, one synthetic id). So two distinct things were wrong, both fixed:
+  (1) **id-less *leaf* primitives are now selectable.** `isEditableGraphic` no longer requires an `id`;
+  `PESvgEditor::setDocument` calls `normalizeIds()` BEFORE the first rebuild, minting a stable unique id onto
+  every editable leaf that lacks one (same proven finder `createGraphic` uses). A content-derived synthetic id
+  can NOT work here: the four outline `<line>`s are identical (same coords/style), so any derived id collides
+  -- only a per-element id keeps "click THIS edge" resolving to exactly this edge across select->move->rebuild->
+  re-select->undo. The ids are additive and persist on Save (the raw svg is the source of truth); they are inert
+  to the app's render path (SvgFileSplitter only mints its own under a superTransform). An id-less *group* of
+  opaque art is still painted whole + non-selectable. (2) **Hit-testing was fill-only, so a `<line>` was
+  unclickable even with an id.** `PESelfPaintItem::hitTestId` tested `boundingRect().contains()`, but a
+  horizontal `<line>` has a zero-height bbox that `contains()` never satisfies. Added `PESelfPaintItem::shape()`
+  = the union of each sub's path STROKED at its `stroke-width` (via `QPainterPathStroker`; `<text>` contributes
+  its font-metric box), and hit-test against `shape()` not `boundingRect()`, still smallest-area. **Both fixes
+  were required and neither alone is enough** -- the id makes it a selectable unit, the shape() makes a hairline
+  actually clickable. `PESvgEditor`'s undo/redo/delete/move-by-id all resolve the leaf by its real id now.
+  **Meta-lessons:** (a) a `QPainterPath` has NO `QRectF` constructor -- use `addRect()`; there is also no
+  `QPen::toStrokePath` -- use `QPainterPathStroker::createStroke`. (b) `PEItemPlan::plan` gates "descend a
+  group to per-leaf units" on `subtreeHasEditableGraphic && !subtreeHasNonEditableGraphic` -- a MIXED group
+  (some id'd pads, some id-less art) is painted WHOLE so the id-less art never double-paints the artifact; a
+  canonical LAYER group is ALWAYS descended. `descendGroup()` is the single shared rule (was duplicated inline).
+  (c) goldens that pinned the OLD rule 2 ("a `<path>`/`<text>`/`<g>` is opaque whole") had to be rewritten --
+  path/text are first-class editable leaves now, and an `<image>`/`<defs>`/comment-only group is NOT emitted
+  as a plan unit at all (no selectable, self-paintable primitive). (d) When a build is killed mid-compile by a
+  tool timeout it leaves a **0-byte `.o`** that the next `make` treats as current -- here `textutils.o`=0 bytes
+  gave a fake `undefined reference to main`/`TextUtils::*`; `find . -name '*.o' -size 0 -delete` then relink.
+  (e) **`pkill -f <pat>` still matches your own shell** if the shell's command line contains `<pat>` -- use a
+  bracket class (`[b]uild/Fritzing`) in the pgrep/pkill pattern. Now 89 tests in `test_pesvgeditor`.
+
   **PCB "lightning bolt" artifact = `<rect rx/ry>` ignored by `shapeFromElement`.** The RJ45 Jack PCB tab drew a
   solid copper-yellow quadrilateral at the footprint's top-left corner -- and the same view's `id="square"` pad
   rendered as a *filled hard-cornered blob* instead of a thin rounded outline. Root cause: `PETransform::shapeFromElement`

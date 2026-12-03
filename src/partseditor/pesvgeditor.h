@@ -332,6 +332,11 @@ protected:
 private:
 	// The view (PESvgEditorView) calls the public handle* with scene-space points.
 
+	// Mint a unique id onto every editable id-less leaf primitive in m_doc (called from setDocument before
+	// the first rebuild). Turns legacy id-less art into individually-selectable shapes; see the definition
+	// for the full rationale. Idempotent: an element that already has an id is never touched.
+	void normalizeIds();
+
 	QDomElement selectedElement() const;         // element for m_selectedId (null if none)
 	void updateSelectionVisual();                // (re)draw the dashed outline over the selection
 

@@ -21,6 +21,8 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "peselfpaintitem.h"
 
 #include <QPainter>
+#include <QPainterPath>
+#include <QPainterPathStroker>
 #include <QStyleOptionGraphicsItem>
 #include <QGraphicsScene>
 #include <QGraphicsItem>
@@ -246,11 +248,42 @@ QString PESelfPaintItem::hitTestId(const QGraphicsScene * scene, const QPointF &
 	for (QGraphicsItem * it : candidates) {
 		if (it->data(0).isNull()) continue;              // skip opaque groups + selection outline
 		const QPointF local = it->mapFromScene(point);
-		if (!it->boundingRect().contains(local)) continue;
+		// Hit on shape() (the STROKED geometry, see shape() override) not boundingRect(): a <line> has a
+		// zero-width/height bbox that fill-only contains() can never satisfy, which is exactly why the
+		// silkscreen outline was unclickable even after it got an id. Smallest area still wins so overlapping
+		// art resolves to the tightest shape under the cursor.
+		if (!it->shape().contains(local)) continue;
 		const qreal area = it->boundingRect().width() * it->boundingRect().height();
 		if (area < bestArea) { bestArea = area; best = it->data(0).toString(); }
 	}
 	return best;
+}
+
+// The hit shape is the union of the unit's decoded paths STROKED at their authored width, so a hairline
+// <line> (a silkscreen outline edge is 0.2032 units wide -- thinner than a pixel at fit zoom) is clickable
+// along its length instead of needing a pixel-perfect click on a zero-area geometry line. Defaulting a zero
+// stroke-width to 1.0 mirrors the SVG initial value used in paint, and the result is the authoritative shape
+// for QGraphicsScene::items(point)/collidingItems, so hit-testing and any future rubber-band both work.
+QPainterPath PESelfPaintItem::shape() const
+{
+	QPainterPath out = m_hit;   // m_hit is the union of the decoded fill/outline paths (absolute scene coords)
+	for (const Sub & s : m_subs) {
+		if (s.element.tagName() == QLatin1String("text")) {
+			// A <text> has no QPainterPath; its clickable box is the font-metric bounds paint() draws into
+			// (same source as boundingRect), so a click on a label's glyph box selects it. Without this,
+			// overriding shape() would drop text from the hit region (m_hit omits text) and a label would
+			// become unclickable.
+			out.addRect(textBoundsFor(s.element));
+			continue;
+		}
+		const QString sw = styleOf(s.element, QStringLiteral("stroke-width"), QString());
+		bool ok = false;
+		const double w = sw.toDouble(&ok);
+		QPainterPathStroker stroker;
+		stroker.setWidth((ok && w > 0.0) ? w : 1.0);   // SVG initial stroke-width == 1 (matches paint)
+		out = out.united(stroker.createStroke(s.path * s.transform));
+	}
+	return out;
 }
 
 QRectF PESelfPaintItem::boundingRect() const

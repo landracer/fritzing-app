@@ -38,6 +38,13 @@ namespace PEItemPlan {
 inline QString syntheticPrefix() { return QStringLiteral("\xC2\xA7synthetic\xC2\xA7"); }   // U+00A7 section signs
 inline bool isSyntheticId(const QString & id) { return id.startsWith(syntheticPrefix()); }
 
+// True when `e` is a standalone graphic primitive (rect/circle/ellipse/line/polyline/polygon/path/text) with
+// computable geometry -- i.e. a complete object the user can select and edit REGARDLESS of whether the file
+// gave it an `id`. An id-less <g> (opaque art) is NOT a leaf and stays whole+unselectable. This is the exact
+// rule plan() uses to decide a unit is editable, exposed here so the editor's normalizeIds() pass can mint an
+// id onto exactly the same set of elements, keeping the planner and the selection-identity source in lockstep.
+bool isEditableLeaf(const QDomElement & e);
+
 // One entry in the planned itemization: a direct handle to the element that becomes one scene unit, its
 // id (a genuine element id, or a synthetic marker for id-less art -- see syntheticPrefix), and whether it
 // is an editable leaf (carries data(0) -> selectable/movable) or art rendered whole (not selectable).

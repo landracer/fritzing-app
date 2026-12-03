@@ -80,6 +80,7 @@ public:
 
 	// QGraphicsItem contract.
 	QRectF boundingRect() const override;
+	QPainterPath shape() const override;   // stroked geometry so a thin/zero-area line is still hit-testable
 	void paint(QPainter * painter, const QStyleOptionGraphicsItem * option, QWidget * widget) override;
 
 private:

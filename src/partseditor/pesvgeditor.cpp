@@ -215,6 +215,12 @@ void PESvgEditor::setDocument(const QDomDocument & doc, const QString & svgLabel
 	m_svgLabel->setText(svgLabel);
 	m_selectedId.clear();
 	clearSnapState();          // R3: a new document invalidates the cached snap targets + any live guides
+	// Mint a stable id onto every editable id-less leaf primitive BEFORE the first plan/rebuild, so legacy
+	// art (a square-with-hole <path>, silkscreen <line> outlines, a breadboard outline -- all shipped with no
+	// id) becomes individually selectable, movable and resizeable. Must run after m_doc is assigned and
+	// before rebuildScene so the ids it writes are the ones the planner reports and findById resolves. See
+	// normalizeIds() for the full rationale + the additive-persistence decision.
+	normalizeIds();
 	m_undo.clear();
 	m_undoPos = 0;
 	m_dirty = false;
@@ -225,6 +231,45 @@ void PESvgEditor::setDocument(const QDomDocument & doc, const QString & svgLabel
 	// this is the only path that arms it, and an ordinary edit can never reset the zoom.
 	m_needInitialFit = true;
 	rebuildScene();
+}
+
+// Mint a unique, stable id onto every editable leaf primitive that has none, so legacy library art becomes
+// individually selectable/movable/resizeable. The renderer's selection identity is `data(0) == element id`
+// resolved back through PEPrimGeom::findById, so a shape with no id cannot be selected -- which is exactly
+// why the RJ45 Jack's square-with-hole <path> and its four silkscreen <line> outline edges (both shipped
+// id-less, and a large share of legacy SparkFun art is the same) painted but refused every click.
+//
+// Why write the id instead of synthesizing one: the four outline <line>s are IDENTICAL (same coords, same
+// style), so any content-derived synthetic id collides -- selecting one would select/move all four. Only a
+// per-element id, unique by construction, keeps "click THIS edge" resolving to exactly this edge across a
+// select -> move -> rebuild -> re-select -> undo cycle. That is the same mechanism createGraphic() already
+// relies on, so it reuses the editor's proven unique-id finder.
+//
+// Why additive persistence is safe: this is a one-time normalization at load; the ids ride the raw svg on
+// Save (the file is the source of truth and this editor is authored to own it). Extra <id>s on a path/outline
+// do not collide with the connector svgIds the app reads -- the app's loader keys off the ids IT knows and
+// mints its own when it flattens a transform (SvgFileSplitter drops an id under a superTransform), so an
+// added id on a non-transformed decorative shape is inert to the main-app render path.
+void PESvgEditor::normalizeIds()
+{
+	if (m_doc.isNull()) return;
+	const QDomElement root = m_doc.documentElement();
+	if (root.isNull()) return;
+
+	int seq = 0;
+	std::function<void(const QDomElement &)> walk = [&](const QDomElement & parent) {
+		for (QDomElement c = parent.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+			if (c.attribute(QStringLiteral("id")).isEmpty() && PEItemPlan::isEditableLeaf(c)) {
+				QString id;
+				do {
+					id = QStringLiteral("pe_%1").arg(++seq);
+				} while (!PEPrimGeom::findById(root, id).isNull());
+				c.setAttribute(QStringLiteral("id"), id);
+			}
+			walk(c);   // recurse: leaves sit inside layer groups, and nested groups too
+		}
+	};
+	walk(root);
 }
 
 void PESvgEditor::setVisibleLayers(const QStringList & layerGroupIds)
