@@ -36,6 +36,11 @@
 #include <QDomElement>
 #include <QPen>
 #include <QLineF>
+#include <QPainterPath>
+#include <QFontMetricsF>
+#include <QFont>
+#include <QSettings>
+#include <QPalette>
 #include <QMessageBox>
 #include <QFileDialog>
 #include <QDir>
@@ -73,6 +78,13 @@ static constexpr double kZoomStep = 1.25;
 // zoom -- a fixed scene-unit tolerance would become unreachable when zoomed out and sloppy when zoomed in.
 static constexpr qreal kSnapPx = 4.0;
 
+// M3: the ruler chrome. The strip is 20 device px wide; a labelled tick must sit at least kTickMinPx apart
+// or the numbers overlap into mush. kRulerNice are the "human" step sizes in display units (mm/in/mil/px);
+// the ruler picks the smallest whose on-screen spacing clears kTickMinPx, so it always reads at any zoom.
+static constexpr qreal kRulerPx = 20.0;
+static constexpr qreal kTickMinPx = 40.0;
+static const qreal kRulerNice[] = { 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000 };
+
 // One PESelfPaintItem per planned unit (a leaf with an id, or an opaque art group), each self-painting its
 // own decoded QPainterPath. Per-leaf items -- rather than one item per layer group -- are what let the
 // editor hit-test, select and move an INDIVIDUAL graphic (a pad) instead of its whole layer. Because each
@@ -83,11 +95,135 @@ static constexpr qreal kSnapPx = 4.0;
 // The view forwards mouse events to the editor in scene coordinates. It does NOT use Qt's built-in
 // item drag; the editor translates the element in the DOM itself so the document stays the source of
 // truth and the render is always what the file says.
+// M2: a transparent overlay child of the view that paints the SELECTION's on-canvas measurement chrome --
+// a W label under the bottom edge, an H label beside the right edge, and a small origin crosshair at the
+// selection's (x, y). It reads the view transform each paint, so text stays a fixed size at any zoom
+// (pixel-crisp, unlike scaling scene text). It holds only the selection box + strings and never touches the
+// DOM, so it is lossless chrome. Owned by the editor (a sibling child of the viewport), NOT added to the
+// scene, so rebuildScene()'s m_scene->clear() can never free it mid-edit.
+class PEDimOverlay : public QWidget
+{
+public:
+	explicit PEDimOverlay(QGraphicsView * view)
+		: QWidget(view), m_view(view)
+	{
+		setAttribute(Qt::WA_TransparentForMouseEvents, true);   // clicks fall through to the canvas
+		setAttribute(Qt::WA_TranslucentBackground, true);
+		m_topBand  = new QWidget(this); m_topBand->setAutoFillBackground(true);
+		m_leftBand = new QWidget(this); m_leftBand->setAutoFillBackground(true);
+		m_badge    = new QLabel(this);  m_badge->setAlignment(Qt::AlignCenter);
+		QPalette bandPal = m_topBand->palette();
+		bandPal.setColor(QPalette::Window, QColor(0x33, 0x33, 0x33));
+		m_topBand->setPalette(bandPal); m_leftBand->setPalette(bandPal);
+		QPalette badgePal = m_badge->palette();
+		badgePal.setColor(QPalette::Window, QColor(0x2b, 0x2b, 0x2b));
+		badgePal.setColor(QPalette::WindowText, QColor(0xd0, 0xd0, 0xd0));
+		m_badge->setAutoFillBackground(true); m_badge->setPalette(badgePal);
+		m_badge->setFont(QFont(m_badge->font().family(), 7));
+		m_topBand->hide(); m_leftBand->hide(); m_badge->hide();
+	}
+
+public:
+	void setBands(int bandPx, const QString & unit)
+	{
+		m_bandPx = bandPx;
+		m_unit = unit;
+		relayoutBands();
+		update();
+	}
+
+	void setSelection(const QRectF & sceneBox, const QString & wLabel, const QString & hLabel, bool showOrigin)
+	{
+		m_box = sceneBox;
+		m_w = wLabel;
+		m_h = hLabel;
+		m_showOrigin = showOrigin;
+		m_active = !sceneBox.isNull();
+		update();
+	}
+	// The view pushes its frame-margin offset so the overlay's scene->view mapping lands on the viewport.
+	void setViewOffset(int dx, int dy) { if (m_dx == dx && m_dy == dy) return; m_dx = dx; m_dy = dy; update(); }
+
+protected:
+	// Re-pin the opaque ruler bands to the current overlay size whenever it resizes with the view.
+	void resizeEvent(QResizeEvent *) override { relayoutBands(); }
+
+private:
+	void relayoutBands()
+	{
+		if (m_bandPx <= 0) { m_topBand->hide(); m_leftBand->hide(); m_badge->hide(); return; }
+		const QRect r = rect();
+		m_topBand->setGeometry(0, 0, r.width(), m_bandPx);
+		m_leftBand->setGeometry(0, 0, m_bandPx, r.height());
+		m_badge->setGeometry(0, 0, m_bandPx, m_bandPx);
+		m_badge->setText(m_unit);
+		m_topBand->setVisible(true); m_leftBand->setVisible(true); m_badge->setVisible(true);
+		m_topBand->raise(); m_leftBand->raise(); m_badge->raise();
+	}
+
+	void paintEvent(QPaintEvent *) override
+	{
+		if (!m_active || !m_view) return;
+		QPainter p(this);
+		p.setRenderHint(QPainter::Antialiasing, true);
+		// The view pushes (m_dx, m_dy) = its frame margins; shift the scene->view mapping onto the viewport.
+		if (m_dx || m_dy) p.translate(-m_dx, -m_dy);
+		const QTransform t = m_view->transform();
+		const qreal scale = t.m11();
+		if (!(scale > 0.0)) return;
+		const QPointF tl = t.map(m_box.topLeft());
+		const qreal w = m_box.width() * scale, h = m_box.height() * scale;
+
+		auto chip = [&](const QPointF & centerDev, const QString & text, const QColor & fg) {
+			if (text.isEmpty()) return;
+			const QFontMetricsF fm(p.font());
+			const QRectF r(centerDev.x() - fm.horizontalAdvance(text) / 2.0 - 3,
+			               centerDev.y() - fm.height() / 2.0,
+			               fm.horizontalAdvance(text) + 6, fm.height());
+			p.setPen(Qt::NoPen);
+			p.setBrush(QColor(0x18, 0x18, 0x18, 0xd0));
+			p.drawRoundedRect(r, 2, 2);
+			p.setPen(fg);
+			p.drawText(r, Qt::AlignCenter, text);
+		};
+
+		// W label centred under the bottom edge; H label centred beside the right edge.
+		chip(QPointF(tl.x() + w / 2.0, tl.y() + h + 11), m_w, QColor(0x9a, 0xd6, 0xff));
+		chip(QPointF(tl.x() + w + 16, tl.y() + h / 2.0), m_h, QColor(0x9a, 0xd6, 0xff));
+
+		// Origin crosshair at the selection's (x, y) -- visual anchor for the X/Y the fields report.
+		if (m_showOrigin) {
+			p.setPen(QPen(QColor(0x2a, 0xa0, 0xff), 1));
+			p.drawLine(QPointF(tl.x() - 4, tl.y()), QPointF(tl.x() + 4, tl.y()));
+			p.drawLine(QPointF(tl.x(), tl.y() - 4), QPointF(tl.x(), tl.y() + 4));
+		}
+	}
+
+private:
+	QGraphicsView * m_view;
+	QRectF m_box;
+	QString m_w, m_h;
+	bool m_active = false;
+	bool m_showOrigin = true;
+	int m_dx = 0, m_dy = 0;
+	// M3: the opaque ruler bands + unit badge (children, device-pinned to the viewport top/left edges).
+	QWidget * m_topBand = nullptr;
+	QWidget * m_leftBand = nullptr;
+	QLabel * m_badge = nullptr;
+	int m_bandPx = 0;
+	QString m_unit;
+};
+
 class PESvgEditorView : public QGraphicsView
 {
 public:
 	explicit PESvgEditorView(QGraphicsScene * scene, PESvgEditor * editor)
 		: QGraphicsView(scene), m_editor(editor) {}
+
+	// M2: the M2 dimension overlay is a child of the view; its paint maps scene->view coords, so it needs
+	// the frame/margin offset to align with the viewport it visually sits over. viewportMargins() is
+	// protected, so expose it here (the view is the only place allowed to read it).
+	QMargins viewFrameMargins() const { return viewportMargins(); }
 
 	// R4: wheel zoom, anchored at the cursor. Qt's default wheel behaviour is to scroll, which is what
 	// the view used to do because there was no zoom at all; with a real zoom the pointer is the only
@@ -151,33 +287,140 @@ protected:
 		QGraphicsView::drawBackground(painter, rect);
 
 		const qreal step = m_editor->gridPx();
-		if (!(step > 0.0) || !std::isfinite(step)) return;
+		if ((step > 0.0) && std::isfinite(step)) {
+			const qreal scale = this->transform().m11();
+			// Below ~4 device px of real spacing the lines merge into a smear; say nothing rather than mislead.
+			if (scale > 0.0 && step * scale >= 4.0) {
+				QPen pen(QColor(0x88, 0x88, 0x88, 0x66));
+				pen.setCosmetic(true);            // one device px wide at any zoom, like the snap guide
+				painter->setPen(pen);
+				painter->setBrush(Qt::NoBrush);
+
+				const qreal x0 = std::floor(rect.left() / step) * step;
+				const qreal x1 = std::ceil(rect.right() / step) * step;
+				const qreal y0 = std::floor(rect.top() / step) * step;
+				const qreal y1 = std::ceil(rect.bottom() / step) * step;
+
+				// Guard against a pathological pitch producing millions of lines and freezing the paint.
+				const qint64 vlines = qint64((x1 - x0) / step);
+				const qint64 hlines = qint64((y1 - y0) / step);
+				if (vlines <= 4000 && hlines <= 4000) {
+					for (qreal x = x0; x <= x1; x += step) painter->drawLine(QLineF(x, rect.top(), x, rect.bottom()));
+					for (qreal y = y0; y <= y1; y += step) painter->drawLine(QLineF(rect.left(), y, rect.right(), y));
+				}
+			}
+		}
+
+		drawRulers(painter, rect);   // M2/M3: rulers + origin + cursor, painted with the grid (under the art)
+	}
+
+	// M3: on-canvas rulers (top = X, left = Y) + origin marker, drawn in SCENE coordinates (like the grid's
+	// drawBackground) so the chrome is captured by a scene/grab render AND tracks the view transform for
+	// free. Tick spacing is computed in the current display unit via PEUnits so the numbers match the
+	// numeric-entry fields exactly; lines are cosmetic (fixed device px) and fonts are zoom-inverted so
+	// labels stay legible. Called from drawBackground (under the art) so it is non-modal and never intercepts
+	// a hit test. Nothing is written to the DOM -- pure chrome (raw SVG stays the source of truth).
+	void drawRulers(QPainter * painter, const QRectF & rect)
+	{
+		if (!m_editor || !m_editor->rulersVisible()) {           // M2/M3: chrome is a real, persisted toggle
+			if (m_editor && m_editor->m_dimOverlay) m_editor->m_dimOverlay->setBands(0, QString());
+			return;
+		}
+
+		// Keep the M2 dimension overlay aligned with this viewport's frame margin each paint.
+		if (m_editor->m_dimOverlay) {
+			const QMargins fm = viewportMargins();
+			m_editor->m_dimOverlay->setViewOffset(fm.left(), fm.top());
+		}
 
 		const qreal scale = this->transform().m11();
 		if (!(scale > 0.0)) return;
-		// Below ~4 device px of real spacing the lines merge into a smear; say nothing rather than mislead.
-		if (step * scale < 4.0) return;
 
-		QPen pen(QColor(0x88, 0x88, 0x88, 0x66));
-		pen.setCosmetic(true);            // one device px wide at any zoom, like the snap guide
-		painter->setPen(pen);
-		painter->setBrush(Qt::NoBrush);
+		const QRectF sr = mapToScene(viewport()->rect()).boundingRect();   // visible scene window
+		const qreal band = kRulerPx / scale;                            // ~20 device px in scene units
+		const QPointF o = mapFromScene(QPointF(0, 0));                  // scene (0,0) in device px
 
-		const qreal x0 = std::floor(rect.left() / step) * step;
-		const qreal x1 = std::ceil(rect.right() / step) * step;
-		const qreal y0 = std::floor(rect.top() / step) * step;
-		const qreal y1 = std::ceil(rect.bottom() / step) * step;
+		QFont f = painter->font();
+		f.setPointSizeF(7.5 / scale);                                   // undo the zoom -> fixed label size
 
-		// Guard against a pathological pitch producing millions of lines and freezing the paint.
-		const qint64 vlines = qint64((x1 - x0) / step);
-		const qint64 hlines = qint64((y1 - y0) / step);
-		if (vlines > 4000 || hlines > 4000) return;
+		// Bands + unit badge are drawn by the overlay's child widgets (pinned to the viewport edge). Here we
+		// paint only the tick MARKS + labels, anchored to the viewport's screen edge (device 0 => scene
+		// sr.top()/sr.left()), so the ruler hugs the edge even when fit has letterboxed the art.
+		m_editor->m_dimOverlay->setBands(int(kRulerPx), m_editor->units());
+		rulerStrip(painter, sr, true,  band, scale, f);
+		rulerStrip(painter, sr, false, band, scale, f);
 
-		for (qreal x = x0; x <= x1; x += step) painter->drawLine(QLineF(x, rect.top(), x, rect.bottom()));
-		for (qreal y = y0; y <= y1; y += step) painter->drawLine(QLineF(rect.left(), y, rect.right(), y));
+		// Origin marker: a small cross at scene (0,0) while on-screen -- the datum the numbers run from.
+		if (sr.left() < 0 && 0 < sr.right() && sr.top() < 0 && 0 < sr.bottom()) {
+			QPen op(QColor(0x2a, 0xa0, 0xff));
+			op.setCosmetic(true); op.setWidth(1);
+			painter->setPen(op);
+			const qreal c = 5.0 / scale;
+			painter->drawLine(QLineF(-c, 0, c, 0));
+			painter->drawLine(QLineF(0, -c, 0, c));
+		}
+
+		// M2: a live cursor tick riding the ruler edges -- the pointer's coordinate without the status bar.
+		if (m_editor->hasHover() && o.x() > kRulerPx) {
+			const QPointF h = m_editor->hoverPoint();
+			painter->setPen(QPen(QColor(0x2a, 0xa0, 0xff)));
+			painter->drawLine(QLineF(h.x(), sr.top(), h.x(), sr.top() + band * 0.5));
+			painter->drawLine(QLineF(sr.left(), h.y(), sr.left() + band * 0.5, h.y()));
+		}
 	}
 
 private:
+	// Paint one ruler strip's tick MARKS + labels in SCENE coords. `sr` = visible scene window; its
+	// top()/left() is the viewport edge (device 0), so the band hugs the edge even with letterboxing.
+	// `horizontal` = the top (X) ruler; else the left (Y). `band` = strip thickness (scene units). Ticks sit
+	// on multiples of a nice display-unit step so the numbers match the numeric-entry fields.
+	void rulerStrip(QPainter * painter, const QRectF & sr, bool horizontal,
+	                qreal band, qreal scale, const QFont & f)
+	{
+		const qreal a0 = horizontal ? sr.left() : sr.top();
+		const qreal a1 = horizontal ? sr.right() : sr.bottom();
+		const qreal stripA = horizontal ? sr.top() : sr.left();     // the viewport edge, in scene units
+
+		const qreal pxPerUnit = PEUnits::unitsToPx(1.0, m_editor->units()) * scale;   // device px per unit
+		if (!(pxPerUnit > 0.0)) return;
+		qreal tick = kRulerNice[sizeof(kRulerNice) / sizeof(kRulerNice[0]) - 1];
+		for (qreal n : kRulerNice) { if (n * pxPerUnit >= kTickMinPx) { tick = n; break; } }
+		const qreal tickScene = PEUnits::unitsToPx(tick, m_editor->units());          // scene units per tick
+		if (!(tickScene > 0.0)) return;
+
+		const double iStart = std::floor(a0 / tickScene);
+		const double iEnd   = std::ceil(a1 / tickScene);
+		if (iEnd - iStart > 20000) return;                            // pathological scale guard
+
+		QPen minor(QColor(0x9a, 0x9a, 0x9a)); minor.setCosmetic(true); minor.setWidth(1);
+		QPen major(QColor(0xe0, 0xe0, 0xe0)); major.setCosmetic(true); major.setWidth(1);
+		painter->setFont(f);
+
+		for (double i = iStart; i <= iEnd; ++i) {
+			const qreal s = i * tickScene;                            // scene coord along the measured axis
+			const bool majorT = (std::llround(i) % 5) == 0;
+			const qreal len = band * (majorT ? 1.0 : 0.5);
+			painter->setPen(majorT ? major : minor);
+			if (horizontal) painter->drawLine(QLineF(s, stripA, s, stripA + len));
+			else            painter->drawLine(QLineF(stripA, s, stripA + len, s));
+			if (majorT) {
+				const QString label = QString::number(i * tick, 'g', 6);
+				painter->setPen(QColor(0xc8, 0xc8, 0xc8));
+				if (horizontal) {
+					painter->save();
+					painter->translate(s + 2.0 / scale, stripA + 1.0 / scale);
+					painter->rotate(90);
+					painter->drawText(QRectF(0, -band, band, band), Qt::AlignLeft | Qt::AlignVCenter, label);
+					painter->restore();
+				}
+				else {
+					painter->drawText(QRectF(stripA + 2.0 / scale, s + 1.0 / scale, band, band),
+					                  Qt::AlignLeft | Qt::AlignTop, label);
+				}
+			}
+		}
+	}
+
 	PESvgEditor * m_editor;
 };
 
@@ -193,6 +436,14 @@ PESvgEditor::PESvgEditor(QWidget * parent)
 	m_view->setBackgroundBrush(QColor(0x40, 0x40, 0x40));
 	// R2: hover (no button held) must reach mouseMoveEvent so the cursor readout stays live.
 	m_view->setMouseTracking(true);
+
+	// M2: the on-canvas dimension overlay is a transparent child of the VIEWPORT (so it is sized exactly to
+	// the scrollable canvas, never covering the frame/scrollbars), raised above the art and mouse-transparent.
+	// Visible only while the measurement chrome is on.
+	m_dimOverlay = new PEDimOverlay(m_view);
+	m_dimOverlay->setGeometry(m_view->rect());
+	m_dimOverlay->raise();
+	m_dimOverlay->setVisible(m_showRulers);
 
 	m_svgLabel = new QLabel(this);
 	m_svgLabel->setTextFormat(Qt::PlainText);
@@ -303,6 +554,7 @@ void PESvgEditor::setUnits(const QString & unit)
 			.arg(m_selectedId, PEPrimGeom::kindName(PEPrimGeom::kindFor(el)),
 			     PEUnits::formatBox(PEPrimGeom::localBounds(el), m_units)));
 	}
+	updateDimOverlay();     // M2: the W/H labels carry the unit, so a switch must re-format them
 	emit unitsChanged(m_units);
 }
 
@@ -310,7 +562,41 @@ void PESvgEditor::setUnits(const QString & unit)
 // a DOM edit: it never touches m_dragging/m_selectedId, so hovering can neither select nor dirty.
 void PESvgEditor::handleHover(const QPointF & scenePos)
 {
+	// M2/M3: cache the hover point (in svg user units) so the ruler's cursor marker can paint it, then
+	// repaint the overlay. Read-only: it never touches the DOM or the selection.
+	m_hoverPx = scenePos;
+	m_hasHover = true;
+	if (m_view) m_view->viewport()->update();
 	emit cursorMoved(scenePos, PEUnits::formatPoint(scenePos, m_units));
+}
+
+// M2/M3: toggle the editor-level rulers + on-canvas measurement chrome, persisted so both shells (and a
+// headless capture) agree. Turning it off repaints the overlay empty.
+void PESvgEditor::setRulersVisible(bool on)
+{
+	if (m_showRulers == on) return;
+	m_showRulers = on;
+	QSettings s;
+	s.setValue(QLatin1String(kRulersPreferenceKey), on);
+	if (m_view) m_view->viewport()->update();
+	if (m_dimOverlay) m_dimOverlay->setVisible(on);
+	emit rulersChanged(on);
+}
+
+// M2: push the current selection's box + W/H (in the readout unit) to the on-canvas overlay. No-op when the
+// chrome is off or nothing is selected (the overlay hides). Called after any selection/commit change and on
+// a unit change so the labels always match the numeric fields.
+void PESvgEditor::updateDimOverlay()
+{
+	if (!m_dimOverlay) return;
+	if (!m_showRulers) { m_dimOverlay->setSelection(QRectF(), QString(), QString(), false); return; }
+	if (m_selectedId.isEmpty() || selectedElement().isNull()) {
+		m_dimOverlay->setSelection(QRectF(), QString(), QString(), false);
+		return;
+	}
+	const QRectF b = PEPrimGeom::localBounds(selectedElement());
+	m_dimOverlay->setSelection(b, PEUnits::pxToUnitsStr(b.width(), m_units),
+	                           PEUnits::pxToUnitsStr(b.height(), m_units), true);
 }
 
 // ---- R3: drag-in alignment guides / snapping ---------------------------------------------------------
@@ -499,6 +785,11 @@ void PESvgEditor::rebuildScene()
 	m_handles.clear();                // (called at the end here) never iterates freed items.
 	m_guideItems.clear();             // R3: same reason for the guide lines.
 	m_terminalItems.clear();          // C: terminal-handle dots were scene items too -- drop the freed pointers.
+
+	// The M2/M3 measurement overlay is NOT a scene item (it survives clear()); make sure it reflects the
+	// chrome toggle. Bands (rulers + badge) paint whether or not anything is selected; dimension chips show
+	// only with a selection (updateDimOverlay handles that half).
+	if (m_dimOverlay) m_dimOverlay->setVisible(m_showRulers);
 
 	if (m_doc.isNull()) {
 		m_needInitialFit = true;   // nothing fitted yet; the first real document must fit
@@ -767,6 +1058,10 @@ void PESvgEditor::updateSelectionVisual()
 	// Terminal handles are scene chrome like the grips, and rebuildScene()/a zoom delete the scene's items,
 	// so re-assert them whenever the chrome is refreshed (no-op unless terminal editing is on).
 	drawTerminalHandles();
+
+	// M2: keep the on-canvas W/H + origin overlay glued to the current selection (this runs on every
+	// select/move/resize commit and on a rebuild, so the labels track the selection through editing).
+	updateDimOverlay();
 }
 
 void PESvgEditor::setConnectors(const QStringList & connectorIds)

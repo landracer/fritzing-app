@@ -289,6 +289,14 @@ void PEMainWindow::initPeMenu()
 	fitAct->setShortcut(QKeySequence(tr("Ctrl+0")));
 
 	viewMenu->addSeparator();
+	QAction * rulerAct = viewMenu->addAction(tr("Show &Rulers"));
+	rulerAct->setCheckable(true);
+	rulerAct->setStatusTip(tr("On-canvas rulers, origin marker and live dimension labels (px/in/mm/mil)"));
+	connect(rulerAct, &QAction::toggled, this, [this](bool on) {
+		for (ViewLayer::ViewID vid : m_viewOrder)
+			if (PESvgEditor * e = editorFor(vid)) e->setRulersVisible(on);
+	});
+	viewMenu->addSeparator();
 	QAction * termAct = viewMenu->addAction(tr("Show Terminal Handles"));
 	termAct->setCheckable(true);
 	termAct->setStatusTip(tr("Drag the red handles to anchor where each connector connects to this part"));

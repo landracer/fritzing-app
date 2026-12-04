@@ -249,6 +249,42 @@ State-of-record at the time of writing:
   `UndoEntry::Kind::Stroke` (stores from/to doubles; undo/redo set the attribute directly -- stroke width is an
   independent attribute, no geometry replay). The PE status bar hosts a `QDoubleSpinBox` seeded on `elementSelected`
   and committed on `editingFinished`. Golden: `strokeWidth_setReadBackAndUndo`. Now 67 tests in `test_pesvgeditor`.
+  **Measurement system M1/M2/M3 (newest -- the "make R2/R3 actually usable" arc; roadmap `pe-editor-roadmap.md`
+  §Measurement).** The prior system was "mostly blind": R2 only READ a status-bar string, nothing SET a
+  coordinate, and there were no rulers. Three slices fixed it, all green + goldens in `test_pesvgeditor`:
+  (1) **M1 numeric X/Y/W/H entry.** `PESvgEditor::setSelectedBox(QRectF box, bool resize)` is the ONE write
+  path, composed from the proven `PEPrimGeom::moveBy` (translate) + `resizeTo` (size) -- so a typed value
+  behaves exactly like a drag and replays on undo (a `Move` entry for position, a `Resize` for size; two
+  steps when both change). Works for EVERY editable kind INCLUDING `<text>` (`localBounds` gives text an
+  honest font-metric box, so a typed X/Y repositions a label precisely -- the "shapes AND text need an
+  editable x/y" ask); a move-only kind (circle/text/path) moves but IGNORES a size change rather than
+  distorting it, and `selectionResizable()` reports that so the shell greys W/H for it. A new
+  `selectionResized()` signal (emitted by setSelectedBox AND by the move/resize commits) re-seeds the fields
+  live mid-drag. Hosted as four unit-aware `QDoubleSpinBox` in the app status bar (`initPositionControls`/
+  `updatePositionControls`) and the standalone tool, seeded via `QSignalBlocker`, unit-converted with
+  `PEUnits`. Goldens `numericBox_moveResizeAndUndo`, `numericBox_textMovesOnly` (assert position to a TOLERANCE
+  -- moveBy advances x/y by `desired - current`, a double within a hair of the target but not bit-exact, so a
+  bit-exact `QCOMPARE` on a moved coordinate is a golden that hides the arithmetic it pins).
+  (2) **M2 on-canvas dimension labels.** A transparent `PEDimOverlay` (a `QWidget` child of the view,
+  mouse-transparent, translucent) paints the selection's W/H chips + an origin crosshair, reading the view
+  transform each paint so text is a fixed size at any zoom; never touches the DOM. (3) **M3 on-canvas rulers**
+  (top/left strips, tick marks + labels on PEUnits "nice" steps, unit badge, origin crosshair at svg (0,0),
+  live cursor tick), driven by ONE persisted preference `partsEditorShowRulers` (View ▸ Show Rulers, default
+  on) in both shells; golden `rulerToggle_roundTripsPreference`.
+  **Measurement meta-lessons (the traps that cost rounds):** (a) **`QWidget::grab()` does NOT paint
+  `QGraphicsView::drawForeground`** (it renders the widget tree, not the viewport paint-engine layer) but it
+  DOES capture `drawBackground` (the grid proved it) + opaque child widgets -- so rulers that must be diffable
+  headlessly paint their tick marks in scene coords via `drawBackground` + an opaque BAND child widget, NOT
+  in `drawForeground` device space (the first draft did and was invisible to the capture harness). (b) **Don't
+  couple ruler visibility to the selection** -- bands/badge show with no selection; only the W/H chips are
+  selection-scoped (hiding the whole overlay when nothing was selected hid the rulers). (c) **Bands are opaque
+  device-pinned child widgets** (re-pinned in the overlay's `resizeEvent`) so they hug the viewport edge
+  regardless of fit letterboxing, while tick marks stay in scene coords. (d) `QAbstractScrollArea::
+  viewportMargins()` is protected -- expose via a public accessor on the view subclass (`viewFrameMargins()`),
+  and `mapToScene(QRect)` returns `QPolygonF` (needs `.boundingRect()`). (e) **Offscreen `grab()` layout is
+  flaky** (fit letterboxing shifts the art between runs), so a fixed-pixel ruler A/B diff is noisy for the TOP
+  ruler -- the LEFT ruler + a code-level toggle golden are the honest signals; a golden that "passes" on a
+  device-space ruler a grab can't see is a golden that hides the feature. Now 92 tests in `test_pesvgeditor`.
   **Per-tab layer workspace + polygon-close + boundingRect style fix (newest):** (a) **Tabs are now real
   workspaces.** `PEMainWindow::loadViewDocument` parsed the fzp `<layers>` but called `setDocument` WITHOUT
   ever seeding the editor's `m_visibleLayers`, so every app tab rendered with an EMPTY (show-all) filter --

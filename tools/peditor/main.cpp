@@ -205,6 +205,15 @@ public:
             m_editor->setUnits(a->data().toString());
         });
 
+        // M2/M3: toggle the on-canvas measurement chrome (rulers + origin + live dimension labels).
+        auto * rulerAct = new QAction(tr("Show &Rulers"), this);
+        rulerAct->setCheckable(true);
+        rulerAct->setChecked(m_editor->rulersVisible());
+        connect(rulerAct, &QAction::toggled, this, [this](bool on) { m_editor->setRulersVisible(on); });
+        connect(m_editor, &PESvgEditor::rulersChanged, rulerAct, &QAction::setChecked);
+        mView->addSeparator();
+        mView->addAction(rulerAct);
+
         // Selection readout + dirty/undo state drive the status bar and Edit menu.
         connect(m_editor, &PESvgEditor::selectionInfo, this, [this](const QString & text) {
             if (!text.isEmpty()) statusBar()->showMessage(tr("Selected: %1").arg(text));

@@ -28,6 +28,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QPointF>
 #include <QVector>
 #include <QRectF>
+#include <QSettings>
 
 #include "pealign.h"
 
@@ -58,6 +59,7 @@ class PESvgEditorView;   // the QGraphicsView subclass in the .cpp; typed member
 class PESvgEditor : public QWidget
 {
 	Q_OBJECT
+	friend class PESvgEditorView;   // the view paints the ruler overlay + keeps the M2 dim overlay aligned
 
 public:
 	explicit PESvgEditor(QWidget * parent = nullptr);
@@ -147,6 +149,19 @@ public:
 	// The unit a newly created editor starts in (the stored preference / mm default). The shells read
 	// this once so they can seed every editor identically.
 	static QString defaultUnits();
+
+	// ---- Measurement M2/M3: on-canvas rulers + dimension chrome -------------------
+	// Whether the editor paints the top/left rulers, the origin marker, the live cursor marker and the
+	// selection's W/H labels (a viewport overlay, so it never enters the DOM or the saved SVG). This is a
+	// real, persisted preference (kRulersPreferenceKey, on by default) so both shells and a headless
+	// capture agree. Turning it off leaves the bare art canvas.
+	static constexpr const char * kRulersPreferenceKey = "partsEditorShowRulers";
+	bool rulersVisible() const { return m_showRulers; }
+	void setRulersVisible(bool on);
+	// The cached hover point in svg user units, and whether the pointer has hovered at all -- read by the
+	// view's overlay to draw the live cursor coordinate on the rulers.
+	bool hasHover() const { return m_hasHover; }
+	QPointF hoverPoint() const { return m_hoverPx; }
 
 	// ---- R3: drag-in alignment guides / snapping ---------------------------------
 	// Whether a drag may snap the element to a neighbouring graphic's edges/centers (and to the optional
@@ -343,6 +358,8 @@ Q_SIGNALS:
 	void cursorMoved(const QPointF & pxPoint, const QString & formatted);
 	// R2: the readout unit changed (the shells re-seed any dependent chrome).
 	void unitsChanged(const QString & unit);
+	// M2/M3: the ruler / on-canvas-measurement toggle changed -- a shell syncs its toolbar/menu item.
+	void rulersChanged(bool visible);
 	// R3: the drag's snap state changed -- the guides it produced, or an empty list when the drag left the
 	// tolerance (or snapping was switched off). A shell can surface "aligned to <id>" from Guide::targetId.
 	void snapGuidesChanged(const QVector<PEAlign::Guide> & guides);
@@ -364,6 +381,7 @@ private:
 
 	QDomElement selectedElement() const;         // element for m_selectedId (null if none)
 	void updateSelectionVisual();                // (re)draw the dashed outline over the selection
+	void updateDimOverlay();                     // M2: refresh the on-canvas W/H + origin overlay for the selection
 
 	// ---- R3 internals -------------------------------------------------------------
 	// The boxes to snap AGAINST: every planned, editable, visible unit's absolute bounds except the
@@ -390,7 +408,12 @@ private:
 		GripLeft        = 1 << 0,
 		GripRight       = 1 << 1,
 		GripTop         = 1 << 2,
-		GripBottom      = 1 << 3
+		GripBottom      = 1 << 3,
+		// M2: non-draggable dimension handles (a selection's W / H labels + origin crosshair).
+		// hitResizeGrip never returns these (only a real edge mask counts), so they are pure chrome.
+		DimWidth        = 1 << 4,
+		DimHeight       = 1 << 5,
+		DimOrigin       = 1 << 6
 	};
 	// The scene-space handles: a grip is (mask, small square rect); a node grip is (index>=0, point).
 	// Resize grips are drawn only for kinds PEPrimGeom::isResizable accepts (rect/ellipse/line/polyline/
@@ -473,9 +496,14 @@ private:
             // 0 = never fitted, 1 = at fit, -1 = zoomed away from fit
 
 	QGraphicsScene * m_scene = nullptr;
-	PESvgEditorView * m_view = nullptr;   // declared before use; see the class at the top of the .cpp
+	class PESvgEditorView * m_view = nullptr;   // declared before use; see the class at the top of the .cpp
 	QGraphicsRectItem * m_selection = nullptr;   // dashed marquee
 	QVector<QGraphicsRectItem *> m_handles;        // the visible grip/node squares (zoom-independent)
+	// M2: on-canvas dimension overlay (W/H labels + origin crosshair). Drawn zoom-independent from scene
+	// coords (see PESvgEditorView::paintEvent), so they need no per-zoom rebuild -- they're refreshed on a
+	// selection/commit change. Owned by the editor, not the scene, so rebuildScene()'s m_scene->clear() can
+	// never free them out from under the overlay paint.
+	class PEDimOverlay * m_dimOverlay = nullptr;
 	QLabel * m_svgLabel = nullptr;
 	QVBoxLayout * m_layout = nullptr;
 	QDomDocument m_doc;
@@ -484,6 +512,11 @@ private:
 	QStringList m_visibleLayers;
 	// R2: the readout unit for this editor (never affects stored geometry).
 	QString m_units = defaultUnits();
+	// M2/M3: the on-canvas measurement chrome (rulers + origin + cursor + dimension labels) and the
+	// cached hover point that drives the ruler cursor marker.
+	bool m_showRulers = QSettings().value(QLatin1String(kRulersPreferenceKey), true).toBool();
+	bool m_hasHover = false;
+	QPointF m_hoverPx;
 
 	// R3: the alignment state. m_snapEnabled/m_gridPx are the preference-backed toggles; m_snapGuides is
 	// the live drag's outcome (also the source of the drawn chrome); m_snapTargets is cached at press so a

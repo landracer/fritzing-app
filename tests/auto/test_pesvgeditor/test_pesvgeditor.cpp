@@ -153,6 +153,7 @@ private slots:
 	void strokeWidth_setReadBackAndUndo();
 	void numericBox_moveResizeAndUndo();
 	void numericBox_textMovesOnly();
+	void rulerToggle_roundTripsPreference();
 	void textEdit_contentSizeFaceRoundTripAndUndo();
 	void textEdit_noOpDoesNotPushUndo();
 	void uniquePartFile_decollides();
@@ -730,6 +731,25 @@ void TestPESvgEditor::numericBox_textMovesOnly()
 	ed.undo();                                       // undo the move restores the original spot
 	QVERIFY2(qAbs(boxOf(ed, "lbl").x() - start.x()) < 1e-4 && qAbs(boxOf(ed, "lbl").y() - start.y()) < 1e-4,
 	         "undo did not restore the text's authored position");
+}
+
+void TestPESvgEditor::rulerToggle_roundTripsPreference()
+{
+	// M2/M3: the ruler / on-canvas-measurement chrome is a real preference (default on) that round-trips
+	// through the editor API. This pins the write/read contract the shell toolbar binds to; the pixels the
+	// rulers actually paint are proven by a headless capture (a paint path is not observable from a data
+	// model, and a golden that asserts the wrong thing hides the bug -- so this tests the toggle, not ink).
+	PESvgEditor ed;
+	QCOMPARE(ed.rulersVisible(), true);            // default on
+
+	ed.setRulersVisible(false);
+	QCOMPARE(ed.rulersVisible(), false);
+	QSettings s;
+	QCOMPARE(s.value(QLatin1String(PESvgEditor::kRulersPreferenceKey)).toBool(), false);
+
+	ed.setRulersVisible(true);
+	QCOMPARE(ed.rulersVisible(), true);
+	QCOMPARE(s.value(QLatin1String(PESvgEditor::kRulersPreferenceKey)).toBool(), true);
 }
 
 void TestPESvgEditor::textEdit_contentSizeFaceRoundTripAndUndo()

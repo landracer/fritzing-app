@@ -240,28 +240,49 @@ palette click in the running app.
   the panel never offers a size it would distort. Live re-seed via `selectionResized()`. Goldens:
   `numericBox_moveResizeAndUndo`, `numericBox_textMovesOnly`. This is the real fix for R2 being "mostly
   blind" -- R2 could only *read* a number, never *set* one.
-- Alignment guides + grid snap (edge/center), golden-tested (R3) -- **but no on-canvas ruler yet, and no live
-  on-canvas dimension labels** (see M2/M3 below; the readout is status-bar-only, so measurement is still
-  partly blind to where you are on the canvas).
+- Alignment guides + grid snap (edge/center), golden-tested (R3).
+- ✅ On-canvas rulers + live dimension labels (M2/M3, below) -- the readout is no longer status-bar-only.
 - Zoom via wheel (at cursor) + slider; chrome stays zoom-independent.
 - Toolbox creates rect/circle/ellipse/line/path/text into the DOM (undoable) and inserts existing part graphics.
 - Metadata tab populated; Icon renders; Schematic renders (for parts that have one).
 - Full suite green from a fresh dir; no double-paint; raw colours preserved; each slice committed separately.
 
-### Measurement roadmap (the "make it actually usable" follow-on, after M1)
+### Measurement roadmap (the "make it actually usable" follow-on)
 - ✅ **M1 — numeric X/Y/W/H entry** (above). The write path the whole measurement UX needed.
-- ⬜ **M2 — live on-canvas dimension labels.** The selection marquee should print its W/H (and origin) right
-  on the canvas in the current unit, updating during a move/resize -- measure by eye without hunting the
-  status bar. Build on the existing marquee + `selectionResized()`; chrome stays zoom-independent.
-- ⬜ **M3 — on-canvas rulers with an origin.** Top/left ruler strips with ticks + labels that follow zoom and
-  the current unit, plus an origin marker at the svg (0,0). Reuses `PEUnits` for tick spacing/labels and the
-  view's `m_zoom` for scale; draw in `PESvgEditorView` so it never bakes into the raw SVG.
+- ✅ **M2 — live on-canvas dimension labels.** The selection now shows W/H chips (under the bottom edge and
+  beside the right edge) plus an origin crosshair at its (x,y), painted in the current unit by a transparent
+  `PEDimOverlay` child of the view that reads the view transform each paint (fixed text size at any zoom).
+  It never touches the DOM; refreshed on every select/move/resize/unit change.
+- ✅ **M3 — on-canvas rulers with an origin.** Top/left ruler strips with tick marks + labels that follow zoom
+  and the current unit (PEUnits-computed nice steps), a unit badge in the corner, an origin crosshair at svg
+  (0,0), and a live cursor tick. Ruler tick MARKS paint in scene coords from `drawBackground` (so they track
+  pan/zoom and are captured by a scene/grab render); the opaque bands + badge are device-pinned child widgets
+  of the overlay (so they always hug the viewport edge regardless of fit letterboxing). A single real,
+  persisted preference `partsEditorShowRulers` (View ▸ Show Rulers, on by default) drives it in both shells;
+  golden `rulerToggle_roundTripsPreference`. `PESvgEditorView::drawBackground` also now always calls the grid
+  paint then `drawRulers` (the grid's early-returns were restructured so rulers survive a grid-less view).
+
+### Measurement meta-lessons (this session)
+- **`QWidget::grab()` does NOT paint `QGraphicsView::drawForeground`** (it renders the widget tree, not the
+  viewport paint-engine layer), but it DOES capture `drawBackground` (the grid proved this) and opaque child
+  widgets. So rulers that must be headlessly diffable paint via `drawBackground` (scene coords) + a child
+  band, NOT `drawForeground` device-space. The first ruler draft was in `drawForeground` and was invisible to
+  the capture harness -- a real capture-tool trap (plausible code, un-observable output).
+- **Don't couple ruler visibility to the selection.** The bands/badge must show with no selection; only the
+  W/H dimension chips are selection-scoped. Hiding the whole overlay when nothing was selected hid the rulers.
+- **`QAbstractScrollArea::viewportMargins()` is protected.** Expose it via a public accessor on the view
+  subclass (or a `friend`); a plain child of the viewport cannot read it, and `mapToScene(QRect)` returns a
+  `QPolygonF` (needs `.boundingRect()`).
+- **Offscreen `grab()` layout is flaky** (fit letterboxing shifts the art between runs), so a fixed-pixel
+  ruler A/B diff is noisy for the TOP ruler; the LEFT ruler + a code-level toggle golden are the reliable
+  signals. A golden that asserts a wrong-but-passing contract (a device-space ruler that a grab can't see)
+  hides the feature -- prefer a toggle/state golden plus a scene-space render you can actually diff.
 
 ## 4. Order of attack (suggested)
 
-R1, R2, R3 (alignment guides + grid snap), R6 (blank Metadata / blank-launch default) and **M1 (numeric
-X/Y/W/H entry)** are done. Remaining measurement UX: **M2 (on-canvas dimension labels) → M3 (rulers)** --
-the two that turn "numbers exist" into "you can measure on the canvas." Then R5 (toolbox) for creation.
+R1, R2, R3 (alignment guides + grid snap), R6 (blank Metadata / blank-launch default) and the full
+measurement system **M1 (numeric X/Y/W/H) + M2 (on-canvas dimension labels) + M3 (rulers + origin + cursor)**
+are done. Next up: R5 (toolbox, the biggest) for creation, then R6 metadata/icon polish.
 Everything is on `feature/vector-editor`; commit each remaining slice as you go (Conventional Commits,
 `feat(partseditor):` / `fix(partseditor):` / `test(partseditor):`).
 
