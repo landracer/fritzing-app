@@ -154,6 +154,16 @@ void PEMainWindow::init(ReferenceModel * referenceModel, bool)
 
 	initSketchWidgets(false);
 
+	// PEMainWindow::init() overrides MainWindow::init() and skips the base window chrome, so m_statusBar
+	// (assigned only by the base init) is null here. QMainWindow::statusBar() creates the bar on first call
+	// (per Qt docs). Assigning it now is what lets every status-bar control below -- the units readout, the
+	// snap/grid controls, the text controls, and the M1 X/Y/W/H position fields -- actually get built.
+	// Without this they all hit their "m_statusBar == nullptr" guard and silently no-op, so the PE shows no
+	// measurement system at all even though the code is present and unit-tested.
+	if (m_statusBar == nullptr) {
+		m_statusBar = statusBar();
+	}
+
 	// R2: build the shared readout + unit selector once the central tab host exists, then wire it into
 	// the editors that initSketchWidgets just created.
 	initUnitsReadout();

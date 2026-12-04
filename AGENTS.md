@@ -285,6 +285,40 @@ State-of-record at the time of writing:
   flaky** (fit letterboxing shifts the art between runs), so a fixed-pixel ruler A/B diff is noisy for the TOP
   ruler -- the LEFT ruler + a code-level toggle golden are the honest signals; a golden that "passes" on a
   device-space ruler a grab can't see is a golden that hides the feature. Now 92 tests in `test_pesvgeditor`.
+  **Measurement chrome invisible in the APP -- `m_statusBar` was null (the real "I see no measurement
+  system").** `PEMainWindow::init()` OVERRIDES `MainWindow::init()` and skips the base window chrome, so
+  `m_statusBar` (assigned only at `mainwindow.cpp:361`) is `nullptr` in every PE window. All five PE
+  status-bar builders (`initUnitsReadout`/`initSnapControls`/`initTextControls`/`initPositionControls` + the
+  stroke control) begin `if (m_statusBar == nullptr) return;` -- so EVERY measurement control (units readout,
+  snap/grid, text, the M1 X/Y/W/H fields, thickness) silently no-op'd, and the PE showed none of it, even
+  though the code was present and unit-tested in the standalone tool (which uses `statusBar()` directly, so
+  it always worked). Fix: `if (m_statusBar == nullptr) m_statusBar = statusBar();` once in `init()` before
+  the builders (`QMainWindow::statusBar()` lazily creates the bar -- confirmed in Qt docs). **META-LESSON:
+  a `nullptr` guard is a silent feature-killer, and a tool that wires a control differently from the app
+  HIDES an app-only wiring bug -- "unit-tested + works in the tool" is NOT proof the user sees it in the app;
+  always rebuild + launch the real app and look.** The PE subclass that skips the base init must create any
+  base chrome it relies on (status bar, etc.) itself.
+  **Stale-binary trap (this is what "spinning wheels" actually was).** `build/Fritzing` was a day old while
+  the source was edited today, yet `make` said "Nothing to be done" because that `build/` tree had no `.o`
+  files (a degenerate/partial tree) -- so `make` no-op'd and never relinked, and the user kept running a
+  binary that predated M1/M2/M3 entirely. Before concluding a change "did nothing": check the binary's mtime
+  AND `strings <bin> | grep <new-symbol>` (e.g. `setSelectedBox`) to confirm it actually contains your code;
+  if it doesn't, rebuild from a FRESH dir (the app root Makefile exposes `make release`, not `make Fritzing`;
+  the binary lands at `<builddir>/Fritzing`, not `<builddir>/release/Fritzing`). `ln -s build-fresh/Fritzing
+  build` (gitignored) is a cheap way to stop `./build` from being stale.
+  **A golden that passes WITHOUT its fix is documentation, not a regression guard.** I "fixed" `hitTestId` to
+  rank by painted area (perimeter×stroke) instead of bbox so a hollow outline loses to a shape inside it, then
+  mutation-tested by restoring the OLD bbox ranking -- and BOTH new selection goldens still PASSED. So the
+  ranking was never the bug and my change was unproven; I REVERTED it rather than ship an unverifiable
+  behaviour change. The truth (now pinned by `interaction_hollowOutlineYieldsToShapeInsideIt` +
+  `interaction_realRj45SquareIsSelectable`, which drive the real `RJ45_TRXCOM.fzp` pcb through the production
+  loader + `handlePress`): the RJ45 `<rect id=square>` (5.2x5.2) and `connector0` (a pad r~2.55 centred inside
+  it) GENUINELY OVERLAP, so the bbox ranking already selects the square on its bare edge and the pad where
+  they overlap -- which is CORRECT (the pad is what's visually on top). The "can't pick the square up" report
+  is therefore either the stale binary, or a request for click-through CYCLING among exactly-overlapping
+  shapes (a UX addition, not a fix) -- confirm with the user before building it. **Run the real-planner/
+  editor code against the EXACT reported part (a real-part golden, no hand-picked coords), and mutation-test
+  every claimed fix; a fix that survives its own mutation test is not a fix.** Now 94 tests.
   **Per-tab layer workspace + polygon-close + boundingRect style fix (newest):** (a) **Tabs are now real
   workspaces.** `PEMainWindow::loadViewDocument` parsed the fzp `<layers>` but called `setDocument` WITHOUT
   ever seeding the editor's `m_visibleLayers`, so every app tab rendered with an EMPTY (show-all) filter --

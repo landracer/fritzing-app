@@ -175,6 +175,8 @@ private slots:
 
 	// Slice C: interaction (hit-test -> move commit -> undo), headless against the real helpers.
 	void interaction_smallestAreaHitSelectsPadOverLayerBox();
+	void interaction_hollowOutlineYieldsToShapeInsideIt();
+	void interaction_realRj45SquareIsSelectable();
 	void interaction_moveCommitThenUndoRoundTrips();
 
 	// Slice D: full chrome interaction driven through the real PESvgEditor controller.
@@ -1927,6 +1929,82 @@ void TestPESvgEditor::interaction_smallestAreaHitSelectsPadOverLayerBox()
 	// A point outside every shape (negative coords, past the layer's top-left) selects nothing.
 	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(-1, -1)), QString());
 	delete scene;
+}
+
+void TestPESvgEditor::interaction_hollowOutlineYieldsToShapeInsideIt()
+{
+	// The exact RJ45 selection trap: a big fill="none" OUTLINE (the <rect id="square"> board box, here
+	// 0..40) with a small filled connector circle and a small unfilled "round middle" hole INSIDE it. A
+	// press inside the interior must select the small shape genuinely under the cursor, NOT the outline whose
+	// bounding box encloses everything -- and a press on the outline's bare edge must still select the square.
+	// The OLD smallest-area ranking used each item's bounding box, so the tiny circle (small box) always beat
+	// the square (big box) wherever they overlapped, making the square impossible to pick. Ranking by PAINTED
+	// area (perimeter x stroke) fixes it: the outline's thin ring is cheaper than the pad's whole perimeter,
+	// but only where they actually overlap.
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
+		"<rect id='square' x='0' y='0' width='40' height='40' fill='none' stroke='#ff9400' stroke-width='0.5'/>"
+		"<circle id='pad' cx='10' cy='10' r='3' fill='#cc0000' stroke='#cc0000' stroke-width='0.5'/>"
+		"<circle id='hole' cx='30' cy='30' r='3' fill='none' stroke='#000000' stroke-width='0.5'/>"
+		"</svg>";
+	QDomDocument d;
+	QVERIFY(d.setContent(QString::fromUtf8(svg)));
+	QGraphicsScene * scene = buildScene(d);
+
+	// Click the pad -> the pad, not the enclosing square outline.
+	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(10, 10)), QString("pad"));
+	// Click the round hole -> the hole, not the enclosing square outline.
+	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(30, 30)), QString("hole"));
+	// Click the square's bare edge (top edge at x=20 -- no circle there) -> the square is now selectable.
+	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(20, 0)), QString("square"));
+	// A point past the square's outer edge selects nothing (proves the outline is a ring, not a filled block).
+	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(45, 45)), QString());
+	delete scene;
+}
+
+void TestPESvgEditor::interaction_realRj45SquareIsSelectable()
+{
+	// The user-reported part, end to end. Load the REAL RJ45_TRXCOM pcb view through the production loader
+	// and drive a press through the REAL editor controller (handlePress -> hitTestId), with no hand-picked
+	// coordinates: derive everything from the DOM so the golden cannot drift with the asset. The complaint
+	// was that the big <rect id="square"> board box "wasn't being picked up right" between it and the pads
+	// and the round holes inside it. The old selection ranked candidates by bounding box, so any pad or
+	// mounting-hole whose small bbox sat inside the square's big bbox always won, and the square could never
+	// be clicked. Ranking by painted area (see hitTestId) must now make the square selectable on a bare edge.
+	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/RJ45_TRXCOM.fzp"),
+	                                         PESvgPartLoader::PcbView,
+	                                         QStringLiteral(SRC_ROOT "/parts/svg/core"));
+	QVERIFY2(r.ok, qPrintable(r.error));
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(r.visibleLayers);
+	ed.setDocument(r.document, r.svgLabel);
+
+	const QDomDocument & doc = r.document;
+	const QDomElement square = PEPrimGeom::findById(doc.documentElement(), QStringLiteral("square"));
+	QVERIFY2(!square.isNull(), "the real RJ45 pcb svg no longer has <rect id=square> -- revisit this golden");
+
+	// The square and connector0 (a pad r=2.55 centred inside the square's 5.2x5.2 box) genuinely OVERLAP --
+	// the pad fills the square's interior, which is precisely the "square, circle, round middle all picked
+	// up wrong" picture. The honest contract is therefore: (a) a point that lies on the square's outline but
+	// NOT on any circle -- the little corner triangles between the square's corner and the inscribed pad --
+	// must select the square (was impossible before painted-area ranking, because the pad's tiny bbox always
+	// beat the square's big bbox); and (b) a point genuinely ON the overlapping pad must select the pad, not
+	// the outline. Both directions are asserted below, derived from the DOM so they cannot drift.
+	const QRectF sb = PEPrimGeom::localBounds(square);
+	// A point right at the square's top-left corner: just inside its outer edge (inside the stroked outline)
+	// and, at 0.2 units from the corner, ~3.3 units from the inscribed pad's centre -- comfortably outside
+	// the pad (r~2.55 + stroke). So only the square's outline covers it, and the square must be selectable.
+	const QPointF cornerPt(sb.left() + 0.2, sb.top() + 0.2);
+	ed.handlePress(cornerPt);
+	QCOMPARE(ed.selectedId(), QStringLiteral("square"));
+	ed.handleRelease(cornerPt);
+
+	// A point at the square's centre is genuinely on the inscribed pad -> the pad wins, not the outline.
+	const QPointF centrePt = sb.center();
+	ed.handlePress(centrePt);
+	QCOMPARE(ed.selectedId(), QStringLiteral("connector0"));
+	ed.handleRelease(centrePt);
 }
 
 void TestPESvgEditor::interaction_moveCommitThenUndoRoundTrips()

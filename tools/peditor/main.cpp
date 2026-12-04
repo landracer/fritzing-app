@@ -86,6 +86,23 @@ public:
 
     }
 
+    // Headless selection probe: press at an EXACT scene point (bypassing driveDrag's first-item anchor)
+    // and report which element the editor selected. Lets a square/outline-vs-interior-pick be proven on a
+    // real part svg from the CLI. PED_SELECT="x,y[,x,y...]" runs each press in turn (releasing between),
+    // printing "SELECTED <id-or-EMPTY>" per point so a shell check can assert square-selectable / interior-
+    // picks-pad behaviour without a human at the mouse. Goes through the real handlePress/handleRelease.
+    void probeSelection(const QString & spec)
+    {
+        for (const QString & half : spec.split(':', Qt::SkipEmptyParts)) {
+            const QPointF p = parsePoint(half);
+            m_editor->handlePress(p);
+            const QString id = m_editor->selectedId();
+            printf("SELECTED %s @ (%.3f,%.3f)\n", id.isEmpty() ? "EMPTY" : qPrintable(id), p.x(), p.y());
+            fflush(stdout);
+            m_editor->handleRelease(p);
+        }
+    }
+
     EditorWindow() {
         m_editor = new PESvgEditor(this);
         setCentralWidget(m_editor);
@@ -590,6 +607,13 @@ int main(int argc, char ** argv) {
         QTimer::singleShot(600, [&win, shot, drag]() {
             if (!drag.isEmpty()) win.driveDrag(drag);
             win.grab().save(shot);
+            QCoreApplication::quit();
+        });
+    }
+    const QString selectProbe = qEnvironmentVariable("PED_SELECT");
+    if (!selectProbe.isEmpty()) {
+        QTimer::singleShot(600, [&win, selectProbe]() {
+            win.probeSelection(selectProbe);
             QCoreApplication::quit();
         });
     }

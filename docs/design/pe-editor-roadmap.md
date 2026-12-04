@@ -283,6 +283,31 @@ palette click in the running app.
 R1, R2, R3 (alignment guides + grid snap), R6 (blank Metadata / blank-launch default) and the full
 measurement system **M1 (numeric X/Y/W/H) + M2 (on-canvas dimension labels) + M3 (rulers + origin + cursor)**
 are done. Next up: R5 (toolbox, the biggest) for creation, then R6 metadata/icon polish.
+
+### Two follow-ups found while re-verifying the measurement system (this session)
+- **The measurement chrome was never visible in the APP (fixed).** M1/M2/M3 were unit-tested and the
+  standalone tool rendered them, but the app's Parts Editor showed none of it. Root cause: every PE
+  status-bar builder (`initUnitsReadout`/`initSnapControls`/`initTextControls`/`initPositionControls`)
+  guards `if (m_statusBar == nullptr) return;`, but `m_statusBar` is assigned **only** by the base
+  `MainWindow::init()`, which `PEMainWindow::init()` deliberately overrides and skips -- so it was `nullptr`
+  and all five controls no-op'd silently. Fix: `if (m_statusBar == nullptr) m_statusBar = statusBar();`
+  before the builders (Qt's `QMainWindow::statusBar()` creates the bar on demand). **Meta-lesson: a
+  `nullptr` guard can quietly disable a whole feature; "the code is present + unit-tested" is NOT proof the
+  user can SEE it -- verify through the real app build + launch, not only the tool/unit tests.** This also
+  means the whole "spinning wheels" loop was partly a STALE-BINARY artifact: the app binary shown last
+  session predated M1/M2/M3 entirely. Always check `nm/strings <bin> | grep <new-symbol>` and the mtime
+  before concluding a change "didn't work."
+- **The RJ45 "square / circle / round middle" is NOT a selection-ranking bug.** Proven two ways: (1) a
+  mutation test restoring the OLD smallest-area-by-bbox ranking still selects the square (the ranking was
+  never the blocker -- an attempted "painted-area" rewrite of `hitTestId` was reverted as unproven);
+  (2) on the REAL part, `<rect id="square">` (5.2×5.2) and `connector0` (a pad of r≈2.55 centred inside it)
+  genuinely OVERLAP, so clicking the square where a pad covers it correctly selects the pad -- the only
+  pad-free pixels are the small corner triangles. Goldens `interaction_hollowOutlineYieldsToShapeInsideIt`
+  and `interaction_realRj45SquareIsSelectable` (drives the real `RJ45_TRXCOM.fzp` pcb through the production
+  loader + `handlePress`) now PIN this so the behaviour cannot regress. If the user still can't grab the
+  square, it is either the stale binary, or a request for **click-through cycling** between exactly-overlapping
+  shapes (a UX addition, not a fix) -- confirm before building it.
+
 Everything is on `feature/vector-editor`; commit each remaining slice as you go (Conventional Commits,
 `feat(partseditor):` / `fix(partseditor):` / `test(partseditor):`).
 
