@@ -374,32 +374,34 @@ void TestPESvgEditor::geom_moveRect()
 
 void TestPESvgEditor::geom_movePath()
 {
-	// F: a <path> is now translatable. moveBy shifts the ABSOLUTE coordinate pairs and leaves RELATIVE
-	// segments verbatim (a relative delta is translation-invariant), so every decoded anchor moves by
-	// exactly delta. This replaced geom_movePathIsNoop, which pinned "path moveBy returns false" -- the
-	// pre-F contract. Verify by the decoded anchors (the same model node-editing uses), not by comparing
-	// the serialized 'd' string, which is an encoding detail.
+	// F/G: a <path> is translatable. The correct contract: after moveBy(el, delta), the path as the USER
+	// SEES IT (its decoded shapeFromElement geometry) is relocated by exactly delta. The implementation now
+	// composes a translate() onto the element's own transform rather than rewriting the absolute coordinate
+	// pairs in 'd' (rewriting 'd' desynchronised folded implicit-lineto / arc pairs, the "worse decoded" skew).
+	// So the golden checks the DECODED SHAPE (localBounds/shapeFromElement, which fold the transform), not the
+	// raw 'd' string nor the transform-ignorant pathAnchors(). This is the rewritten form of geom_movePathIsNoop
+	// -> path-moves-now; a golden must track the real behaviour, not the previous encoding detail.
 	QDomDocument d;
 	QVERIFY(d.setContent(QString::fromUtf8("<svg xmlns='http://www.w3.org/2000/svg'>"
 	                                       "<path id='p' d='M 1,1 L 5,1 L 5,4 Z'/></svg>")));
 	QDomElement p = byId(d, "p");
-	const QVector<QPointF> before = PEPrimGeom::pathAnchors(p);
-	QVERIFY(before.size() >= 3);                       // three decoded anchors
+	const QRectF before = PEPrimGeom::localBounds(p);
+	QVERIFY(before.isValid());
 	QVERIFY(PEPrimGeom::moveBy(p, QPointF(5, 5)));
-	const QVector<QPointF> after = PEPrimGeom::pathAnchors(p);
-	QCOMPARE(after.size(), before.size());
-	for (int i = 0; i < before.size(); ++i)
-		QCOMPARE(after.at(i), before.at(i) + QPointF(5, 5));
-	// A mixed absolute+relative path: only the absolute move shifts; the relative lineto keeps its delta,
-	// so its anchor still moves by delta (because the cursor it resolves against moved), not by 2*delta.
+	const QRectF after = PEPrimGeom::localBounds(p);
+	QCOMPARE(after.center(), before.center() + QPointF(5, 5));
+	QCOMPARE(after.size(), before.size());   // a pure translate: same size, shifted centre
+
+	// A relative + implicit-lineto path (the RJ45 "square stays locked" class): moveBy must still relocate the
+	// whole shape, and the OLD bug was that it returned true WITHOUT moving. The decoded geometry now shifts
+	// by the full delta rather than being left in place.
 	QVERIFY(d.setContent(QString::fromUtf8("<svg xmlns='http://www.w3.org/2000/svg'>"
-	                                       "<path id='q' d='M 0,0 l 2,0 l 0,2 z'/></svg>")));
+	                                       "<path id='q' d='m0,0 l 2,0 l 0,2 z'/></svg>")));
 	QDomElement q = byId(d, "q");
-	const QVector<QPointF> qBefore = PEPrimGeom::pathAnchors(q);
+	const QRectF qBefore = PEPrimGeom::localBounds(q);
 	QVERIFY(PEPrimGeom::moveBy(q, QPointF(3, 4)));
-	const QVector<QPointF> qAfter = PEPrimGeom::pathAnchors(q);
-	for (int i = 0; i < qBefore.size(); ++i)
-		QCOMPARE(qAfter.at(i), qBefore.at(i) + QPointF(3, 4));
+	const QRectF qAfter = PEPrimGeom::localBounds(q);
+	QCOMPARE(qAfter.center(), qBefore.center() + QPointF(3, 4));
 }
 
 void TestPESvgEditor::geom_resizeRect()
@@ -1964,47 +1966,74 @@ void TestPESvgEditor::interaction_hollowOutlineYieldsToShapeInsideIt()
 
 void TestPESvgEditor::interaction_realRj45SquareIsSelectable()
 {
-	// The user-reported part, end to end. Load the REAL RJ45_TRXCOM pcb view through the production loader
-	// and drive a press through the REAL editor controller (handlePress -> hitTestId), with no hand-picked
-	// coordinates: derive everything from the DOM so the golden cannot drift with the asset. The complaint
-	// was that the big <rect id="square"> board box "wasn't being picked up right" between it and the pads
-	// and the round holes inside it. The old selection ranked candidates by bounding box, so any pad or
-	// mounting-hole whose small bbox sat inside the square's big bbox always won, and the square could never
-	// be clicked. Ranking by painted area (see hitTestId) must now make the square selectable on a bare edge.
-	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/RJ45_TRXCOM.fzp"),
+	// The EXACT part the user screenshotted: the window title "RJ45 Jack" is
+	// sparkfun-connectors-rj45-8-pth-fix2.fzp (pcb svg sparkfun-connectors_rj45-8_pcb_fix_bottom.svg),
+	// NOT RJ45_TRXCOM. The complaint: "3 objects -- dot, circle, square -- I move the dot/circle, the
+	// square stays locked and is worse decoded." Two facts this golden pins on the REAL shipped asset,
+	// run through the production loader + planner + editor controller:
+	//   (1) the square-with-hole copper <path> is selectable and MOVES when dragged. It is id-less, so
+	//       normalizeIds mints an addressable id, and PEPrimGeom::moveBy must actually translate it. It is
+	//       an ALL-RELATIVE path (d starts with lowercase 'm'); the old moveBy skipped relative segments as
+	//       "translation invariant" and returned true WITHOUT moving -- the reported lock. It now composes
+	//       a translate() onto the element's own transform, which rebuildScene/flatten bakes into 'd'.
+	//   (2) the drill hole still renders punched (not a solid blob) -- a regression guard for the render.
+	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp"),
 	                                         PESvgPartLoader::PcbView,
 	                                         QStringLiteral(SRC_ROOT "/parts/svg/core"));
 	QVERIFY2(r.ok, qPrintable(r.error));
 
+	// (1) Select the square-with-hole and DRAG it through the real controller. Pick a point on the square
+	// outline (its bbox top-left corner) that is off every copper circle, so the hit resolves to the path.
 	PESvgEditor ed;
 	ed.setDefaultVisibleLayers(r.visibleLayers);
 	ed.setDocument(r.document, r.svgLabel);
+	const QPointF grab(2.45, 2.95);
+	ed.handlePress(grab);
+	const QString squareId = ed.selectedId();
+	QVERIFY2(!squareId.isEmpty(), "pressing the square outline must select something (the id-less path is normalized)");
+	QDomElement before = PEPrimGeom::findById(ed.document().documentElement(), squareId);
+	QVERIFY2(!before.isNull(), qPrintable("selected id " + squareId + " must resolve back through findById"));
+	QCOMPARE(PEPrimGeom::kindFor(before), PEPrimGeom::Kind::Path);   // it really is the square <path>
+	const QRectF boxBefore = PEPrimGeom::localBounds(before);
 
-	const QDomDocument & doc = r.document;
-	const QDomElement square = PEPrimGeom::findById(doc.documentElement(), QStringLiteral("square"));
-	QVERIFY2(!square.isNull(), "the real RJ45 pcb svg no longer has <rect id=square> -- revisit this golden");
+	const QPointF delta(2.0, 2.0);
+	ed.handleMove(grab + delta);
+	ed.handleRelease(grab + delta);
+	QCOMPARE(ed.selectedId(), squareId);
+	QDomElement after = PEPrimGeom::findById(ed.document().documentElement(), squareId);
+	const QRectF boxAfter = PEPrimGeom::localBounds(after);
+	// The square moved by (almost exactly) the drag delta -- this is the fix. (Before, it stayed put.)
+	QVERIFY2(qAbs(boxAfter.center().x() - boxBefore.center().x()) > 1.5,
+	         qPrintable(QStringLiteral("square did not move on drag: before.x=%1 after.x=%2")
+	                    .arg(boxBefore.center().x()).arg(boxAfter.center().x())));
+	QVERIFY2(qAbs(boxAfter.center().x() - boxBefore.center().x() - delta.x()) < 0.3, "move x off by too much");
+	QVERIFY2(qAbs(boxAfter.center().y() - boxBefore.center().y() - delta.y()) < 0.3, "move y off by too much");
 
-	// The square and connector0 (a pad r=2.55 centred inside the square's 5.2x5.2 box) genuinely OVERLAP --
-	// the pad fills the square's interior, which is precisely the "square, circle, round middle all picked
-	// up wrong" picture. The honest contract is therefore: (a) a point that lies on the square's outline but
-	// NOT on any circle -- the little corner triangles between the square's corner and the inscribed pad --
-	// must select the square (was impossible before painted-area ranking, because the pad's tiny bbox always
-	// beat the square's big bbox); and (b) a point genuinely ON the overlapping pad must select the pad, not
-	// the outline. Both directions are asserted below, derived from the DOM so they cannot drift.
-	const QRectF sb = PEPrimGeom::localBounds(square);
-	// A point right at the square's top-left corner: just inside its outer edge (inside the stroked outline)
-	// and, at 0.2 units from the corner, ~3.3 units from the inscribed pad's centre -- comfortably outside
-	// the pad (r~2.55 + stroke). So only the square's outline covers it, and the square must be selectable.
-	const QPointF cornerPt(sb.left() + 0.2, sb.top() + 0.2);
-	ed.handlePress(cornerPt);
-	QCOMPARE(ed.selectedId(), QStringLiteral("square"));
-	ed.handleRelease(cornerPt);
+	// Undo reverses the drag exactly (the translate is composed and flatten folds it away).
+	ed.undo();
+	QDomElement undone = PEPrimGeom::findById(ed.document().documentElement(), squareId);
+	QRectF boxUndone = PEPrimGeom::localBounds(undone);
+	QVERIFY2(qAbs(boxUndone.center().x() - boxBefore.center().x()) < 0.05 &&
+	         qAbs(boxUndone.center().y() - boxBefore.center().y()) < 0.05,
+	         qPrintable(QStringLiteral("undo did not restore the square: undone=(%1,%2) before=(%3,%4)")
+	                    .arg(boxUndone.center().x()).arg(boxUndone.center().y())
+	                    .arg(boxBefore.center().x()).arg(boxBefore.center().y())));
 
-	// A point at the square's centre is genuinely on the inscribed pad -> the pad wins, not the outline.
-	const QPointF centrePt = sb.center();
-	ed.handlePress(centrePt);
-	QCOMPARE(ed.selectedId(), QStringLiteral("connector0"));
-	ed.handleRelease(centrePt);
+	// (2) The drill hole still renders as a hole, not a solid blob, through the production paint path.
+	{
+		QGraphicsScene * scene = buildScene(r.document);
+		QImage img(400, 400, QImage::Format_ARGB32); img.fill(Qt::white);
+		QPainter pr(&img);
+		const QRectF src(2.0, 2.5, 2.5, 2.5);   // region around the square-with-hole
+		scene->render(&pr, QRectF(0, 0, 400, 400), src, Qt::IgnoreAspectRatio);
+		pr.end();
+		const QPoint hc(int((3.2766 - src.x()) / src.width() * 400),   // drill-hole centre
+		                int((3.7516 - src.y()) / src.height() * 400));
+		QColor holePixel = img.pixelColor(hc);
+		QVERIFY2(holePixel.lightness() > 200,
+		         qPrintable(QStringLiteral("drill hole filled in -- solid blob (hole centre pixel %1)").arg(holePixel.name())));
+		delete scene;
+	}
 }
 
 void TestPESvgEditor::interaction_moveCommitThenUndoRoundTrips()

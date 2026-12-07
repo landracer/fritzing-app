@@ -83,6 +83,8 @@ static constexpr qreal kSnapPx = 4.0;
 // the ruler picks the smallest whose on-screen spacing clears kTickMinPx, so it always reads at any zoom.
 static constexpr qreal kRulerPx = 20.0;
 static constexpr qreal kTickMinPx = 40.0;
+// The selection marquee's stroke weight in device px (cosmetic), per the "thick black line" request.
+static constexpr qreal kSelectionPenPx = 2.0;
 static const qreal kRulerNice[] = { 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000 };
 
 // One PESelfPaintItem per planned unit (a leaf with an id, or an opaque art group), each self-painting its
@@ -112,11 +114,22 @@ public:
 		m_topBand  = new QWidget(this); m_topBand->setAutoFillBackground(true);
 		m_leftBand = new QWidget(this); m_leftBand->setAutoFillBackground(true);
 		m_badge    = new QLabel(this);  m_badge->setAlignment(Qt::AlignCenter);
+		// User request: the ruler "band" strip must not be an opaque solid that hides the ruler tick
+		// marks and the artwork underneath. The opaque fill was the whole complaint -- so the bands are
+		// now fully TRANSPARENT containers: the ruler ticks are painted directly in drawBackground below
+		// the overlay and are no longer occluded by the band. The band widget is still there so resize /
+		// geometry bookkeeping stays intact and the badge (which reads "in"/"mm"/...) can still show the
+		// unit at a fixed corner position.
 		QPalette bandPal = m_topBand->palette();
-		bandPal.setColor(QPalette::Window, QColor(0x33, 0x33, 0x33));
+		bandPal.setColor(QPalette::Window, Qt::transparent);
 		m_topBand->setPalette(bandPal); m_leftBand->setPalette(bandPal);
+		m_topBand->setAttribute(Qt::WA_NoSystemBackground, true);
+		m_leftBand->setAttribute(Qt::WA_NoSystemBackground, true);
+		// The unit badge keeps a subtle dark backdrop (so "in"/"mm" is legible) but is now translucent
+		// so a portion of the ruler corner underneath still shows through -- the request was to stop
+		// the badge from blocking the measurement marks. Alpha 0xa0 gives readable text without a solid box.
 		QPalette badgePal = m_badge->palette();
-		badgePal.setColor(QPalette::Window, QColor(0x2b, 0x2b, 0x2b));
+		badgePal.setColor(QPalette::Window, QColor(0x2b, 0x2b, 0x2b, 0xa0));
 		badgePal.setColor(QPalette::WindowText, QColor(0xd0, 0xd0, 0xd0));
 		m_badge->setAutoFillBackground(true); m_badge->setPalette(badgePal);
 		m_badge->setFont(QFont(m_badge->font().family(), 7));
@@ -1008,9 +1021,11 @@ void PESvgEditor::updateSelectionVisual()
 	// the scene (not parented) so it never inherits a transform -- geometry is already absolute.
 	const QRectF b = PEPrimGeom::localBounds(el);
 	if (!b.isValid()) return;
-	QPen pen(QColor(0x2a, 0xa0, 0xff));
-	pen.setWidth(0);
-	pen.setStyle(Qt::DashLine);
+	// User-requested: the selection marquee is a THICK SOLID BLACK outline (was a thin dashed cyan line,
+	// which read as a faint "blue tracking box"). Cosmetic so its weight stays constant at any zoom.
+	QPen pen(QColor(0x00, 0x00, 0x00));
+	pen.setWidthF(kSelectionPenPx);
+	pen.setStyle(Qt::SolidLine);
 	pen.setCosmetic(true);
 	m_selection = new QGraphicsRectItem(b);
 	m_selection->setPen(pen);

@@ -349,33 +349,58 @@ static bool bakeIntoPoints(QDomElement & element, const QTransform & transform, 
     return false;
 }
 
+// Re-encode a decoded QPainterPath as absolute 'M'/'L'/'C' commands. This is the lossless bake target:
+// the path is already in absolute scene geometry, and every genuine curve is a cubic (shapeFromElement's
+// arcToCubics turns elliptical arcs into cubics via cubicTo, so no ArcTo/SweepTo elements reach here),
+// so a re-decode of the emitted 'd' reproduces the same geometry exactly with no relative/implicit/arc
+// folding left to skew. Qt6 QPainterPath::Element has no CloseSubpath, so a subpath 'Z' is not re-emitted
+// here; closing is a fill-rule concern, not a geometry concern.
+static QString encodePainterPathAbsolute(const QPainterPath & path) {
+    QString out;
+    const int n = path.elementCount();
+    for (int i = 0; i < n; ) {
+        const QPainterPath::Element e = path.elementAt(i);
+        if (e.isMoveTo()) {
+            out += QStringLiteral("M%1 %2 ").arg(e.x).arg(e.y);
+            ++i;
+        } else if (e.isLineTo()) {
+            out += QStringLiteral("L%1 %2 ").arg(e.x).arg(e.y);
+            ++i;
+        } else if (e.isCurveTo()) {
+            // A QPainterPath cubic is stored as three elements: [c1x c1y][c2x c2y][endx endy], with
+            // isCurveTo() true on the FIRST element. Emit them once as an absolute 'C' and skip all three.
+            const QPainterPath::Element c1 = e;
+            const QPainterPath::Element c2 = path.elementAt(i + 1);
+            const QPainterPath::Element en = path.elementAt(i + 2);
+            out += QStringLiteral("C%1 %2 %3 %4 %5 %6 ").arg(c1.x).arg(c1.y).arg(c2.x).arg(c2.y).arg(en.x).arg(en.y);
+            i += 3;
+        } else {
+            // Unknown / not produced by shapeFromElement: fall back to a line so geometry is never lost.
+            // (Qt6 QPainterPath stores no close element, so subpath 'Z' is not re-emitted here; closing is
+            // handled by the fill-rule when the shape is painted and is not needed to preserve geometry.)
+            out += QStringLiteral("L%1 %2 ").arg(e.x).arg(e.y);
+            ++i;
+        }
+    }
+    return out.trimmed();
+}
+
 static bool bakeIntoPath(QDomElement & element, const QTransform & transform) {
     const QString d = element.attribute(QStringLiteral("d"));
-    PEPath path = PEPath::fromD(d);
-    if (!path.ok()) return false;
-    // Re-encode every resolved point (anchor + control points) in ABSOLUTE form through the transform.
-    // Every segment is emitted absolute (command letters kept, abs/rel normalized to absolute -- documented
-    // lossy-in-encoding-but-geometry-true behavior); the rendered geometry is exactly preserved.
-    const QVector<PEPathSegment> in = path.segments();
-    QVector<PEPathSegment> out;
-    QPointF cursor(0, 0);
-    for (const PEPathSegment & s : in) {
-        PEPathSegment ns;
-        if (s.command == QLatin1Char('Z') || s.command == QLatin1Char('z')) {
-            ns.command = s.command;   // close has no args
-        } else {
-            ns.command = s.command.toUpper();
-            ns.relative = false;
-            const QList<QPointF> pts = s.points(cursor);
-            for (const QPointF & p : pts) {
-                const QPointF mp = transform.map(p);
-                ns.args << mp.x() << mp.y();
-            }
-        }
-        out.append(ns);
-        cursor = s.anchor(cursor);
-    }
-    element.setAttribute(QStringLiteral("d"), PEPath::fromSegments(out).serialize());
+    if (d.trimmed().isEmpty()) return false;
+    // Decode to the SAME absolute QPainterPath the renderer paints -- shapeFromElement folds the element's
+    // own 'transform', resolves implicit-lineto runs, and turns elliptical arcs ('A'/'a') into cubic
+    // beziers. Then apply the requested bake transform on top and re-encode as absolute M/L/C/Z. This
+    // replaces an earlier segment-by-segment rewrite that (a) mis-resolved folded relative lineto pairs
+    // and (b) had no arc case at all -- so baking an <a>-bearing relative path (e.g. the RJ45 Jack
+    // square-with-hole 'd') smearing. A QPainterPath has no arcs or implicit pairs, so the re-encode is
+    // geometry-exact and safe to re-decode.
+    QPainterPath decoded;
+    if (!PETransform::shapeFromElement(element, decoded) || decoded.isEmpty()) return false;
+    decoded = transform.map(decoded);
+    const QString encoded = encodePainterPathAbsolute(decoded);
+    if (encoded.isEmpty()) return false;
+    element.setAttribute(QStringLiteral("d"), encoded);
     return true;
 }
 

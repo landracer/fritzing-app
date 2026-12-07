@@ -131,28 +131,20 @@ bool moveBy(QDomElement & element, QPointF delta)
             return true;
         }
         case Kind::Path: {
-            // A <path> is translated by shifting the ABSOLUTE coordinate pairs in its 'd'; a RELATIVE
-            // segment is a delta off the running cursor, so it is translation-invariant and left verbatim
-            // (shifting a relative pair would move the shape by delta AGAIN, once per pair). H shifts x, V
-            // shifts y, Z is a no-op. This is exactly the segment model PEPrimGeom's pathAnchors/editPathAnchor
-            // already decode against (pepath.cpp: anchor()/points() treat each arg pair as an absolute
-            // coordinate for absolute segments), so a translated path's anchors move by exactly `delta`.
-            const QString d = element.attribute(QStringLiteral("d"));
-            if (d.isEmpty()) return false;
-            PEPath path = PEPath::fromD(d);
-            if (!path.ok()) return false;
-            QVector<PEPathSegment> segs = path.segments();
-            for (PEPathSegment & s : segs) {
-                if (s.relative) continue;                       // invariant under translation
-                const QChar c = s.command;
-                if (c == QLatin1Char('Z') || c == QLatin1Char('z')) continue;
-                else if (c == QLatin1Char('H')) { if (!s.args.isEmpty()) s.args[0] += delta.x(); }
-                else if (c == QLatin1Char('V')) { if (!s.args.isEmpty()) s.args[0] += delta.y(); }
-                else { for (int i = 0; i < s.args.count(); ++i) s.args[i] += (i % 2 == 0) ? delta.x() : delta.y(); }
-            }
-            const QString newD = PEPath::fromSegments(segs).serialize();
-            if (newD.isEmpty()) return false;
-            element.setAttribute(QStringLiteral("d"), newD);
+            // A <path>'s 'd' cannot be safely shifted in place: PEPath::fromD preserves the author's exact
+            // command case / implicit-lineto folding, so rewriting only the leading moveto (or adding delta
+            // to the absolute start) desynchronises the folded relative lineto pairs that follow it -- the
+            // path smears, or (as the old "skip all relative segments" code did) an all-relative path does
+            // not move AT ALL even though moveBy returned true -- exactly the RJ45 Jack "square stays locked
+            // while the circle/dot move" report. The lossless, encoding-agnostic translation is the SVG
+            // idiom: compose translate(dx,dy) onto the element's own transform. PETransform::bakeIntoPath /
+            // inheritedTransform already fold that transform when the shape is decoded (shapeFromElement and
+            // localBounds both run through it), so the shape relocates by exactly `delta` and the 'd' is
+            // never touched. Undo stores the before/after 'transform' attribute string (see pesvgeditor.cpp),
+            // so reverting a move restores the original 'd' + transform intact.
+            const QString old = element.attribute(QStringLiteral("transform"));
+            const QString tr  = QStringLiteral("translate(%1,%2)").arg(QString::number(delta.x()), QString::number(delta.y()));
+            element.setAttribute(QStringLiteral("transform"), old.isEmpty() ? tr : (tr + QLatin1Char(' ') + old));
             return true;
         }
         default:
@@ -337,11 +329,19 @@ QRectF localBounds(const QDomElement & element)
         }
         case Kind::Path: {
             // A path's box is the bounding box of its decoded geometry. shapeFromElement returns the SAME
-            // absolute QPainterPath the renderer paints (and that flatten baked transforms into), so the
-            // marquee, the hit-test, and snapTargets all agree with the pixels -- rather than a hand-rolled
-            // anchor-only box that would ignore control-point bulge and under-cover curved art.
+            // absolute QPainterPath the renderer paints, but it deliberately ignores the element's own
+            // 'transform' attribute (ancestor transforms are already baked in by PETransform::flatten, but
+            // the element's OWN transform is only baked when flatten runs). A moveBy on a path composes a
+            // translate() onto that own transform, so localBounds must fold it too -- otherwise the box (and
+            // therefore the numeric X/Y/W/H readout, snap targets and undo verification) would not follow a
+            // freshly moved path until the next rebuild flattens it. Fold own transform onto the decoded path.
             QPainterPath path;
             if (!PETransform::shapeFromElement(element, path) || path.isEmpty()) return QRectF();
+            const QString own = element.attribute(QStringLiteral("transform"));
+            if (!own.isEmpty()) {
+                QTransform t;
+                if (PETransform::parseTransform(own, t)) path = t.map(path);
+            }
             return path.boundingRect();
         }
         default:

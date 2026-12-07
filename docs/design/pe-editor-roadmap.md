@@ -297,16 +297,48 @@ are done. Next up: R5 (toolbox, the biggest) for creation, then R6 metadata/icon
   means the whole "spinning wheels" loop was partly a STALE-BINARY artifact: the app binary shown last
   session predated M1/M2/M3 entirely. Always check `nm/strings <bin> | grep <new-symbol>` and the mtime
   before concluding a change "didn't work."
-- **The RJ45 "square / circle / round middle" is NOT a selection-ranking bug.** Proven two ways: (1) a
-  mutation test restoring the OLD smallest-area-by-bbox ranking still selects the square (the ranking was
-  never the blocker -- an attempted "painted-area" rewrite of `hitTestId` was reverted as unproven);
-  (2) on the REAL part, `<rect id="square">` (5.2×5.2) and `connector0` (a pad of r≈2.55 centred inside it)
-  genuinely OVERLAP, so clicking the square where a pad covers it correctly selects the pad -- the only
-  pad-free pixels are the small corner triangles. Goldens `interaction_hollowOutlineYieldsToShapeInsideIt`
-  and `interaction_realRj45SquareIsSelectable` (drives the real `RJ45_TRXCOM.fzp` pcb through the production
-  loader + `handlePress`) now PIN this so the behaviour cannot regress. If the user still can't grab the
-  square, it is either the stale binary, or a request for **click-through cycling** between exactly-overlapping
-  shapes (a UX addition, not a fix) -- confirm before building it.
+- **The RJ45 "square / circle / round middle" was a real `moveBy` bug + a real `bakeIntoPath` bug (an
+  earlier note here wrongly concluded "just stale binary" — it was NOT).** Re-verified against the EXACT
+  shipped asset (title "RJ45 Jack" is `sparkfun-connectors-rj45-8-pth-fix2.fzp`, svg
+  `sparkfun-connectors_rj45-8_pcb_fix_bottom.svg`, NOT `RJ45_TRXCOM`). The "square" is an all-relative
+  copper `<path>` `d='m2.33,2.81 1.88,0 0,1.88 -1.88,0 0,-1.88z M2.77,3.75 a0.5,0.5 …'` (outer square +
+  drill-hole arcs). Two independent bugs: (a) `PEPrimGeom::moveBy` for `Kind::Path` skipped every relative
+  segment as "translation invariant" — an all-relative path had nothing to shift, so it returned `true`
+  while leaving the shape exactly where it was (the reported "square stays locked"); (b) `bakeIntoPath`
+  uppercased the command letter and emitted `points(startCursor)` as one absolute `M`, which mis-resolved
+  the folded relative lineto pairs (they are deltas off a running pen, not absolute coordinates) and had
+  no arc case at all — so any transform-bake destroyed the drill hole. Fix: path `moveBy` composes a
+  `translate(dx,dy)` onto the element's OWN `transform` (the SVG idiom; lossless, encoding-agnostic, never
+  touches `d`); `bakeIntoPath` now DECODES via `shapeFromElement` (which folds implicit-lineto and turns
+  `A`/`a` into cubics) and re-encodes the `QPainterPath` as absolute `M`/`L`/`C` (`encodePainterPathAbsolute`);
+  `localBounds` for a Path folds the element's own `transform` so the numeric X/Y/W/H readout tracks the
+  move before the next flatten. Golden `interaction_realRj45SquareIsSelectable` drives a REAL drag through
+  the production loader + `handlePress/handleMove/handleRelease` and asserts the square moves by `delta`
+  AND undo restores it AND the drill hole still renders punched. The old `geom_movePath` golden pinned the
+  broken d-editing contract via transform-ignorant `pathAnchors()` — rewritten to check the decoded-shape
+  contract (`localBounds`). Full 94-test suite green. Meta-lesson: **a `moveBy` that returns `true` without
+  relocating anything is worse than one that returns `false`, and `bakeIntoPath`'s segment-by-segment
+  rewrite was a latent corruption of ANY transformed relative/arc path — the first feature to make it
+  reachable (path move) also exposed it.** A "fine because nobody hits it" code path is a loaded gun.
+- **The prior session's `interaction_hollowOutlineYieldsToShapeInsideIt` was the wrong diagnosis path.**
+  The user complaint was never about a hit-ranking tie between overlapping `connectorN`/`square` on the
+  RJ45 Jack: the "square" on this part is not a `<rect>` at all — it is an id-less all-relative `<path>`.
+  Ranking by bbox never mattered here because there was never a real `<rect id="square">`. Wrong-asset
+  fixture (RJ45_TRXCOM vs. sparkfun RJ45 Jack) sent a prior session off the rails; run real-planner code
+  against the EXACT reported title→fzp→svg, not a plausible neighbour.
+
+### UX tweaks shipped alongside the fix (this session, same surface)
+- **Selection marquee is now THICK SOLID BLACK** (`pesvgeditor.cpp` `updateSelectionVisual`): the previous
+  thin dashed cyan "tracking box" read as faint "blue" and was hard to see on copper-yellow PCB art; a
+  2-px cosmetic black line stays visible at any zoom and never competes with the copper colours.
+- **Ruler band strip is TRANSPARENT + unit badge translucent** (`pesvgeditor.cpp` `PEDimOverlay`): the
+  previous `0x33` opaque QWidget strip covered the ruler tick marks that `drawBackground`/`drawRulers`
+  paints *underneath* the overlay — the whole complaint about "hiding the measurement markers". The strip
+  is now a transparent container (`Qt::transparent` + `WA_NoSystemBackground`) that still pins the corner
+  badge for unit labelling, and the badge itself uses alpha `0xa0` so a portion of the ruler beneath shows
+  through. Ruler ticks no longer disappear behind the strip.
+
+### Two follow-ups found while re-verifying the measurement system (previous session, still valid)
 
 Everything is on `feature/vector-editor`; commit each remaining slice as you go (Conventional Commits,
 `feat(partseditor):` / `fix(partseditor):` / `test(partseditor):`).

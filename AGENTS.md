@@ -481,6 +481,48 @@ State-of-record at the time of writing:
   shipped resistor fzp) pins all four tabs rendering art. When a user says "fixing X broke Y" on this renderer,
   RE-RENDER ALL FOUR TABS as images before shipping -- do not trust any single number. Now 72 tests, green.
 
+  **The "RJ45 Jack" square-with-hole would not move (the real cause -- NOT the lightning-bolt/decode saga).**
+  A user screenshotted the app's "RJ45 Jack" tab: three objects (dot/circle/square), the square "stays locked"
+  when the others move, and reads as a solid blob. Two hard facts, both MEASURED against the EXACT shipped
+  asset (title -> fzp -> `<layers image>` svg): (1) the window title "RJ45 Jack" is
+  `sparkfun-connectors-rj45-8-pth-fix2.fzp` (pcb svg `sparkfun-connectors_rj45-8_pcb_fix_bottom.svg`), NOT
+  the `RJ45_TRXCOM` part a prior session had been golden-testing -- a wrong-asset fixture. (2) The "square" is
+  a copper **`<path>`** `d='m2.33,2.81 1.88,0 0,1.88 -1.88,0 0,-1.88z M2.77,3.75 a0.5,0.5 0 1 0 1,0 0.5,0.5 0
+  1 0 -1,0z'` (outer square + drill-hole arcs), and it RENDERS FINE in isolation (drill hole punched, verified
+  by scene-render pixel probe = white at the hole centre). The reported lock has TWO real bugs: (a) **path
+  `moveBy` returned `true` WITHOUT moving it.** `PEPrimGeom::moveBy` for `Kind::Path` skipped every relative
+  segment as "translation invariant" -- but an ALL-relative path (this one starts with lowercase `m`, every
+  segment relative) had nothing to shift, so `d` was rewritten identically and the shape stayed put while the
+  editor still marked it "moved". (b) **`bakeIntoPath` CORRUPTED a relative path on every flatten.** It
+  uppercased the command letter and emitted `points(startCursor)` as one absolute `M` -- but `points()` of a
+  folded `m x,y dx,dy ...` returns the raw delta numbers mis-resolved against a single cursor, so baking (which
+  `rebuildScene` runs on EVERY element, and a moveBy must survive) smeared the square and, worse, silently
+  destroyed the `a`-arc drill hole (it had NO arc case). Fix: path `moveBy` now composes a `translate(dx,dy)`
+  onto the element's OWN `transform` (the SVG idiom; lossless, encoding-agnostic -- never touches `d`), and
+  `bakeIntoPath` now DECODES via `shapeFromElement` (which folds implicit-lineto and turns `A`/`a` into cubics)
+  then re-encodes the `QPainterPath` as absolute `M`/`L`/`C` (`encodePainterPathAbsolute`) -- geometry-exact,
+  arcs survive, nothing re-folds. `localBounds` for a `Path` also folds the element's own `transform` (a move
+  must move the box before the next rebuild flattens it). Undo reverses the translate cleanly because
+  `flatten` folds `translate(+d)`/`translate(-d)` to identity and removes the attribute. **Meta-lessons:**
+  (a) **a move-by that returns `true` without relocating anything is worse than one that returns `false`** --
+  the editor commits an undo entry and the user sees a no-op; verify a move by the DECODED geometry
+  (`localBounds`/`shapeFromElement`), not the returned bool nor the raw `d`. (b) **`bakeIntoPath`'s
+  segment-by-segment rewrite was a latent corruption of ANY transformed relative/arc path, but only surfaced
+  once path-moveBy produced a transform** -- a "fine because nobody hits it" code path is a loaded gun; the
+  first feature that makes it reachable (path move) also exposes it. (c) **re-encode through a normalized
+  intermediate (`QPainterPath`: no arcs, no implicit pairs, no relative) beats re-emitting the source
+  encoding** -- the whole class of folding bugs is bypassed. (d) **Qt6 `QPainterPath::Element` has NO close
+  element** (`isMoveTo`/`isLineTo`/`isCurveTo` only; a cubic is 3 elements, `isCurveTo` flags the FIRST of
+  the 3, not the endpoint -- earlier notes here were wrong), so a path-encoder that scans elements must
+  skip `i+=3` on a curve and cannot re-emit `Z`. Rewrote the stale `geom_movePath` golden (pinned the old
+  d-editing contract, verified via transform-ignorant `pathAnchors`) to assert the decoded-shape contract;
+  added the end-to-end real-asset golden `interaction_realRj45SquareIsSelectable` (real drag through
+  handlePress/handleMove/handleRelease -> moved by delta -> undo restores -> hole still punched). Now 94 tests.
+  Also (user UX asks, same surface): the selection marquee is now a THICK SOLID BLACK cosmetic outline (was a
+  thin dashed cyan "tracking box"), and the ruler band strip is TRANSPARENT (was an opaque `0x33` strip that
+  covered the tick marks) with only the unit badge keeping a translucent backdrop -- a solid band over a ruler
+  hides the very marks it is supposed to frame.
+
   **R5 SCOPE DECISION (product owner, 2026): this IS the full-blown parts editor -- full old-PE parity + new.**
   Do NOT scope down to "edit-existing only." The definitive gap inventory + build plan is
   **`docs/design/pe-feature-gap-audit.md`** (read it before scoping any PE work). KEY FINDING there: the old
