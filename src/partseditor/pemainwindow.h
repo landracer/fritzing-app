@@ -268,6 +268,9 @@ protected:
 	int m_fileIndex;
 	// View ids in tab order (Breadboard, Schematic, PCB, Icon) -- iterated consistently across the class.
 	QList<ViewLayer::ViewID> m_viewOrder;
+	// The View > Show Rulers action, kept so its checked state can be seeded from the persisted
+	// partsEditorShowRulers preference (default on) instead of always starting unchecked.
+	QAction * m_rulersAction = nullptr;
 	ViewLayer::ViewID m_currentViewId;
 	QString m_userPartsFolderPath;
 	QString m_userPartsFolderSvgPath;

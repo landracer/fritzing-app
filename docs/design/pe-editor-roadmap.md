@@ -338,6 +338,24 @@ are done. Next up: R5 (toolbox, the biggest) for creation, then R6 metadata/icon
   badge for unit labelling, and the badge itself uses alpha `0xa0` so a portion of the ruler beneath shows
   through. Ruler ticks no longer disappear behind the strip.
 
+### Ruler chrome follow-ups (this session, locked in after the user re-tested the fix)
+- **Live cursor tick is now a thin BLACK device-space hairline** (`pesvgeditor.cpp` `PESvgEditorView::drawForeground`):
+  it was drawn inside `drawRulers` in SCENE coords with a NON-cosmetic pen, so at fit-zoom (scale ~3-6 px per
+  scene unit) a 1-scene-unit pen became a ~10-20 device-px-wide BLUE block — the user's "half an inch thick,
+  blocky blue boxes". It is now painted in `drawForeground` in DEVICE space (a fixed-length, `kCursorTickPenPx`
+  = 1px, cosmetic BLACK line), so it stays a hairline at any zoom. Golden `rulerCursorTickIsThinBlackHairline`
+  pins the thinness contract (the exact applied width isn't observable headlessly — `drawForeground` isn't
+  captured by `QWidget::render`, per the measurement-suite trap — so the public constant is the contract).
+  **Meta-lesson: a zoom-scaled chrome marker drawn in scene coords grows with the view; anything meant to be a
+  fixed-pixel marker must be cosmetic AND drawn in device space.**
+- **View ▸ Show Rulers is seeded from the persisted preference** (`pemainwindow.cpp`): the checkable action was
+  created but never seeded, so it always started UNCHECKED while the editors' `m_showRulers` defaults to `true`
+  — the reported "rulers show but the menu item reads unselected, so the toggle seems to do nothing till you
+  click it twice." It now seeds `setChecked(QSettings(partsEditorShowRulers, true))` under a `QSignalBlocker`
+  (so seeding doesn't fire the handler before every editor exists). **Meta-lesson: a checkable action bound to
+  a persisted default-on preference must seed its checked state from that preference, or its first click is a
+  no-op against an already-on feature.**
+
 ### Two follow-ups found while re-verifying the measurement system (previous session, still valid)
 
 Everything is on `feature/vector-editor`; commit each remaining slice as you go (Conventional Commits,

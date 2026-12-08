@@ -23,6 +23,8 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QMenu>
 #include <QFileDialog>
 #include <QKeySequence>
+#include <QSettings>
+#include <QSignalBlocker>
 
 #include "pemetadataview.h"
 #include "peconnectorsview.h"
@@ -302,6 +304,17 @@ void PEMainWindow::initPeMenu()
 	QAction * rulerAct = viewMenu->addAction(tr("Show &Rulers"));
 	rulerAct->setCheckable(true);
 	rulerAct->setStatusTip(tr("On-canvas rulers, origin marker and live dimension labels (px/in/mm/mil)"));
+	// Seed the checked state from the SAME persisted preference the editors read (default on). Without this
+	// the action always started unchecked while the rulers themselves defaulted to visible, so the first
+	// click appeared to do nothing (it checked the box but rulers were already on) and the item read as
+	// "not selected" despite the rulers showing -- the reported toggle desync. blockSignals so seeding does
+	// not fire the handler before every editor exists.
+	m_rulersAction = rulerAct;
+	{
+		const bool rulersOn = QSettings().value(QLatin1String(PESvgEditor::kRulersPreferenceKey), true).toBool();
+		const QSignalBlocker blocker(rulerAct);
+		rulerAct->setChecked(rulersOn);
+	}
 	connect(rulerAct, &QAction::toggled, this, [this](bool on) {
 		for (ViewLayer::ViewID vid : m_viewOrder)
 			if (PESvgEditor * e = editorFor(vid)) e->setRulersVisible(on);

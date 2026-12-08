@@ -327,6 +327,28 @@ protected:
 		drawRulers(painter, rect);   // M2/M3: rulers + origin + cursor, painted with the grid (under the art)
 	}
 
+	// M2: the live cursor tick rides the top/left ruler edges. It used to be painted in SCENE coords with a
+	// non-cosmetic pen inside drawRulers, so at fit-zoom on a part svg (scale ~ 3-6 px/scene-unit) the short
+	// marker was ~10-20 SCENE units long and the default 1-scene-unit pen ~10-20 device px WIDE -- the
+	// "blocky blue boxes half an inch thick" the user reported. Painted in DEVICE space via drawForeground
+	// instead: a thin (kCursorTickPenPx px) cosmetic BLACK line of fixed pixel length, so it stays a hairline
+	// at any zoom and is short enough not to read as a block. Black to match the ruler marks (not blue).
+	void drawForeground(QPainter * painter, const QRectF & rect) override
+	{
+		QGraphicsView::drawForeground(painter, rect);
+		if (!m_editor || !m_editor->rulersVisible()) return;
+		if (!m_editor->hasHover()) return;
+		const QPointF h = mapFromScene(m_editor->hoverPoint());        // hover point in VIEWPORT device px
+		const QMargins fm = viewportMargins();
+		const qreal band = kRulerPx;                                    // device px strip thickness
+		QPen cp(QColor(0x00, 0x00, 0x00)); cp.setWidthF(PESvgEditor::kCursorTickPenPx); cp.setCosmetic(true);
+		painter->setPen(cp);
+		// Top ruler: a vertical tick at the cursor's x, descending band*0.5 from the top margin.
+		painter->drawLine(QPointF(h.x(), fm.top()), QPointF(h.x(), fm.top() + band * 0.5));
+		// Left ruler: a horizontal tick at the cursor's y, extending band*0.5 from the left margin.
+		painter->drawLine(QPointF(fm.left(), h.y()), QPointF(fm.left() + band * 0.5, h.y()));
+	}
+
 	// M3: on-canvas rulers (top = X, left = Y) + origin marker, drawn in SCENE coordinates (like the grid's
 	// drawBackground) so the chrome is captured by a scene/grab render AND tracks the view transform for
 	// free. Tick spacing is computed in the current display unit via PEUnits so the numbers match the
@@ -372,14 +394,8 @@ protected:
 			painter->drawLine(QLineF(-c, 0, c, 0));
 			painter->drawLine(QLineF(0, -c, 0, c));
 		}
-
-		// M2: a live cursor tick riding the ruler edges -- the pointer's coordinate without the status bar.
-		if (m_editor->hasHover() && o.x() > kRulerPx) {
-			const QPointF h = m_editor->hoverPoint();
-			painter->setPen(QPen(QColor(0x2a, 0xa0, 0xff)));
-			painter->drawLine(QLineF(h.x(), sr.top(), h.x(), sr.top() + band * 0.5));
-			painter->drawLine(QLineF(sr.left(), h.y(), sr.left() + band * 0.5, h.y()));
-		}
+		// M2: the live cursor tick is NOT painted here -- it is drawn in device space by drawForeground so it
+		// stays a thin fixed-pixel line. (Painting it here in scene coords made it zoom-scaled and fat.)
 	}
 
 private:

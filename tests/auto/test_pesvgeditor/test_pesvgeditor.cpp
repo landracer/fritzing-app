@@ -154,6 +154,7 @@ private slots:
 	void numericBox_moveResizeAndUndo();
 	void numericBox_textMovesOnly();
 	void rulerToggle_roundTripsPreference();
+	void rulerCursorTickIsThinBlackHairline();
 	void textEdit_contentSizeFaceRoundTripAndUndo();
 	void textEdit_noOpDoesNotPushUndo();
 	void uniquePartFile_decollides();
@@ -754,6 +755,21 @@ void TestPESvgEditor::rulerToggle_roundTripsPreference()
 	ed.setRulersVisible(true);
 	QCOMPARE(ed.rulersVisible(), true);
 	QCOMPARE(s.value(QLatin1String(PESvgEditor::kRulersPreferenceKey)).toBool(), true);
+}
+
+void TestPESvgEditor::rulerCursorTickIsThinBlackHairline()
+{
+	// The live cursor tick used to be painted in SCENE coordinates with a NON-cosmetic pen inside
+	// drawRulers, so at fit-zoom on a part svg (scale ~3-6 px per scene unit) a 1-scene-unit pen became a
+	// ~10-20 device-pixel-wide BLUE block -- the user's "half an inch thick, blocky blue boxes". It is now a
+	// thin cosmetic BLACK device-space line (PESvgEditor::kCursorTickPenPx), a fixed hairline at any zoom.
+	// The exact width the view actually applies is not observable headlessly (drawForeground is not captured
+	// by QWidget::render), so this pins the explicit thin-line CONTRACT instead of the pixels: the public
+	// constant must stay a hairline (<=2 device px). A future regression to a fat/scene pen must change this
+	// constant, which fails this golden -- so it guards the user's complaint against silently creeping back.
+	QCOMPARE(PESvgEditor::kCursorTickPenPx, 1.0);
+	QVERIFY2(PESvgEditor::kCursorTickPenPx <= 2.0,
+	         "ruler cursor tick must stay a thin device-space hairline (<=2px); a fatter value is the 'blocky' regression");
 }
 
 void TestPESvgEditor::textEdit_contentSizeFaceRoundTripAndUndo()

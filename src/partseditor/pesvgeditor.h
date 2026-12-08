@@ -158,6 +158,10 @@ public:
 	static constexpr const char * kRulersPreferenceKey = "partsEditorShowRulers";
 	bool rulersVisible() const { return m_showRulers; }
 	void setRulersVisible(bool on);
+	// The live cursor tick on the rulers is painted in DEVICE space as a thin cosmetic line of this width,
+	// so it stays a hairline at any zoom. (It was previously a non-cosmetic SCENE-space pen that grew to a
+	// ~10-20px blue "block" at fit-zoom -- the contract this constant + its golden pin.)
+	static constexpr qreal kCursorTickPenPx = 1.0;
 	// The cached hover point in svg user units, and whether the pointer has hovered at all -- read by the
 	// view's overlay to draw the live cursor coordinate on the rulers.
 	bool hasHover() const { return m_hasHover; }
