@@ -32,6 +32,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "petransform2d.h"
 #include "pelayoutstate.h"
 #include "penode.h"
+#include "perenderstate.h"
 #include "pedocument.h"
 
 #endif // PEENGINE_PEENGINE_H

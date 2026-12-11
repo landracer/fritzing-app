@@ -119,8 +119,33 @@ public:
     Kind kind() const override { return Kind::Element; }
     const PELayoutState & state() const { return m_state; }
     void setState(const PELayoutState & s) { m_state = s; }
+    // Resolved references (the loader fills these at load so S3/S4 never re-resolve
+    // by id -- rewrite 5.6). A ref that pointed at a real node has the pointer set.
+    void setResolvedFill(PEElement * s) { m_fillServer = s; }
+    void setResolvedStroke(PEElement * s) { m_strokeServer = s; }
+    void setResolvedClip(PEElement * c) { m_clipNode = c; }
+    void setResolvedMask(PEElement * m) { m_maskNode = m; }
+    void setResolvedMarkerStart(PEElement * m) { m_markerStart = m; }
+    void setResolvedMarkerMid(PEElement * m) { m_markerMid = m; }
+    void setResolvedMarkerEnd(PEElement * m) { m_markerEnd = m; }
+    PEElement * fillServer() const { return m_fillServer; }
+    PEElement * strokeServer() const { return m_strokeServer; }
+    PEElement * clipNode() const { return m_clipNode; }
+    PEElement * maskNode() const { return m_maskNode; }
+    PEElement * markerStart() const { return m_markerStart; }
+    PEElement * markerMid() const { return m_markerMid; }
+    PEElement * markerEnd() const { return m_markerEnd; }
 protected:
     PELayoutState m_state;   // resolved once at load; read at paint/hit-test
+    // Resolved node handles (null = no ref / unresolved). These are the structural
+    // result of S2: every url(#id) is resolved ONCE into a pointer, never re-looked-up.
+    PEElement * m_fillServer = nullptr;
+    PEElement * m_strokeServer = nullptr;
+    PEElement * m_clipNode = nullptr;
+    PEElement * m_maskNode = nullptr;
+    PEElement * m_markerStart = nullptr;
+    PEElement * m_markerMid = nullptr;
+    PEElement * m_markerEnd = nullptr;
 };
 
 // rect/circle/ellipse/line/polyline/polygon/path. localPath() decoded in S3 from

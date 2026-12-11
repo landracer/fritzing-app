@@ -244,7 +244,7 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
 
 ## 6. STATUS
 
-- **Phase:** **S0 (value layer) + S1 (parser/typed DOM/cascade) DONE and green.**
+- **Phase:** **S0 (value layer) + S1 (parser/typed DOM/cascade) + S2 (render-state/paint-server/clip/mask/marker/use) DONE and green.**
   - **S0** — `src/partseditor/peengine/` holds the typed value layer: `pepaint` (PEColor/PEPaint +
     color/paint/enum parsers), `pelength` (PELength+resolve, PENumberPercentage, parseNumber/NumberList/
     PointList), `petransform2d` (parseTransform). Pure QtCore, headless, golden-tested in
@@ -255,19 +255,27 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
     per-node local `QTransform`), `pedocument` (`PEDocument::load` walks the `QDomDocument` → typed tree,
     merges raw presentation attrs (spec 0) with `style=` declarations (spec 1, 2 if `!important`) so style
     wins, resolves the cascade ONCE per node, and `IdNormalizer::mint` gives every id-less leaf a unique
-    stable id). `test_peengine` is now **24 tests green**.
+    stable id).
+  - **S2** — `perenderstate` (`PERenderState` composing `parent.current() * local`, pre-multiply, never
+    baked; `resolveFill/resolveStroke` → `PEPaintServer`; `markerTransform`; `hasCycleReference`) and the
+    `pedocument` second pass that builds an `id→node` map during the walk then resolves every
+    `fill/stroke/clip-path/mask/marker url(#id)` to a **node pointer** (so S3/S4 never re-resolve by id) and
+    expands `<use href="#id">` by deep-cloning the target's subtree (one level). `test_peengine` is now
+    **28 tests green** (`paintServer_fillUrlResolvesToGradient`, `clipMaskMarker_resolveToNodes`,
+    `use_deepClonesTarget`, `use_cycleGuardSkipsSelf`).
 - **Trap caught in S0 (a non-negotiable to carry forward):** SVG `transform` composes by
   **pre**-multiplication — an earlier command is the *ancestor* frame of a later one. So
   `translate(10,10) scale(2)` maps a point by scaling it first, then translating (map(0,0)=(10,10)).
   A naive `m = m * local` (post-multiply) scales the translate's origin and yields (20,20). The
   golden `transform_composesInOrder` pins the correct (10,10) result; do not "fix" it to 20.
-- **S1 traps:** (1) a `QDomDocument::setContent` fixture MUST quote attribute values (`id="r"`, not `id=r`)
+- **S1/S2 traps:** (1) a `QDomDocument::setContent` fixture MUST quote attribute values (`id="r"`, not `id=r`)
   or the root parses with **zero children** (looks like a loader bug — it's a bad fixture). (2) `color` is
   resolved before `fill`/`stroke` so `currentColor` resolves. (3) children are `std::vector`, not `QList`,
-  because `QList<unique_ptr>` cannot instantiate a move-only element's copy path.
-- **Next:** **S2 — `PERenderState`** (the composed transform chain, `parent.currentTransform() * local`,
-  never flattened) + paint-server resolve (`resolvePaintServer`) + clip/mask/marker + `use`/`href` clone.
-  Golden: a nested-transform rect selects+moves correctly; a gradient fill resolves; a clip cuts; a marker
-  draws; a `use` clones. Do NOT touch app wiring until the engine is whole.
+  because `QList<unique_ptr>` cannot instantiate a move-only element's copy path. (4) `<use>` expansion is a
+  **snapshot clone** — the cloned subtree is not re-walked, so a `use`→`use`→target chain stays bounded.
+- **Next:** **S3 — `localPath()` per kind.** rect(rx/ry)/circle/ellipse/line/polyline/polygon/path (full
+  command table: implicit-repeat M/L/H/V/C/S/Q/T + arcs)/text(font-metric). Golden: the shipped resistor
+  schematic body (9 id-less `<line>`s → 9 nodes) and icon disc (self-closing arc) and near-full arc don't
+  explode; mutation-test each against the OLD broken decoder.
 - **On completion:** rewrite `docs/design/pe-selfpaint-renderer.md` to point here (it documents the
   stack this replaces); this doc becomes the reference for *all* future parts-editor work.

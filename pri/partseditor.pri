@@ -73,6 +73,7 @@ HEADERS += \
     src/partseditor/peengine/pelayoutstate.h \
     src/partseditor/peengine/penode.h \
     src/partseditor/peengine/pedocument.h \
+    src/partseditor/peengine/perenderstate.h \
     src/partseditor/peengine/peengine.h
 
 
@@ -125,5 +126,6 @@ SOURCES += \
     src/partseditor/peengine/petransform2d.cpp \
     src/partseditor/peengine/pelayoutstate.cpp \
     src/partseditor/peengine/penode.cpp \
-    src/partseditor/peengine/pedocument.cpp
+    src/partseditor/peengine/pedocument.cpp \
+    src/partseditor/peengine/perenderstate.cpp
 

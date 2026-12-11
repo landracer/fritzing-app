@@ -22,6 +22,9 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <QDomElement>
 #include <QRegularExpression>
+#include <functional>
+#include <vector>
+#include <utility>
 
 namespace PEEngine {
 
@@ -72,7 +75,8 @@ QString PEDocument::IdNormalizer::mint(const QString & base) {
 
 // Forward decl.
 static void walkElement(const QDomElement & el, PEElement * parentEl, const PELayoutState & parentState,
-                        PEDocument::IdNormalizer & norm, PEDocument::IdNormalizer & leafCounter);
+                        PEDocument::IdNormalizer & norm, PEDocument::IdNormalizer & leafCounter,
+                        QHash<QString, PEElement*> & byId);
 
 static std::unique_ptr<PEElement> makeTypedElement(const QDomElement & el, PEElement * parentEl) {
     const QString tag = el.tagName();
@@ -82,8 +86,18 @@ static std::unique_ptr<PEElement> makeTypedElement(const QDomElement & el, PEEle
     return std::make_unique<PEContainerElement>(parentEl, tag);   // g/svg/switch/a/defs/...
 }
 
+// Resolve `url(#id)` -> the id string (without '#'), or "" if not a url() form.
+static QString refTarget(const QString & v) {
+    if (v.compare(QLatin1String("none"), Qt::CaseInsensitive) == 0) return QString();
+    const int lp = v.indexOf(QLatin1Char('('));
+    const int hash = v.indexOf(QLatin1Char('#'));
+    if (lp < 0 || hash < 0 || hash > v.indexOf(QLatin1Char(')'), lp)) return QString();
+    return v.mid(hash + 1, v.indexOf(QLatin1Char(')'), lp) - hash - 1);
+}
+
 static void walkElement(const QDomElement & el, PEElement * parentEl, const PELayoutState & parentState,
-                        PEDocument::IdNormalizer & norm, PEDocument::IdNormalizer & leafCounter) {
+                        PEDocument::IdNormalizer & norm, PEDocument::IdNormalizer & leafCounter,
+                        QHash<QString, PEElement*> & byId) {
     const QString tag = el.tagName();
     auto e = makeTypedElement(el, parentEl);
 
@@ -92,6 +106,8 @@ static void walkElement(const QDomElement & el, PEElement * parentEl, const PELa
     const bool leaf = isPaintLeaf(tag);
     e->setId(!rawId.isEmpty() ? rawId : (leaf ? leafCounter.mint() : QString()));
     Q_UNUSED(norm);
+    if (e->id().isEmpty()) e->setId(leafCounter.mint(QStringLiteral("pe")));  // guarantee a lookup key
+    byId.insert(e->id(), e.get());
 
     // transform stays raw on the node (composed by the paint walk; never baked).
     const QString tAttr = el.attribute(QStringLiteral("transform"));
@@ -101,18 +117,15 @@ static void walkElement(const QDomElement & el, PEElement * parentEl, const PELa
     }
 
     // Merge raw presentation attrs (spec 0) with style= declarations (spec 1/2) so
-    // a style= declaration wins over a presentation attribute (CSS cascade). The
-    // resolved value is stored raw on the node; the cascade is computed once here.
-    QHash<QString, QString> merged = e->rawAttributes();   // starts empty for a fresh node
+    // a style= declaration wins over a presentation attribute (CSS cascade).
+    QHash<QString, QString> merged = e->rawAttributes();
     for (const QString & a : presentationAttrs())
         if (el.hasAttribute(a)) merged.insert(a, el.attribute(a));   // spec 0
     if (el.hasAttribute(QStringLiteral("style"))) {
         QHash<QString, QString> fromStyle;
         parseStyleDeclarations(el.attribute(QStringLiteral("style")), fromStyle);
-        // style= overrides the presentation attribute: apply AFTER, overwriting.
         for (auto it = fromStyle.cbegin(); it != fromStyle.cend(); ++it) merged.insert(it.key(), it.value());
     }
-    // Geometry attrs are stored as raw attrs too (read by S3 via geom()).
     static const QStringList geomAttrs = {"x","y","width","height","rx","ry","cx","cy","r",
                                           "x1","y1","x2","y2","points","d","href","xlink:href"};
     for (const QString & a : geomAttrs)
@@ -120,51 +133,87 @@ static void walkElement(const QDomElement & el, PEElement * parentEl, const PELa
     for (auto it = merged.cbegin(); it != merged.cend(); ++it) e->setRawAttribute(it.key(), it.value());
 
     // Resolve THIS element's state from the parent's resolved state + merged attrs.
-    if (auto * g = dynamic_cast<PEGraphicsElement *>(e.get()))
+    PELayoutState inherit;
+    if (auto * g = dynamic_cast<PEGraphicsElement *>(e.get())) {
         g->setState(PELayoutState::resolveAttrs(parentState, merged));
+        inherit = g->state();
+    } else {
+        inherit = PELayoutState::resolveAttrs(parentState, merged);
+    }
 
-    // Recurse: children inherit this element's resolved state and composed transform.
+    // Recurse: children inherit `inherit`.
     for (QDomNode n = el.firstChild(); !n.isNull(); n = n.nextSibling()) {
-        if (n.isElement()) {
-            const QDomElement child = n.toElement();
-            // child's parent resolved state: this node's (already set above).
-            const PELayoutState childParent =
-                dynamic_cast<PEGraphicsElement*>(e.get()) ? dynamic_cast<PEGraphicsElement*>(e.get())->state()
-                                                          : PELayoutState{};   // containers carry no state; pass through?
-            // For a container, inherit the parent state unchanged (containers don't paint,
-            // but their presentation props still inherit down -- so resolve into a temp).
-            PELayoutState inherit = childParent;
-            if (!dynamic_cast<PEGraphicsElement*>(e.get())) {
-                // a container's own presentation attrs still cascade to children
-                inherit = PELayoutState::resolveAttrs(parentState, merged);
-            }
-            walkElement(child, e.get(), inherit, norm, leafCounter);
-        } else if (n.isText() && isTextLeaf(tag)) {
-            // text content stored as a raw attr for S3/S5 layout.
+        if (n.isElement())
+            walkElement(n.toElement(), e.get(), inherit, norm, leafCounter, byId);
+        else if (n.isText() && isTextLeaf(tag))
             static_cast<PETextElement*>(e.get())->setRawAttribute(QStringLiteral("#text#"), n.toText().data());
-        }
     }
 
     if (parentEl) parentEl->addChild(std::move(e));
 }
 
+// After the tree is built and every node registered by id, resolve every url(#id)
+// reference to its node pointer, and expand every <use href="#id"> into a deep
+// clone of its target (self-reference skipped -- rewrite 2.4).
+static void resolveRefs(PEElement * e, const QHash<QString, PEElement*> & byId);
+
+static void resolveRefs(PEElement * e, const QHash<QString, PEElement*> & byId) {
+    if (auto * g = dynamic_cast<PEGraphicsElement*>(e)) {
+        const PELayoutState & s = g->state();
+        const auto fill = g->rawAttribute(QStringLiteral("fill"));
+        if (!fill.isEmpty()) { const QString t = refTarget(fill); if (!t.isEmpty()) g->setResolvedFill(byId.value(t, nullptr)); }
+        const QString stroke = g->rawAttribute(QStringLiteral("stroke"));
+        if (!stroke.isEmpty()) { const QString t = refTarget(stroke); if (!t.isEmpty()) g->setResolvedStroke(byId.value(t, nullptr)); }
+        if (!s.clipPathRef.isEmpty()) g->setResolvedClip(byId.value(s.clipPathRef, nullptr));
+        if (!s.maskRef.isEmpty())     g->setResolvedMask(byId.value(s.maskRef, nullptr));
+        if (!s.markerStartRef.isEmpty()) g->setResolvedMarkerStart(byId.value(s.markerStartRef, nullptr));
+        if (!s.markerMidRef.isEmpty())   g->setResolvedMarkerMid(byId.value(s.markerMidRef, nullptr));
+        if (!s.markerEndRef.isEmpty())   g->setResolvedMarkerEnd(byId.value(s.markerEndRef, nullptr));
+    }
+    for (auto & c : e->children())
+        if (auto * ce = dynamic_cast<PEElement*>(c.get())) resolveRefs(ce, byId);
+}
+
+// Expand <use> by deep-cloning the target's subtree into the use node. A use whose
+// target is itself is skipped (no infinite recursion); a missing target contributes
+// nothing. Nested <use> inside a clone is NOT re-expanded (one-level clone).
+static void expandUse(PEElement * root, const QHash<QString, PEElement*> & byId) {
+    std::vector<PEElement*> useNodes;
+    std::function<void(PEElement*)> collect = [&](PEElement * e) {
+        if (e->tagName().compare(QLatin1String("use"), Qt::CaseInsensitive) == 0)
+            useNodes.push_back(e);
+        for (auto & c : e->children())
+            if (auto * ce = dynamic_cast<PEElement*>(c.get())) collect(ce);
+    };
+    collect(root);
+    for (PEElement * useEl : useNodes) {
+        QString href = useEl->rawAttribute(QStringLiteral("href"));
+        if (href.isEmpty()) href = useEl->rawAttribute(QStringLiteral("xlink:href"));
+        const QString target = href.startsWith(QLatin1Char('#')) ? href.mid(1) : href;
+        PEElement * targetEl = byId.value(target, nullptr);
+        if (!targetEl || targetEl == useEl) continue;   // missing target or self -> skip
+        targetEl->cloneChildrenInto(useEl);
+        useEl->setLocalTransform(useEl->localTransform() * targetEl->localTransform());
+    }
+}
+
 std::unique_ptr<PEElement> PEDocument::load(const QDomDocument & doc) {
     const QDomElement root = doc.documentElement();
-    IdNormalizer idNorm;        // for minted ids on id-less leaves
+    IdNormalizer idNorm;
     PEDocument::IdNormalizer leaf;
-    // We keep two counters so a minted id and an authored id never collide by space;
-    // a single counter over the tree order is stable across rebuild/undo (rewrite 5.6).
-    auto tree = std::unique_ptr<PEElement>();
-    // The root <svg> is a container; walk its children, threading the initial state.
+    QHash<QString, PEElement*> byId;
     auto rootEl = std::make_unique<PEContainerElement>(nullptr, root.tagName());
     if (!root.attribute(QStringLiteral("id")).isEmpty()) rootEl->setId(root.attribute(QStringLiteral("id")));
+    byId.insert(rootEl->id(), rootEl.get());
     const QString tAttr = root.attribute(QStringLiteral("transform"));
     if (!tAttr.isEmpty()) { QTransform t; if (parseTransform(tAttr, &t)) rootEl->setLocalTransform(t); }
     for (QDomNode n = root.firstChild(); !n.isNull(); n = n.nextSibling())
         if (n.isElement())
-            walkElement(n.toElement(), rootEl.get(), PELayoutState{}, idNorm, leaf);
-    tree = std::move(rootEl);
-    return tree;
+            walkElement(n.toElement(), rootEl.get(), PELayoutState{}, idNorm, leaf, byId);
+    // resolve all url(#id) refs + expand <use> once the id map is complete.
+    resolveRefs(rootEl.get(), byId);
+    expandUse(rootEl.get(), byId);
+    return std::unique_ptr<PEElement>(std::move(rootEl));
 }
 
 } // namespace PEEngine

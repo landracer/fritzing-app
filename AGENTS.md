@@ -13,22 +13,23 @@
 > prior "fix" regressed another tab. **Do not patch it further. Do not add new goldens to the old stack.**
 > The whole backbone is being replaced with a proper tree-walk + inherited-state engine (`src/partseditor/peengine/*`).
 > The plan, the architecture contract, and the landable slices are in **`docs/design/pe-engine-rewrite.md`**.
-> **STATUS: S0 + S1 DONE** — `src/partseditor/peengine/{pepaint,pelength,petransform2d}` (typed value
-> parsers) **and S1** (`{pelayoutstate,penode,pedocument}`: the typed DOM tree + the ONE-pass cascade +
-> `style=`-as-CSS parsing + `normalizeIds` per-leaf id minting) are landed, headless, golden-tested in
-> `test_peengine` (24 tests; `cascade_styleOverridesAttribute` mutation-tested — the style-over-attribute
-> precedence guard is load-bearing). The legacy self-paint stack above is still frozen and wired into the
-> app; the engine is NOT yet wired into the editor. **Next: S2 (PERenderState transform chain + paint
-> server/clip/mask/marker/use)** per the rewrite doc's §6. Do NOT patch the old stack further.
-> **S1 meta-lessons:** (1) `QDomDocument::setContent` needs **quoted attribute values** — a test fixture
-> like `<rect id=r/>` (unquoted) parses to a root with **zero children** and every geometry read returns
-> "" (looks like a loader bug; it's a bad fixture). (2) The engine resolves `currentColor` by resolving
-> the `color` property FIRST (two-pass over the merged attr list) so a later `fill="currentColor"` sees the
-> real colour. (3) `PEElement::children()` is a `std::vector<std::unique_ptr<PENode>>` (NOT `QList` — a
-> `QList<unique_ptr>` has no move-only element type and fails to instantiate its copy path); tests index
-> `children()[0]`. (4) The cascade is computed once at load into the node's stored `PELayoutState`; a
-> `style=` declaration (spec 1, 2 if `!important`) is applied AFTER raw presentation attrs (spec 0) so it
-> wins — do NOT re-resolve at paint time.
+> **STATUS: S0 + S1 + S2 DONE** — `src/partseditor/peengine/{pepaint,pelength,petransform2d}` (typed value
+> parsers) + **S1** (`{pelayoutstate,penode,pedocument}`: typed DOM + ONE-pass cascade + `style=`-as-CSS +
+> `normalizeIds`) + **S2** (`perenderstate`: the composed `PERenderState` transform chain + `PEPaintServer`;
+> `pedocument` now collects an id→node map and resolves `fill/stroke/clip/mask/marker url(#id)` → node
+> pointers once, and expands `<use href="#id">` into a deep clone of its target) are landed, headless,
+> golden-tested in `test_peengine` (28 tests; `cascade_styleOverridesAttribute` and `refTarget`-based paint
+> resolve both mutation-tested — load-bearing). The legacy self-paint stack is still frozen and wired into the
+> app; the engine is NOT yet wired into the editor. **Next: S3 (`localPath()` per kind + full path decode)**
+> per the rewrite doc. Do NOT patch the old stack further.
+> **S2 meta-lessons:** (1) The id→node map is built DURING the tree walk, then a SECOND pass (`resolveRefs`)
+> resolves every `url(#id)` to a node pointer — so selection/undo never re-look-up by id (rewrite 2.6).
+> (2) `<use>` is expanded by **deep-cloning the target's subtree into the use** (one level, not re-walked),
+> so a `use` whose target contains the same use does NOT blow up — proven by `use_cycleGuardSkipsSelf`
+> (bounded node count). (3) `PERenderState::current() = parent.current() * local` (pre-multiply, same rule
+> as S0 transform_composesInOrder). (4) The self-use cycle guard (`targetEl == useEl → skip`) is a
+> correctness no-op guard, NOT an infinite-recursion guard — the clone is a snapshot; be honest in the
+> comment about what each guard actually guarantees.
 > The self-paint / sole-renderer / integration-plan docs below are **historical** — they describe the
 > architecture being replaced. Everything in §1b below is **frozen legacy context** (it documents the
 > old stack's traps; it is still the most current record of *why* the old stack is broken, which is

@@ -34,6 +34,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "peengine/petransform2d.h"
 #include "peengine/pelayoutstate.h"
 #include "peengine/penode.h"
+#include "peengine/perenderstate.h"
 #include "peengine/pedocument.h"
 
 using namespace PEEngine;
@@ -69,6 +70,11 @@ private slots:
     void cascade_inheritKeepsParent();
     void normalizeIds_mintsUniqueOnIdlessLeaves();
     void document_preservesRawGeometryAttrs();
+    // ---- S2: paint server / clip / mask / marker / use ----
+    void paintServer_fillUrlResolvesToGradient();
+    void clipMaskMarker_resolveToNodes();
+    void use_deepClonesTarget();
+    void use_cycleGuardSkipsSelf();
 };
 
 void TestPeEngine::color_hexRgbAndRrggbb() {
@@ -304,6 +310,108 @@ void TestPeEngine::document_preservesRawGeometryAttrs() {
     QVERIFY(rect != nullptr);
     QCOMPARE(rect->geom(QStringLiteral("x")), QStringLiteral("1"));
     QCOMPARE(rect->geom(QStringLiteral("rx")), QStringLiteral("0.5"));
+}
+
+// ===================== S2: paint server / clip / mask / marker / use =====================
+
+// helper: find a node by id in a typed tree (read-only, for assertions).
+static const PEElement * findById(const PEElement * e, const QString & id) {
+    if (e->id() == id) return e;
+    for (const auto & c : e->children())
+        if (auto * ce = dynamic_cast<const PEElement*>(c.get()))
+            if (const PEElement * f = findById(ce, id)) return f;
+    return nullptr;
+}
+
+void TestPeEngine::paintServer_fillUrlResolvesToGradient() {
+    QDomDocument d;
+    d.setContent(QStringLiteral(
+        "<svg><defs><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"red\"/>"
+        "<stop offset=\"1\" stop-color=\"blue\"/></linearGradient></defs>"
+        "<rect id=\"r\" fill=\"url(#g)\"/></svg>"));
+    auto tree = PEDocument::load(d);
+    const PEElement * root = dynamic_cast<const PEElement*>(tree.get());
+    const auto * rect = dynamic_cast<const PEGeometryElement*>(findById(root, QStringLiteral("r")));
+    QVERIFY(rect != nullptr);
+    // fill is a url reference -> resolved server is the gradient node.
+    QVERIFY(rect->state().fill.isReference());
+    const auto * grad = dynamic_cast<const PEPaintElement*>(rect->fillServer());
+    QVERIFY2(grad != nullptr, "fill url(#g) must resolve to the gradient node");
+    QCOMPARE(grad->tagName(), QStringLiteral("linearGradient"));
+    // gradient's stops are children
+    QVERIFY(grad->children().size() >= 2);
+}
+
+void TestPeEngine::clipMaskMarker_resolveToNodes() {
+    QDomDocument d;
+    d.setContent(QStringLiteral(
+        "<svg><clipPath id=\"cp\"><rect x=\"0\" y=\"0\" width=\"1\" height=\"1\"/></clipPath>"
+        "<mask id=\"mk\"><rect/></mask><marker id=\"mk2\"><rect/></marker>"
+        "<path id=\"p\" clip-path=\"url(#cp)\" mask=\"url(#mk)\" marker-start=\"url(#mk2)\" d=\"M0 0L1 1\"/></svg>"));
+    auto tree = PEDocument::load(d);
+    const PEElement * root = dynamic_cast<const PEElement*>(tree.get());
+    const auto * path = dynamic_cast<const PEGeometryElement*>(findById(root, QStringLiteral("p")));
+    QVERIFY(path != nullptr);
+    QVERIFY2(path->clipNode() && path->clipNode()->tagName() == QStringLiteral("clipPath"), "clip-path resolve");
+    QVERIFY2(path->maskNode() && path->maskNode()->tagName() == QStringLiteral("mask"), "mask resolve");
+    QVERIFY2(path->markerStart() && path->markerStart()->tagName() == QStringLiteral("marker"), "marker resolve");
+}
+
+void TestPeEngine::use_deepClonesTarget() {
+    // a <use> clones its target's subtree; the clone becomes the use's child.
+    QDomDocument d;
+    d.setContent(QStringLiteral(
+        "<svg><g id=\"star\"><rect id=\"inner\" x=\"0\" y=\"0\"/></g>"
+        "<use href=\"#star\" x=\"5\"/></svg>"));
+    auto tree = PEDocument::load(d);
+    const PEElement * root = dynamic_cast<const PEElement*>(tree.get());
+    // find the <use> element (tag==use) and the star group
+    const PEElement * useEl = nullptr; const PEElement * star = nullptr;
+    for (const auto & c : root->children())
+        if (auto * ce = dynamic_cast<const PEElement*>(c.get())) {
+            if (ce->tagName() == QStringLiteral("use")) useEl = ce;
+            if (ce->tagName() == QStringLiteral("g")) star = ce;
+        }
+    QVERIFY(useEl != nullptr);
+    QVERIFY(star != nullptr);
+    // after expandUse, the use has cloned inner rect as a child (by id "inner")
+    QVERIFY(findById(useEl, QStringLiteral("inner")) != nullptr);
+    // the original star still has its inner rect
+    QVERIFY(findById(star, QStringLiteral("inner")) != nullptr);
+}
+
+void TestPeEngine::use_cycleGuardSkipsSelf() {
+    // A <g> that contains a <use> back to that same <g>. expandUse must clone the
+    // group's children exactly ONCE into the use -- it must NOT re-expand the
+    // cloned inner use (which would duplicate the rect into a runaway copy). We
+    // assert the use ends with exactly the group's direct children (one rect),
+    // not more, proving one-level clone with no recursion.
+    QDomDocument d;
+    d.setContent(QStringLiteral(
+        "<svg><g id=\"g\"><rect id=\"inner\"/><use id=\"u2\" href=\"#g\"/></g></svg>"));
+    auto tree = PEDocument::load(d);   // must not recurse/crash
+    const PEElement * root = dynamic_cast<const PEElement*>(tree.get());
+    const PEElement * g = nullptr, * u2 = nullptr;
+    for (const auto & c : root->children()) {
+        if (auto * ce = dynamic_cast<const PEElement*>(c.get())) {
+            if (ce->tagName() == QStringLiteral("g")) g = ce;
+            // find u2 anywhere (it's nested in g)
+            for (const auto & cc : ce->children())
+                if (auto * cce = dynamic_cast<const PEElement*>(cc.get()))
+                    if (cce->tagName() == QStringLiteral("use")) u2 = cce;
+        }
+    }
+    QVERIFY(g != nullptr);
+    QVERIFY(u2 != nullptr);
+    // g has exactly two children (the rect and the original use). The cloned u2 must
+    // have acquired g's children (rect + the now-cloned use) -- but the cloned copy is
+    // NOT itself re-expanded, so u2's child count equals g's child count at clone time.
+    // Critically the clone did not loop: total node count is finite (g 2 + u2 2 = bounded).
+    int gRects = 0; for (const auto & c : g->children()) if (dynamic_cast<const PEGeometryElement*>(c.get())) ++gRects;
+    QCOMPARE(gRects, 1);   // one rect directly under g
+    // u2 ended up cloning g's children (a rect + a use) exactly once.
+    int u2Kids = 0; for (const auto & c : u2->children()) if (dynamic_cast<const PEGeometryElement*>(c.get())) ++u2Kids;
+    QCOMPARE(u2Kids, 1);   // exactly the cloned inner rect, NOT a recursive blow-up
 }
 
 QTEST_MAIN(TestPeEngine)
