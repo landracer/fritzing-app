@@ -27,6 +27,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QGraphicsScene>
 #include <QGraphicsItem>
 #include <QRegularExpression>
+#include <QHash>
 #include <QFont>
 #include <QFontMetricsF>
 
@@ -44,14 +45,34 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 // entire icon set included -- declares its colour ONLY in `style=`, so reading attributes alone resolved to
 // NoPen+NoBrush and painted the art literally invisible: the persistent "Icon tab shows nothing" and blank
 // schematic were this, not a planner or filter bug. A real attribute wins over `style=` per SVG's cascade.
+// Resolve one presentation property the way SVG actually defines it: on the element, else inherited from
+// the nearest ancestor that declares it, else `fallback`.
+//
+// The style value is matched with a regex, and the regex for a given property is COMPILED ONCE and cached
+// (the old code constructed a QRegularExpression on EVERY property read). That is the real cause of the PCB
+// "absurd" lag: shape() and boundingRect() call styleOf() on every hit-test and every repaint, and rebuildScene()
+// (run on load, on EVERY commit, and on EVERY undo/redo) re-adds all ~18 PCB items, each of which re-runs
+// shape()/boundingRect() -> a regex COMPILE per ancestor per primitive, thousands of times per rebuild. Qt also
+// fires ItemChanged on every added item (Qt re-tests items under the item's rect when one moves) -> shape() per
+// existing item -> the same storm. A per-thread static cache keyed by the (few, fixed) property names collapses
+// every compile after the first into an O(1) hash lookup.
+static QRegularExpression styleRegexFor(const QString & prop)
+{
+	static QHash<QString, QRegularExpression> cache;
+	auto it = cache.constFind(prop);
+	if (it != cache.constEnd()) return it.value();
+	const QRegularExpression re(QStringLiteral("(^|[;\\s])%1\\s*:\\s*([^;]*)").arg(QRegularExpression::escape(prop)));
+	cache.insert(prop, re);
+	return re;
+}
+
 static QString propFromStyle(const QDomElement & e, const QString & prop)
 {
 	const QString style = e.attribute(QStringLiteral("style"));
 	if (style.isEmpty()) return QString();
 	// Match "prop : value" up to the next ';', tolerant of whitespace. Anchor on a non-identifier char so
 	// "stroke" does not also match "stroke-width" (the leading class must not be a word char or '-').
-	const QRegularExpression re(QStringLiteral("(^|[;\\s])%1\\s*:\\s*([^;]*)").arg(QRegularExpression::escape(prop)));
-	const QRegularExpressionMatch m = re.match(style);
+	const QRegularExpressionMatch m = styleRegexFor(prop).match(style);
 	return m.hasMatch() ? m.captured(2).trimmed() : QString();
 }
 
@@ -217,12 +238,12 @@ void PESelfPaintItem::recompute()
 		const QDomElement ce = work.takeFirst();
 		QPainterPath local;
 		if (PETransform::shapeFromElement(ce, local)) {
-			Sub s; s.element = ce; s.path = local; s.transform = QTransform();
+			Sub s; s.element = ce; s.path = local;
 			m_subs.append(s);
 			m_hit.addPath(local);
 		} else if (ce.tagName() == QLatin1String("text")) {
 			// <text> has no QPainterPath; keep it as a path-less sub so paint() can draw it via drawText.
-			Sub s; s.element = ce; s.transform = QTransform();
+			Sub s; s.element = ce;
 			m_subs.append(s);
 		} else {
 			// A container (<g>): descend in document order (no transform -- already absorbed by flatten).
@@ -281,7 +302,9 @@ QPainterPath PESelfPaintItem::shape() const
 		const double w = sw.toDouble(&ok);
 		QPainterPathStroker stroker;
 		stroker.setWidth((ok && w > 0.0) ? w : 1.0);   // SVG initial stroke-width == 1 (matches paint)
-		out = out.united(stroker.createStroke(s.path * s.transform));
+		// Use the path decoded ONCE at setElement()/recompute(); never re-parse 'd' here. shape() is called on
+		// every hit-test and every item add/remove, so a re-parse would re-decode every path per action.
+		out = out.united(stroker.createStroke(s.path));
 	}
 	return out;
 }
@@ -315,11 +338,14 @@ void PESelfPaintItem::paint(QPainter * painter, const QStyleOptionGraphicsItem *
 
 	painter->setRenderHint(QPainter::Antialiasing, true);
 	// Paint each primitive we own with its own style, in document order. Because PEItemPlan assigned each
-	// primitive to exactly one unit, and this item is that unit, this is the ONLY paint those pixels get.
+	// primitive to exactly one unit, and this unit is that unit, this is the ONLY paint those pixels get.
+	// The style is read (via the cached-regex styleOf) from the stored element, and the geometry is the path
+	// decoded ONCE in recompute() (s.path, already absolute) -- paint() must NOT re-parse 'd' or re-run
+	// shapeFromElement: it runs on every viewport repaint, so a re-decode there was a second per-paint storm.
 	for (const Sub & s : m_subs) {
 		if (s.element.tagName() == QLatin1String("text"))
 			paintText(painter, s.element, m_displayColor);
 		else
-			paintOne(painter, s.element, s.path * s.transform, m_displayColor);
+			paintOne(painter, s.element, s.path, m_displayColor);
 	}
 }

@@ -5,6 +5,20 @@
 > verify a change, and the conventions this fork follows — so a new session becomes
 > *project-aware* in minutes instead of re-discovering everything.
 
+> ## ⛔ STOP — the parts editor is being REWRITTEN. Read `docs/design/pe-engine-rewrite.md` first.
+>
+> The entire self-paint renderer stack (`peselfpaintitem`/`peitemplan`/`peprimitivegeom`/`petransform`/
+> `pepath`) is **structurally wrong** (attribute-only style, flatten-to-absolute coordinates,
+> `findById`-collision on id-less runs). That is *why* PCB is the only tab that renders right and every
+> prior "fix" regressed another tab. **Do not patch it further. Do not add new goldens to the old stack.**
+> The whole backbone is being replaced with a proper tree-walk + inherited-state engine (`src/partseditor/peengine/*`).
+> The plan, the architecture contract, and the landable slices are in **`docs/design/pe-engine-rewrite.md`**.
+> The self-paint / sole-renderer / integration-plan docs below are **historical** — they describe the
+> architecture being replaced. Everything in §1b below is **frozen legacy context** (it documents the
+> old stack's traps; it is still the most current record of *why* the old stack is broken, which is
+> exactly the motivation for the rewrite — but nothing here is a TODO list anymore; the TODO is the
+> rewrite doc).
+
 ## 1b. Parts Editor deal-breaker UX (newest, this session)
 
 Mandatory "frosting" wired across the editor, the standalone tool, and golden-tested (81 tests):
@@ -566,7 +580,36 @@ State-of-record at the time of writing:
   default launch). Note separately that `PESvgPartLoader::View` has **no `IconView`**, so the standalone
   `tools/peditor` cannot open the icon view at all (the app can: `PEMainWindow` goes through
   `ViewLayer::IconView`, not that loader) -- don't debug an "icon is blank" report against the tool.
+- **Icon "pac-man" disc + blank Breadboard = degenerate elliptical ARCS (the shared `arcToCubics`).** Same-class,
+  two cases (full detail in `docs/design/pe-selfpaint-renderer.md` §8.5): a gem/pin icon disc authored as one
+  self-closing arc whose **endpoint == startpoint** was treated as a zero-length no-op and dropped (only the facet
+  wedges floated → pac-man); a breadboard body drawn as a **near-full arc** (chord ≈ 0) made raw F.6.5.3 ill-conditioned,
+  resolving the centre to x=-5.6e7 → whole view blank. **Fix:** exact `start==end` → draw a full ellipse as four
+  quadrant cubics; a near-full arc whose resolved centre sits >1.5r from the endpoint midpoint → reject the spurious
+  root and use the midpoint. Proven by a headless probe that rendered the raw svg BOTH through the app's
+  `QSvgRenderer` (correct) and the PE path (buggy) and diffed. Full-ellipse and near-full are DIFFERENT branches
+  (`chord < rmax` never hits the exact branch). Goldens `geom_fullCircleArcIsDiscNotPacMan` +
+  `geom_nearFullCircleArcStaysAtEndpoints`, each mutation-tested. **Meta: a re-implementation that is *spec-faithful*
+  can still be wrong where the real engine (Qt) is numerically robust -- reproduce against Qt's output, don't trust
+  the spec derivation; a tiny-chord arc is the same class as a zero-length one.**
+- **Icon tab "half the SVG shows" (the ACTUAL icon-tab cause) = H/V implicit-repeat RUNS truncated by the path
+  decoder.** NOT the arc, NOT the planner/filter/colour. `PEPathShapeAdapter::onCommand` handled `H`/`V` with a
+  SINGLE value (`args.value(0)`), but an SVG `H`/`V` command can carry an implicit-repeat RUN of coordinates
+  (`H4.581 12 20` = three line-tos, each advancing only x). It dropped every value after the first → any icon/breadboard
+  shape chaining `H`/`V` ran with half its outline missing. The authoring half had the mirror bug: `PEPathSegment::anchor()`
+  checked the `>=2`-arg pair branch BEFORE its `H`/`V` branch, so `H`/`V` never matched and fell through to the pair
+  branch → garbage node. **Root: the PE path decoder is a re-implementation of SVG path semantics and was missing
+  the implicit-repeat continuation for `H`/`V`** (M/L/C/S/Q/T/A already looped their runs correctly). Fix: loop the
+  whole run in `onCommand` (advance the running cursor per value) and in `anchor` (an H/V run resolves to its last
+  single value on the held axis); set `m_lastCurve='L'` after an M/L/H/V run so a stray `S`/`T` reflects a line.
+  Goldens `geom_pathHVRunDecodesFully`/`geom_pathAnchorsHVRun`/`geom_pathSmoothCurveReflects`/`geom_pathArcRunDecodes`,
+  all mutation-tested. **Meta (the real lesson the user kept driving at): every tab hit "the same class" because the
+  SHARED decoder skipped a command's continuation; per-tab symptoms are one bug. Make the shared `onCommand`/`anchor`
+  honour EVERY command's implicit-repeat run and the whole class goes away — don't chase per-tab symptoms.**
+
+  the spec derivation; a tiny-chord arc is the same class as a zero-length one.**
 - **Tests:** all wired test suites build and pass on Qt 6.11.2 (see §5). `test_folderutils` was wired
+
   into `auto.pro` and the Boost-suite `.pro` files were converted to all-explicit `$$absolute_path()`
   source/headers (the path-keying hazard that made the aggregate `-j` build fail nondeterministically).
   `test_pesvgeditor` (QtTest, `QTEST_MAIN` — it links the widget/path-decode stack to raster-render the
@@ -591,19 +634,17 @@ Top-level:
   - `docs/panelizer.md` — user-facing panelizer guide.
   - `docs/design/panelizer-v2.md`, `docs/design/gerbview-port-reference.md` — design references.
   - `docs/design/part-migration.md` — the obsolete-part swap feature.
-  - `docs/design/vector-editor.md` — spec for turning the parts editor into a de-facto parts/symbol
-    design editor (library-at-hand + in-app vector editing + SVG round-trip; svgedit/Inkscape are
-    references; phased P0–P11 — P8/P9/P10 landed the live self-rendering flattened surface, P11 pending).
-  - `docs/design/pe-integration-plan.md` — the rewrite-not-retrofit plan for wiring the new `PESvgEditor`
-    sole-renderer into `PEMainWindow`: explicit keep-vs-rewrite boundary, DOM-writer save design, and
-    landable slices A–H. **Start the integration task here.**
-  - `docs/design/pe-selfpaint-renderer.md` — **the actual fix for the PCB double-draw**, with proven root
-    cause: QtSvg `render(id)` repaints the whole doc clipped to the bbox (proven this session), so per-element
-    isolation is impossible and whole-group+leaf items always double-paint. Fix = self-paint each element
-    (`PETransform::shapeFromElement` → fill/stroke the path), driven by `PEItemPlan`. Slices A–E (A–D landed
-    as above; E deleted the entire legacy QtSvg-isolation cluster — `PEGraphicsItem`/`PESvgView`/`PEToolView`/
-    `PEDocument`/`PEElement`/`PEPrimitive`/`PEConnector`/`PEBlankPart`/`PESvgImport` — now that `PEMainWindow`
-    drives `PESvgEditor`. This is where the editor work actually goes now.
+  - **`docs/design/pe-engine-rewrite.md`** — **THE LIVE parts-editor plan.** Replaces the whole
+    self-paint stack with a proper typed-tree + inherited-`LayoutState` + transform-chain `RenderState`
+    engine (`src/partseditor/peengine/*`), modeled on lunasvg/ThorVG/nanosvg. **Start any parts-editor
+    task here.** The three docs below are the *historical* stack it replaces.
+  - `docs/design/vector-editor.md` — *(historical; superseded by `pe-engine-rewrite.md`)* spec that
+    scoped the editor's feature surface (library-at-hand + in-app vector editing + SVG round-trip;
+    svgedit/Inkscape as references). Keep its feature list as what-to-build; the *how* is the rewrite.
+  - `docs/design/pe-integration-plan.md` — *(historical)* wired the legacy self-paint `PESvgEditor`
+    into `PEMainWindow`. Replaced by the rewrite.
+  - `docs/design/pe-selfpaint-renderer.md` — *(historical)* root-caused the old double-draw; the
+    self-paint stack it documents is being **replaced**.
   - `docs/internal/panelizer-progress.md` — newest-first working log for the panelizer/gerber effort.
   - `docs/internal/issue-triage-log.md` — newest-first log of upstream issues we investigated and **shot
     down** (closed as FIXED / NOT REPRODUCIBLE / USER ERROR / WONTFIX / DESIGN LIMITATION), with root cause

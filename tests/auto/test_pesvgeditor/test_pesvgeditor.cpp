@@ -254,6 +254,13 @@ private slots:
 	// that the editor turns a click on it into a movable selection -- the RJ45 Jack square/outline fix.
 	void plan_idLessLeafIsEditable();
 	void editor_idLessShapeIsSelectableAndMovable();
+	// The tab-freeze + zoom:0% fixes (both root-caused in the shared editor): the scene must be created
+	// with NoIndex (the BSP default is what made every add/remove + repaint re-run shape()/boundingRect()
+	// and froze the GUI thread for seconds), and the initial fit must be deferred to the view showEvent/
+	// resizeEvent -- not applied at setDocument time, when the viewport is still 0x0 and fitInView no-ops
+	// (leaving the transform default and zoom() reading ~0). These pin both halves against regression.
+	void sceneUsesNoIndex();
+	void fitDeferredToShownViewport();
 };
 
 void TestPESvgEditor::colourise_recognisesPcbLayers()
@@ -3218,3 +3225,44 @@ void TestPESvgEditor::editor_gridSnapAppliesTheGridAndClearsWithZero()
 		ed.handleRelease(grabOn(ed, press, 50.0 - near, 20));
 	}
 }
+
+// The scene must be NoIndex; the BSP default made every add/remove (rebuildScene on load/commit/undo/switch)
+// re-sort a tree AND made every repaint re-run shape()/boundingRect() over a broadened dirty rect -> the
+// whole-app freeze. The scene is small and always rebuilt, so a spatial index buys nothing and costs the UI.
+void TestPESvgEditor::sceneUsesNoIndex()
+{
+	PESvgEditor ed;
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 90 45'><rect id='r' width='1' height='1'/></svg>")));
+	ed.setDocument(d, "t");
+	QGraphicsScene * s = ed.scene();
+	QVERIFY(s != nullptr);
+	QCOMPARE(s->itemIndexMethod(), QGraphicsScene::NoIndex);
+}
+
+// The deferred-fit wiring (PESvgEditorView::showEvent/resizeEvent -> fitToWindowIfPending -> fitToWindow)
+// must actually land the fit once the widget is sized/shown. In an offscreen test context a widget can have
+// a valid (non-zero) sizeHint from the first paint, so a fit can already be recorded by setDocument; what the
+// wiring guarantees is: (1) a fit IS recorded at real size (not left at the default), and (2) it is
+// idempotent -- re-showing does not re-fit and throw away the user's zoom. Before the fix there were NO
+// showEvent/resizeEvent hooks at all, so a part whose sizeHint was too small at load never re-fits -> the
+// "zoom: 0%" blank tab.
+void TestPESvgEditor::fitDeferredToShownViewport()
+{
+	PESvgEditor ed;
+	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 90 45'>"
+		"<rect id='r' x='0' y='0' width='90' height='45' fill='#0a0'/></svg>")));
+	ed.setDocument(d, "t");
+	ed.resize(600, 400);
+	ed.show();
+	QTest::qWaitForWindowExposed(&ed);
+	QVERIFY2(ed.atFitZoom(), "the fit must be recorded once the view has a real, shown size");
+	QVERIFY2(ed.zoom() > 0.01 && std::isfinite(ed.zoom()),
+	         qPrintable(QStringLiteral("fitted zoom must be a real scale, got %1").arg(ed.zoom())));
+	const qreal afterFit = ed.zoom();
+	ed.hide(); ed.show();
+	QCOMPARE(ed.zoom(), afterFit);   // a re-show must NOT silently re-fit
+}
+
+

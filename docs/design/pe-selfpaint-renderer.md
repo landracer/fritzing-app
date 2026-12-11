@@ -1,5 +1,12 @@
 # Parts Editor — self-paint renderer (the real sole-renderer landing)
 
+> **⛔ SUPERSEDED — being rewritten. This document describes the stack being REPLACED.** The self-paint
+> renderer (`peselfpaintitem`/`peitemplan`/`peprimitivegeom`/`petransform`/`pepath`) is structurally
+> broken (attribute-only style, flatten-to-absolute, `findById`-collision on id-less runs) — that is the
+> root cause the rewrite addresses. **Read `docs/design/pe-engine-rewrite.md` (the live plan) instead.**
+> Everything below is **historical** — it is the best record of *why* the old stack fails (and thus the
+> requirements the rewrite must satisfy), not a task list. Do not patch the code it describes.
+
 > **Read me.** How the PCB double-draw was actually fixed. A–E are **landed** (A render, B rewiring, C
 > hit-test/move/undo, D selection chrome + path node-edit, E dead-code sweep deleting the legacy cluster). No new
 > libs, no greenfield — QtSvg-item isolation is impossible, so the editor self-paints.
@@ -171,5 +178,61 @@ wrong part or a lying metric. Discipline, now codified:
 - **After any shared-renderer change, re-RENDER ALL FOUR TABS as images before shipping.**
 - Test-scale is load-bearing: a sub-pixel rounded arc / thin arc edge is unresolvable at 1:1 — render zoomed.
 
-`test_pesvgeditor` is now **74 green** and is the regression fence for all of the above. Treat a green suite as
+`test_pesvgeditor` is now **97 green (now 101 after §8.6)** and is the regression fence for all of the above. Treat a green suite as
 necessary but not sufficient — the four-tab image re-render is the final gate for the render path.
+
+**8.5 The "pac-man" icon disc + blank breadboard = arc endpoints that coincide (or nearly do).**
+The DB25M part's Icon tab showed pins as **pac-man** glyphs (a coloured disc with a wedge knocked out) and its
+Breadboard tab was blank. Both were the SAME class: the geometry is drawn with elliptical **arcs whose endpoints
+coincide (icon disc) or nearly coincide (breadboard body)**, and `arcToCubics` mishandled both:
+- **Icon (exact `start == end`).** A gem/pin disc is authored as one self-closing arc (`a r,r 0 1 1 0,0`, the
+  endpoint lands back on the start). SVG 1.1 **F.6.5.6**: equal arc endpoints are a FULL ELLIPSE, not a
+  zero-length no-op. The old code did `if (start == end) return;` and DROPPED the disc, so the base circle under
+  the four coloured facet wedges vanished → the bare wedges floated alone → "pac-man." **Fix:** when
+  `start == end`, draw the full ellipse centred on `start` as four exact quadrant cubics (`k = 4/3·tan(π/8)`).
+- **Breadboard (near-full, `chord << r`).** The body is `a 7517,7517 0 1 1 -0.02,-17.72` — start and end differ
+  by a hair. Raw F.6.5.3 is **ill-conditioned as the chord →0**: the centre's sqrt numerator and denominator both
+  →0 and their ratio is noise, so the centre resolved to **x = -5.6e7** (off-canvas → blank tab). **Fix:** for a
+  near-full arc, if the resolved centre is absurdly far (>1.5r) from the endpoint midpoint — clearly the spurious
+  root of the degenerate quadratic — fall back to the midpoint, the only centre consistent with a near-full circle.
+- **Proof, not guesswork:** a headless probe fed the RAW view bytes both to the app's `QSvgRenderer` and to the
+  PE planner+flatten+paint path, rastered both, and diffed. `QSvgRenderer` painted the near-full arc's disk at
+  x≈111000; the raw-F.6 (and the buggy PE) put it at x=-5.6e7 — Qt is robust here, the raw formula is not. That
+  is why the guard rejects the far root rather than trusting the ratio.
+- **The `start==end` early-out is NOT the same as `chord < rmax`.** A near-full arc has start ≠ end, so it never
+  touches the full-ellipse branch; it needs the far-root rejection in the general path. Golden for each:
+  **`geom_fullCircleArcIsDiscNotPacMan`** (self-closing arc → full disc bbox) and
+  **`geom_nearFullCircleArcStaysAtEndpoints`** (tiny-chord arc → stays near its endpoints, not ±millions). Both
+  were mutation-tested: restoring `if (start==end) return;` fails the first; disabling the `chord < rmax` guard
+  fails the second.
+
+**8.6 "Only half the icon SVG shows" = H/V implicit-repeat RUNS were truncated (the real icon-tab cause).**
+The user's repeated report was the ICON tab rendering only half its art, exactly the class the PCB tab once had.
+Root cause — NOT a planner/filter/colour bug and NOT an arc: **`PEPathShapeAdapter::onCommand` handled `H`/`V`
+with a single value.** SVG lets ONE `H`/`V` command carry an implicit-repeat RUN of coordinates ("`H4.581 12 20`"
+= three horizontal line-tos; each advances only x). The decoder read `args.value(0)` once and DROPPED every value
+after the first, so any path whose outline chains `H`/`V` runs (nearly every icon/breadboard shape uses absolute
+`H`/`V` heavily) rendered with half its outline missing. `V`/`H` are everywhere in real library art — this is why
+the same bug class reappeared on the icon tab after the tab's art was authored differently than the PCB's.
+- **The authoring path had the mirror bug:** `PEPathSegment::anchor()` had `if (args.count() >= 2) {… pair …}`
+  checked BEFORE its `H`/`V` single-coord branches, so an `H`/`V` segment never matched those branches and fell
+  through to the pair branch (mis-resolving the single value). A node-edit grip would snap to garbage.
+- **Systemic lesson (the real one):** the PE path decoder is a *re-implementation* of SVG path semantics and drifted
+  on the **implicit-repeat continuation** for `H`/`V` (the `S`/`T`/`A` cases and the M/L run were already handled
+  and correct; H/V were not). The app's own flattener sidesteps it by *preprocessing H/V away*, so the shared
+  "guts" the PE was supposed to mirror actually normalises H/V to L at load — the PE must honour the full run.
+  **Rule: any per-command decode must loop the whole implicit-repeat run and advance the running cursor per group,
+  for EVERY command, not just M/L.** `m_lastCurve` is set to `'L'` after an M/L/H/V run so a following `S`/`T`
+  reflects a line (== current point) rather than a stale curve control.
+- **Goldens (all mutation-tested):** `geom_pathHVRunDecodesFully` (a square authored purely from `M`/`V`/`H` decodes
+  to the full box — reverting to the single-value decode loses the right edge), `geom_pathAnchorsHVRun` (the H/V
+  node anchors are `(0,0),(10,0),(10,10)` — reverting to the pair-branch-for-HV falls through and mis-resolves),
+  `geom_pathSmoothCurveReflects` (S reflects the prior cubic; top<-1 proves a real bulge, not a line),
+  `geom_pathArcRunDecodes` (two folded half-arcs trace a full circle; dropping the second flattens it).
+- **This is why "fix X, break Y" kept happening:** each tab's art exercises a different path command, and the shared
+  decoder was missing that command's continuation. Don't chase per-tab symptoms — make the shared `onCommand`/
+  `anchor` decode EVERY command's implicit-repeat run correctly, and the whole class goes away at once.
+
+`test_pesvgeditor` is now **101 green**.
+
+

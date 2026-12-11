@@ -84,9 +84,10 @@ public:
 	void paint(QPainter * painter, const QStyleOptionGraphicsItem * option, QWidget * widget) override;
 
 private:
-	// One primitive this unit owns, with its decoded local path and the transform accumulated from the unit
-	// element's ancestors down to it. Kept as a list (not merged) so each primitive paints with its OWN style.
-	struct Sub { QDomElement element; QPainterPath path; QTransform transform; };
+	// One primitive this unit owns and its decoded LOCAL path (already absolute — recompute() bakes the
+	// accumulated ancestor transform into it, so no per-Sub transform is kept). Kept as a list (not merged)
+	// so each primitive paints and hit-tests with its OWN style/geometry.
+	struct Sub { QDomElement element; QPainterPath path; };
 
 	// Decode m_element (a leaf primitive -> just it; a group -> every descendant primitive, document order).
 	void recompute();

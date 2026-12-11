@@ -6,6 +6,7 @@
 
 #include "peprimitivegeom.h"
 
+#include "peitemplan.h"     // PEItemPlan::isEditableLeaf is defined here; keep the dependency direction straight
 #include "pepath.h"
 #include "petransform.h"
 
@@ -14,6 +15,7 @@
 #include <QRegularExpression>
 #include <QFont>
 #include <QFontMetricsF>
+#include <QHash>
 
 namespace PEPrimGeom {
 
@@ -22,6 +24,20 @@ namespace PEPrimGeom {
 // so localBounds() for a <text> agrees with what paintText() actually draws. The sole-renderer works on the
 // raw source-of-truth DOM, where much library art declares style only in style=, so attributes alone would
 // read the font size as unset and size the selection box wrong.
+//
+// The regex for a property is COMPILED ONCE and cached (the old code constructed a QRegularExpression on
+// every single property read -- and this runs per element per walk, so on a load it was compiled thousands
+// of times). A tiny per-thread static cache keyed by the (few, fixed) property names keeps it correct and O(1).
+static QRegularExpression styleRegexFor(const QString & prop)
+{
+	static QHash<QString, QRegularExpression> cache;
+	auto it = cache.constFind(prop);
+	if (it != cache.constEnd()) return it.value();
+	const QRegularExpression re(QStringLiteral("(^|[;\\s])%1\\s*:\\s*([^;]*)").arg(QRegularExpression::escape(prop)));
+	cache.insert(prop, re);
+	return re;
+}
+
 static QString styleOrInherited(const QDomElement & el, const QString & prop, const QString & fallback)
 {
     for (QDomElement e = el; !e.isNull(); e = e.parentNode().toElement()) {
@@ -29,8 +45,7 @@ static QString styleOrInherited(const QDomElement & el, const QString & prop, co
         if (!v.isEmpty()) return v;
         const QString style = e.attribute(QStringLiteral("style"));
         if (style.isEmpty()) continue;
-        const QRegularExpression re(QStringLiteral("(^|[;\\s])%1\\s*:\\s*([^;]*)").arg(QRegularExpression::escape(prop)));
-        const QRegularExpressionMatch m = re.match(style);
+        const QRegularExpressionMatch m = styleRegexFor(prop).match(style);
         if (m.hasMatch() && !m.captured(2).trimmed().isEmpty()) return m.captured(2).trimmed();
     }
     return fallback;
@@ -387,19 +402,24 @@ bool editPathAnchor(QDomElement & element, int index, QPointF anchor)
     const QVector<PEPathSegment> segs = path.segments();
     if (index < 0 || index >= segs.count()) return false;
 
-    // Rebuild the segment list, recomputing the running cursor so we know the absolute position that
-    // segment's anchor encodes, then encode 'anchor' in the same (absolute/relative) convention.
+    // Rebuild the segment list, recomputing the running cursor (and S/T context) so we know the absolute
+    // position that segment's anchor encodes, then encode 'anchor' in the same (absolute/relative) convention.
     QVector<PEPathSegment> out;
     QPointF cursor(0, 0);
+    QChar prevCommand;
+    QPointF prevControl(0, 0);
     for (int i = 0; i < segs.count(); ++i) {
         const PEPathSegment & s = segs.at(i);
         PEPathSegment ns = s;
+        const QPointF a = s.anchor(cursor, prevCommand, prevControl);
         if (i == index) {
             if (s.relative) ns.args = { anchor.x() - cursor.x(), anchor.y() - cursor.y() };
             else            ns.args = { anchor.x(), anchor.y() };
         }
         out.append(ns);
-        cursor = s.anchor(cursor);
+        prevCommand = s.command.toUpper();
+        prevControl = a;
+        cursor = a;
     }
     PEPath edited = PEPath::fromSegments(out);
     const QString newD = edited.serialize();

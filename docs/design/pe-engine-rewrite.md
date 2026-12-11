@@ -1,0 +1,251 @@
+# Parts Editor — ENGINE REWRITE game plan (the backbone, not another fix)
+
+> **Read me first, and read it to the end.** This document is not another fix. It is the decision
+> record and build plan for **replacing the parts editor's render/parse backbone** with a real,
+> correct SVG engine, modeled on how actual SVG renderers work (lunasvg / ThorVG / nanosvg, vendored
+> under `~/Documents/git/SVG/` for study). It exists because every prior session kept dicing the
+> *symptoms* (blank icon tab, half-clipped SVG, frozen GUI, unselectable pads) and the symptoms kept
+> coming back, because the *architecture* is wrong. **STOP shipping per-tab fixes. This is the fix.**
+
+## 0. TL;DR — the decision
+
+- **Product-owner decision (this session):** build a **proper in-house SVG engine** — tree-walk +
+  inherited-state model — that parses **any and all** SVG correctly. It is a *full-blown editor*, so
+  parsing/rendering correctness is **first and foremost**: we cannot edit an SVG we mis-parse, and
+  "miles off" is exactly the symptom of a hand-rolled, attribute-only, flatten-to-absolute model.
+- We **do NOT** adopt lunasvg/ThorVG/nanosvg as a dependency. We **dice them up for architecture**
+  and build our own, because an editor needs a *queryable, editable DOM tree*, which those
+  render-only engines don't give us cleanly.
+- The engine is **new code** (`src/partseditor/peengine/`), golden-tested in isolation, and **only
+  wired into the app after each layer proves out**. The old self-paint stack stays until the new
+  engine passes the old suite's goldens; then it is deleted wholesale (Slice E in one shot).
+
+## 1. WHY the current model is structurally broken (not a fix, a redesign)
+
+The current sole-renderer (`peselfpaintitem.*`, `peitemplan.*`, `peprimitivegeom.*`, `petransform.*`,
+`pepath.*`) gets the **PCB tab** right and is wrong on **breadboard, schematic, and icon**. Not by
+accident — *structurally*. Three compounding architecture errors:
+
+1. **Attribute-only property resolution (the CSS-blind bug).** `styleOf`/`styleAttrOrInherited` read
+   `fill`/`stroke`/`stroke-width` **from the element or its ancestors**, but a large fraction of real
+   library art declares properties in the CSS **`style="..."`** attribute, not as SVG attributes. We
+   patched one call-site at a time, but the real problem is *there is no cascade*. Real renderers own
+   the cascade (lunasvg `SVGLayoutState(parentState, element)`). We re-resolve properties on every
+   read, in the wrong places, forever.
+2. **Flatten-to-absolute (the coordinate bug).** `PETransform::flatten()` bakes transforms into
+   absolute coordinates at load, then `shapeFromElement` decodes the *flattened* geometry. That
+   destroys the tree's transform structure, which is what every other tab's art depends on. Real
+   renderers carry `parent.currentTransform() * localTransform` (lunasvg `SVGRenderState`) and
+   compose at paint time. We *destroyed* the information we need to render.
+3. **Flatten + `findById` (the id-collision bug).** `rebuildScene()` resolves each planned unit with
+   `findById(root, p.id)` → the **first** DOM match. A run of identical id-less primitives (the
+   resistor's 9 body `<line>`s) all resolve to ONE node, so 8 of 9 never render → the "two floating
+   pins" schematic bug. `PEItemPlan`'s descend-or-whole rule then compounds the collision because
+   it, too, is keyed on id.
+
+All three collapse to one statement:
+
+> **There is no proper DOM tree with inherited state.** Everything else is a downstream accident of
+> that omission. We are not in "left field" because we tried three libraries and failed — we are in
+> left field because we never built the thing they all have: the inherited-state walk.
+
+## 2. THE ARCHITECTURE WE ARE BUILDING (in-house, tree-walk + inherited state)
+
+This section is the contract. Everything else flows from it. Modeled directly on lunasvg's split
+(`SVGLayoutState` / `SVGRenderState` / `SVGElement` / `SVGGeometryElement::updateShape` / paint
+servers), but ours, headless-first, and **editable** (that's the editor part they don't do).
+
+### 2.1 The typed DOM (`src/partseditor/peengine/`)
+
+A real node hierarchy, NOT raw QDomElement + regex:
+
+```
+PENode                    // abstract: parent, children, clone()
+  └ PEElement             // attributes, specificity-aware property table (own cascade)
+      ├ PEContainerElement// <g>, <svg>, <switch>, <a> (just children)
+      ├ PEGraphicsElement // adds bbox from geometry + transform-aware hit-test
+      │   ├ PEGeometryElement  // rect/circle/ellipse/line/polyline/polygon/path
+      │   │                     // -> localPath() (identity transform; transform applied on walk)
+      │   └ PETextElement      // -> localPath() via font metrics, anchor
+      ├ PETextPositioningElement // <tspan> (inherits text props)
+      ├ PETextContentElement     // <text> -> glyphs -> QPainterPath
+      ├ PEPaintElement           // <linearGradient>,<radialGradient>,<pattern>,<stop>
+      └ PESvgDocument            // root; viewBox, width/height, defs
+```
+
+- **`localPath()` replaces the global `shapeFromElement`**. A geometry node returns its path in
+  **local coordinates** (its own `x/y/r/d/points` decoded correctly, relative `d` folded, arcs
+  decoded). No absolute baking anywhere.
+- **Attribute → typed value.** `getElementAttribute`/`SVGNumber`/`SVGNumberPercentage`/`Length`/`Color`/
+  `Paint`/`Transform` parsers (lunasvg `svgproperty.*` equivalent) that **understand `style=`** as a
+  CSS declaration block with specificity, NOT a fallback we bolt onto an attribute read. The cascade
+  is computed ONCE, at load, into the element's own resolved style, by walking ancestors — not at
+  every paint, per primitive.
+
+### 2.2 The inherited state — `PELayoutState` (replaces the regex cascade)
+
+`PELayoutState(parent, element)` built ONCE at load, then handed to children.
+
+- Fields (mirroring lunasvg's `SVGLayoutState`): `fill` (Paint), `stroke` (Paint), `color`,
+  `stop_color`, `fill-opacity`, `stroke-opacity`, `stroke-width`, `stroke-dasharray/-offset`,
+  `stroke-linecap/-join`, `stroke-miterlimit`, `fill-rule`/`clip-rule`, `opacity`, `display`,
+  `visibility`, `overflow`, `pointer-events`, `mask`/`clip-path` references, `font-family`,
+  `font-size`, `font-weight/-style`, `letter/word-spacing`, `baseline-shift`, `dominant-baseline`,
+  `alignment-baseline`, `text-anchor`, `writing-mode`, `direction`, `marker-start/mid/end`.
+- A **property table maps property-id → field** (one resolve, no per-read regex).
+- **SVG initial values** are the default: `fill=black`, `stroke=none`, `stroke-width=1`,
+  `fill-rule=nonzero`, `opacity=1`, `visibility=visible`, `display=inline`, `font-size=12`.
+- A `<stop>`/gradient is resolved through this too, so gradient art is not a special case.
+
+### 2.3 The inherited transform — `PERenderState` (replaces flatten-to-absolute)
+
+```
+PERenderState(element, parent, localTransform):
+    m_currentTransform = parent.currentTransform() * localTransform   // NOT flattened
+    m_canvas, m_mode = parent.canvas(), parent.mode()
+```
+
+- We **never bake transforms into the DOM.** The tree keeps each node's `transform` intact.
+- A paint pass composes the chain, exactly as lunasvg does. Hit-testing does the same chain, so
+  **what you select is exactly what you see**, no matter how the file was authored.
+- Group `transform`, path `transform`, rect `transform` — all real transforms on the node, all
+  composed by the walk. The whole `flatten()`/`bakeInto*` machinery **deletes**.
+
+### 2.4 Paint servers, clip, mask, marker (the ceiling we never had)
+
+- **`PENode::resolvePaintServer(url)`** → gradient/pattern (lunasvg `SVGPaintServer`/`SVGPaintElement`).
+- **Clip** via `clip-path` reference + `clip-rule`. **Mask** via `mask` + `mask-type`. **Markers**
+  at line/polyline/path vertices via `marker-*`.
+- `use`/`href`: a `<use>` resolves to its referenced node and clones (deep clone, like lunasvg
+  `clone(deep=true)`).
+
+### 2.5 Editability (the editor part lunasvg doesn't do)
+
+- Every editable leaf carries a **stable, unique id** (we mint ids for id-less leaves at load,
+  `normalizeIds` pattern; id-less **groups** stay non-editable but DO render via inherited style).
+- **Selection** = the node under the point whose *local path ∩ composed transform* contains the
+  point, smallest-area wins. Hit-test does the same transform chain as paint. No id lookup.
+- **Move** = compose `translate` into that node's `transform` (lossless; never touches `d`).
+- **Resize** = per-kind geometry rewrite (`x/y/width/height`, `r`, points-list scaled), but now the
+  geometry is read from the node's own **typed** values, and resize replays exactly because we never
+  flattened.
+- **Node edit** = decode a path's anchors (full command coverage — see §3.2), drag one, re-encode
+  the `d` (absolute form), which now round-trips because we encode from the decoded path.
+- **Save** = serialise the DOM **unchanged in structure** (no flatten), so the raw file stays the
+  source of truth. (The old flatten-on-load is *why* a raw round-trip was fragile — we baked edits
+  in destructively.)
+
+### 2.6 Undo
+
+One undoable entry per commit, replayed by re-resolving the **same node** (we hold a live handle into
+the owned DOM tree; `clone` for insert/remove). No id re-resolution, so no collision, no duplication.
+
+## 3. CAPABILITY CHECKLIST — what "do all the things" actually means
+
+### 3.1 Parsing (the hard, non-negotiable part — must pass against every real asset)
+- **Full element set:** `svg`, `g`, `defs`, `symbol`/`use` (clone), `switch`, `a`, `rect`, `circle`,
+  `ellipse`, `line`, `polyline`, `polygon`, `path`, `text`, `tspan`, `image`, `linearGradient`,
+  `radialGradient`, `stop`, `pattern`, `clipPath`, `mask`, `marker`.
+- **CSS cascade** (the bug that has bitten us every session): specificity + inherited props +
+  `style=` blocks. A property resolves once, at load.
+- **`<text>`** — real font metrics, anchor (`start/middle/end`/end-by-measured-advance), size, family,
+  weight, style. Renders via `drawText`/path, hit-tests via font-metric box.
+- **`<path d>`** — **the whole spec**, not a command subset:
+  - `M m L l H h V v C c S s Q q T t A a Z z`, **every** command's implicit-repeat run, H/V runs
+    advancing the running cursor on the held axis, M's implicit lineto, S/T reflection across the
+    running control point, arcs per SVG 1.1 F.6 (endpoint→centre, split into cubics, **self-closing
+    arc → full ellipse**; **near-full arc → midpoint guard** so the spurious root doesn't explode).
+  - `Z` closes; relative is relative-to-running-pen; `isValid`/zero-box never gates a line (the
+    `width()>0 || height()>0` bug that dropped every axis-aligned wire/pin).
+- **`image`** — preserveAspectRatio (meet/slice, xMinYMin…xMaxYMax, align) and href (svg/base64 png/jpg).
+
+### 3.2 Editing (the "full-blown" part)
+- Move any editable node. Resize any resizable node (rect/ellipse/line/polyline/polygon; circle
+  uniform-r; path node-edit via anchor; text via x/y). Path anchor node-edit. Stroke-width. Text
+  content/size/face/colour. Color (fill & stroke). Opacity. Layer move (move to a layer group).
+  Align/distribute, snap-to-grid/guides. Copy/paste (clone). Select-all/none. Group/ungroup. Delete.
+- Authoring (full-parity gap list, carried from `pe-feature-gap-audit.md`): **create new part from
+  scratch**, **inject `connectors` layer + per-view terminal points**, **import external svg/raster**,
+  **library browser at hand**, **create `<text>`/`<path>`**, **new-variant non-destructive save**,
+  **save svg to dest with friendlier name**, **mismatching-connector cross-view validation**, **font-fix dialog**.
+
+### 3.3 View integration
+- Four view tabs render the same engine, layer-filtered per view (the view's declared layer ids +
+  unknown-id art never hidden; canonical layer groups always descended; nested copper0/copper1
+  resolved to **innermost** layer — already correct in the old code, keep that rule).
+- PCB recolor is a **paint transform**, keyed off the element's resolved **innermost** canonical layer
+  (never baked in; raw file stays source of truth). Breadboard/schematic/icon are NOT recolored.
+- Zoom (cursor-anchored), fit (deferred to a non-zero viewport — the `showEvent`/`resizeEvent` fix),
+  actual-size (`absoluteZoom(dpi*100/90)`, not scale 1.0), rulers, dimension labels, grid lattice.
+
+## 4. LANDABLE SLICES (small, each testable, each keeps the app buildable — see AGENTS.md §4)
+
+- **S0 — scaffold.** Create `src/partseditor/peengine/*` with the typed nodes (`PENode`/`PEElement`/
+  `PEContainerElement`/`PEGraphicsElement`/`PEGeometryElement`/`PETextElement`/`PEPaintElement`) and
+  the value types (`PEPaint`/`PEColor`/`PELength`/`PEPaintServer`/`PENumberPercentage`). Wire into
+  `pri/*.pri`. Golden: typed value parse/round-trip (`test_peengine`). No wiring to the app.
+- **S1 — parser.** The real loader: bytes → typed tree. Style/cascade resolved once. `style=` parsed
+  as CSS. `normalizeIds` mints stable per-leaf ids. Golden: parse each shipped `core` sample of every
+  kind, assert resolved style + tree shape. Mutation-test the cascade (style=-only art must resolve).
+- **S2 — transform chain + paint server + clip/mask/marker.** `PERenderState` composition; paint
+  server resolve; clip/mask/marker; `use`. Golden: a nested-transform rect selects+moves correctly;
+  a gradient fill resolves; a clip cuts; a marker draws; a `use` clones.
+- **S3 — `localPath` per kind.** rect(rx/ry)/circle/ellipse/line/polyline/polygon/path(full
+  command table)/text(font-metric). Golden: the exact shipped resistor schematic body (the 9 id-less
+  `<line>`s) resolves to 9 nodes + correct transform; icon disc (self-closing arc) renders as a disc;
+  a near-full arc doesn't explode. Mutation-test each against the OLD broken decoder.
+- **S4 — scene + hit-test + selection.** Build the QGraphics scene from the resolved tree (NoIndex,
+  no id lookup, paint via the same code path, hit-test via transform-chain ∩ path, smallest-area).
+  Golden: same end-to-end selection/move/undo goldens the old suite had (port them).
+- **S5 — editing primitives** (move/resize/anchor/layer) — the same *behaviors* the old PE had, but
+  reading typed node values and replaying through one handle. Port every old golden (moveBy, resizeTo,
+  editPathAnchor, layer-move, stroke-width, text-*) against the new engine.
+- **S6 — undo.** One handle-keyed entry per commit. Port every undo golden.
+- **S7 — shell wiring.** `PEMainWindow`/`pemainwindow` drive the engine instead of the old renderer.
+  View-menu grid/rulers/zoom/tabs. File ▸ Save (raw DOM, no flatten) + Save-as-new-part (moduleId
+  ATTRIBUTE, de-collided sibling) + close prompt. Menu/actions, per-tab editor (each tab = one
+  instance).
+- **S8 — authoring** (the full-parity gap list): create new part from blank (the old
+  `createFakeModelPart` → now our own blank doc builder), create `<text>`/`<path>`, the
+  `connectors` layer + per-view terminal-point injection (`addConnectorsIfNeeded` → typed-node
+  builders), import svg/raster, library browser, new-variant, save-to-dest, mismatch-validation,
+  font-fix dialog. All already-existed-as-DOM (audit §3) — port them, not resurrect ItemBase.
+- **S9 — delete the old stack.** Remove `peselfpaintitem.*`, `peitemplan.*`, `peprimitivegeom.*`,
+  `petransform.*`, `pepath.*` (path decode is now in the engine) — `git rm`, update `pri`, update
+  this doc's §1 to past tense, append the outcome to `docs/internal/panelizer-progress.md`.
+
+**Rule for every slice:** port the relevant old goldens to the new code path and keep the aggregate
+suite green on a **fresh** build (AGENTS.md §5). Do NOT wire a slice into the app until its unit
+suite is green AND the app links. Do NOT ship the engine until every old `test_pesvgeditor` golden
+that tests *behavior* (not old-architecture implementation detail) passes against it.
+
+## 5. NON-NEGOTIABLES (the traps that caused this whole saga)
+
+1. **A property is resolved ONCE, into the element's own style map, at load, by walking ancestors.**
+   `style=` is CSS, not an attribute fallback. The cascade is computed once, never per-primitive per-paint.
+2. **A transform is composed by the walk and NEVER baked into coordinates.** The DOM stays raw. The
+   old flatten-on-load is the deepest error of the old stack; it is what made the raw round-trip
+   fragile and per-tab behavior diverge.
+3. **A run of identical primitives is N separate nodes** (typed, with unique ids), so the id-collision
+   class of bug cannot recur. A node is *the* handle; selection and undo resolve it directly.
+4. **Path decode honors the whole command table** including every implicit-repeat run, M's implicit
+   lineto, S/T reflection, arcs (self-closing=disc, near-full=guard), Z close, and never gates
+   a line on `isValid()` (zero in one axis is *valid* geometry — `width()>0||height()>0`).
+5. **`QRectF::isValid()` is width>0 AND height>0.** Every place the old code used it as "is there
+   geometry here" silently dropped axis-aligned art. This is *why* the old code couldn't select most
+   PCB/schematic art. The new code's "is there geometry" test must be honest about line-like art.
+6. **No id-based re-resolution of an editable node.** The handle is the identity. Undo replays the
+   handle. Re-resolution-by-id is the collision bug and the duplicate-on-undo bug.
+7. **A capture/verification tool that ignores an argument must fail LOUD.** (The icon-as-schematic
+   capture that hid this for rounds.)
+8. **Don't trust a metric the chrome saturates.** The ink metric that counted the dark theme as art
+   green-lit a blank tab forever. Measure artwork (dark-on-white scene render), never a signal the
+   background satisfies.
+
+## 6. STATUS
+
+- **Phase:** planning complete (this doc). Implementation not started.
+- **Next:** S0 scaffold + S1 parser (pure, headless, golden-tested) — do not touch the app wiring
+  until S1 is green on its own and the path decode (S3) matches the reference behavior on a real part.
+- **On completion:** rewrite `docs/design/pe-selfpaint-renderer.md` to point here (it documents the
+  stack this replaces); this doc becomes the reference for *all* future parts-editor work.

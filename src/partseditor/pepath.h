@@ -47,13 +47,11 @@ struct PEPathSegment {
     QList<double> args;
 
     // Anchor point for this segment as absolute coords, computed against the running
-    // cursor (this is the point a node-editing grip would drag). For H/V the missing
-    // axis is filled from the running cursor. Returns the segment's end anchor.
-    // 'cursor' is the current pen position before this segment; updated by caller.
-    QPointF anchor(const QPointF & cursor) const;
-    // All coordinate-ish points this segment contributes (anchor + control/handle points),
-    // in source order. Handy for hit-testing grips.
-    QList<QPointF> points(const QPointF & cursor) const;
+    // cursor. For H/V the missing axis is filled from the running cursor; a run of any
+    // command resolves against the cursor (see the .cpp). 'cursor' is the pen position
+    // before this segment; 'prevCommand'/'prevControl' are the prior segment's command
+    // (upper) and last control point, for S/T smooth reflection. Returns the end anchor.
+    QPointF anchor(const QPointF & cursor, QChar prevCommand, QPointF prevControl) const;
 };
 
 class PEPath {

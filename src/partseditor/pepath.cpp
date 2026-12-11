@@ -5,7 +5,7 @@ Copyright (c) 2026 Fritzing
 
 Fritzing is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
-the GNU General Public License as published under the License, or
+the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
 
 Fritzing is distributed in the hope that it will be useful,
@@ -32,43 +32,31 @@ static QString fmtNum(double d) {
     return QString::number(d);
 }
 
-QPointF PEPathSegment::anchor(const QPointF & cursor) const {
-    // Pairs are (x, y) in source order. For absolute commands the last pair is the
-    // absolute end point; for relative it's a delta off the running cursor.
+// The end anchor of THIS segment, absolute, given the running pen position `cursor`. The PREVIOUS
+// command `prevCommand` (upper) and its last control `prevControl` are threaded in for S/T smooth
+// reflection (they affect the curve SHAPE, not a node's position, so they are accepted for signature
+// stability but not needed to place an anchor). This is the shared path "guts" the authoring path uses;
+// it must decode the SAME geometry the renderer draws (PEPathShapeAdapter::onCommand). It honours the
+// SVG implicit-repeat continuation for EVERY command, not just M/L: an H/V run resolves to its LAST
+// single value on the held axis; a pair-run (M/L/C/S/Q/T) or arc run (A) ends at its last coordinate pair.
+QPointF PEPathSegment::anchor(const QPointF & cursor, QChar prevCommand, QPointF prevControl) const {
+    Q_UNUSED(prevCommand);
+    Q_UNUSED(prevControl);
+    const QChar up = command.toUpper();
+    if (up == QLatin1Char('Z')) return cursor;   // close: anchor unchanged
+    if (up == QLatin1Char('H') || up == QLatin1Char('V')) {
+        if (args.isEmpty()) return cursor;
+        const double v = args.last();
+        return (up == QLatin1Char('H'))
+                   ? QPointF(relative ? cursor.x() + v : v, cursor.y())
+                   : QPointF(cursor.x(), relative ? cursor.y() + v : v);
+    }
     if (args.count() >= 2) {
-        double x = args.at(args.count() - 2);
-        double y = args.at(args.count() - 1);
-        if (relative) return QPointF(cursor.x() + x, cursor.y() + y);
-        return QPointF(x, y);
+        const double ax = args.at(args.count() - 2);
+        const double ay = args.at(args.count() - 1);
+        return relative ? QPointF(cursor.x() + ax, cursor.y() + ay) : QPointF(ax, ay);
     }
-    if (command == QLatin1Char('H') || command == QLatin1Char('h')) {
-        double dx = args.isEmpty() ? 0 : args.first();
-        return QPointF(relative ? cursor.x() + dx : dx, cursor.y());
-    }
-    if (command == QLatin1Char('V') || command == QLatin1Char('v')) {
-        double dy = args.isEmpty() ? 0 : args.first();
-        return QPointF(cursor.x(), relative ? cursor.y() + dy : dy);
-    }
-    return cursor;   // Z/z or degenerate: anchor unchanged
-}
-
-QList<QPointF> PEPathSegment::points(const QPointF & cursor) const {
-    QList<QPointF> out;
-    if (command == QLatin1Char('Z') || command == QLatin1Char('z')) return out;
-    if (command == QLatin1Char('H') || command == QLatin1Char('h')) {
-        out << QPointF(relative ? cursor.x() + (args.isEmpty() ? 0 : args.first()) : (args.isEmpty() ? 0 : args.first()), cursor.y());
-        return out;
-    }
-    if (command == QLatin1Char('V') || command == QLatin1Char('v')) {
-        out << QPointF(cursor.x(), relative ? cursor.y() + (args.isEmpty() ? 0 : args.first()) : (args.isEmpty() ? 0 : args.first()));
-        return out;
-    }
-    // Paired coords.
-    for (int i = 0; i + 1 < args.count(); i += 2) {
-        if (relative) out << QPointF(cursor.x() + args[i], cursor.y() + args[i + 1]);
-        else          out << QPointF(args[i], args[i + 1]);
-    }
-    return out;
+    return cursor;   // degenerate: anchor unchanged
 }
 
 PEPath PEPath::fromD(const QString & d) {
@@ -145,10 +133,16 @@ QString PEPath::serialize() const {
 QVector<QPointF> PEPath::anchors() const {
     QVector<QPointF> out;
     QPointF cursor(0, 0);
+    QChar prevCommand;          // prior segment's command (upper) -- for S/T context (unused for placement)
+    QPointF prevControl(0, 0);  // prior segment's last control -- for S/T reflection (unused for placement)
     for (const PEPathSegment & s : m_segments) {
-        out.append(s.anchor(cursor));
-        // advance cursor to this segment's resolved anchor
-        cursor = s.anchor(cursor);
+        const QPointF a = s.anchor(cursor, prevCommand, prevControl);
+        out.append(a);
+        // advance cursor to this segment's resolved anchor; track context for the next S/T.
+        prevCommand = s.command.toUpper();
+        // The segment's last control point is its last arg pair (a line/point's control == its anchor).
+        prevControl = a;
+        cursor = a;
     }
     return out;
 }

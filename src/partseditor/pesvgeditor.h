@@ -84,6 +84,11 @@ public:
 	// copper1 and makes the tabs "not their own workspace".
 	void setDefaultVisibleLayers(const QStringList & layerGroupIds) { m_visibleLayers = layerGroupIds; }
 	void fitToWindow();
+	// Fit only if a first-fit is still pending (the doc was set before the view had a real size). Called by
+	// the view's showEvent/resizeEvent so a part is framed the first time the window is actually laid out.
+	// A no-op once fitted, so it never throws away the user's manual zoom. (Defined in the .cpp near fitToWindow.)
+	void fitToWindowIfPending();
+
 	// The scene point a shell should zoom about when it has no cursor to use (a menu item, a slider).
 	QPointF sceneCentreForZoom() const;
 	// The id currently selected ("" when nothing is), so a shell can enable "Delete"/"Rename" honestly.

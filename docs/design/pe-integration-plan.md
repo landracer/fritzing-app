@@ -1,5 +1,9 @@
 # Parts Editor integration plan — new sole-renderer, old shell (rewrite, not retrofit)
 
+> **⛔ SUPERSEDED.** This plan wired the (now-legacy) self-paint renderer into `PEMainWindow`. The
+> renderer itself is being replaced by a proper tree-walk + inherited-state engine; **read
+> `docs/design/pe-engine-rewrite.md` instead.** Historical only.
+
 > **Read me first.** Concrete plan for the next task: wire the clean `PESvgEditor` sole-renderer (see
 > `docs/design/pe-sole-renderer.md`, steps 1–5 proven standalone in `tools/peditor`) into a real Parts
 > Editor that looks/behaves like the old one — **but is rebuilt around the new renderer, using the old

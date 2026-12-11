@@ -253,6 +253,15 @@ public:
 		ev->accept();
 	}
 
+	// THE OTHER HALF OF THE BLANK/zoom:0% FIX. setDocument() runs before this widget has a real size, so
+	// fitInView is a no-op at load time; the fit only actually lands when the window is mapped / laid out.
+	// The editor gates on m_needInitialFit, so this fires exactly once and never overrides a manual zoom.
+	// Without these the view keeps its default scale (~1e-5 => the titlebar read "zoom: 0%") and every part
+	// rendered a hair tall and shoved off-screen to the right -- "half the SVG", "some parts don't show".
+	// These run before the protected mouse handlers below, so they live in the public section.
+	void showEvent(QShowEvent * ev) override { QGraphicsView::showEvent(ev); m_editor->fitToWindowIfPending(); }
+	void resizeEvent(QResizeEvent * ev) override { QGraphicsView::resizeEvent(ev); m_editor->fitToWindowIfPending(); }
+
 protected:
 	void mousePressEvent(QMouseEvent * ev) override {
 		if (ev->button() == Qt::LeftButton) {
@@ -457,6 +466,15 @@ PESvgEditor::PESvgEditor(QWidget * parent)
 	: QWidget(parent)
 {
 	m_scene = new QGraphicsScene(this);
+	// THE FREEZE FIX (root cause, not a symptom patch). The default index is a BSP tree, which re-sorts
+	// on every item add/remove AND -- critically -- re-queries boundingRect()/shape() (which re-run
+	// QPainterPathStroker::createStroke) over every broadened dirty rect on every repaint. On a dense part
+	// (the icon/pcb svgs carry dozens of primitives) that is an O(N^2)-ish synchronous storm on the GUI
+	// thread: it locks the whole app for seconds on select/zoom/edit. The index is useless here anyway --
+	// a part svg is ~tens of items, all at the origin, and rebuildScene() always does m_scene->clear() +
+	// full re-add, so an incremental tree buys nothing. NoIndex = O(1) add/remove + linear paint/hit only
+	// over the (small) item list. This is the actual fix for the tab freeze.
+	m_scene->setItemIndexMethod(QGraphicsScene::NoIndex);
 
 	m_view = new PESvgEditorView(m_scene, this);
 	m_view->setRenderHint(QPainter::Antialiasing, true);
@@ -536,15 +554,29 @@ void PESvgEditor::normalizeIds()
 	const QDomElement root = m_doc.documentElement();
 	if (root.isNull()) return;
 
+	// Single pre-pass collects every id already in the doc (connectorNpin/terminalId/layer ids the app
+	// relies on), so uniqueness is an O(1) set-membership below rather than a per-leaf findById tree-walk --
+	// the old code did findById(root, pe_N) for EVERY editable id-less leaf, i.e. O(N^2) DOM walks at load.
+	QSet<QString> taken;
+	{
+		std::function<void(const QDomElement &)> collect = [&](const QDomElement & e) {
+			for (QDomElement c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+				const QString id = c.attribute(QStringLiteral("id"));
+				if (!id.isEmpty()) taken.insert(id);
+				collect(c);
+			}
+		};
+		collect(root);
+	}
+
 	int seq = 0;
 	std::function<void(const QDomElement &)> walk = [&](const QDomElement & parent) {
 		for (QDomElement c = parent.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
 			if (c.attribute(QStringLiteral("id")).isEmpty() && PEItemPlan::isEditableLeaf(c)) {
 				QString id;
-				do {
-					id = QStringLiteral("pe_%1").arg(++seq);
-				} while (!PEPrimGeom::findById(root, id).isNull());
+				do { id = QStringLiteral("pe_%1").arg(++seq); } while (taken.contains(id));
 				c.setAttribute(QStringLiteral("id"), id);
+				taken.insert(id);
 			}
 			walk(c);   // recurse: leaves sit inside layer groups, and nested groups too
 		}
@@ -647,7 +679,10 @@ QVector<PEAlign::SnapTarget> PESvgEditor::snapTargets() const
 	for (const PEItemPlan::Planned & p : planned) {
 		if (!p.editable) continue;
 		if (p.id == m_selectedId) continue;
-		const QDomElement el = PEPrimGeom::findById(root, p.id);
+		// Use the planned element handle directly (same reason as rebuildScene): findById re-walked the whole
+		// tree for EVERY target, and would also collapse a synthetic id onto its first match. p.el is the
+		// authoritative live handle, so no re-resolution and no O(N^2) walk.
+		const QDomElement el = p.el;
 		if (el.isNull()) continue;
 		const QRectF b = PEPrimGeom::localBounds(el);
 		if (!b.isValid()) continue;
@@ -1196,6 +1231,16 @@ void PESvgEditor::fitToWindow()
 	// fitted editor would fit again and silently throw the user's zoom away.
 	m_needInitialFit = false;
 }
+
+// The deferred-fit entry the view's showEvent/resizeEvent call. fitInView is a no-op while the viewport
+// is 0x0 (which is the case at setDocument time -- the window is built, then shown). This runs once the
+// view is actually mapped/sized so the first real fit finally lands and zoom() shows a sane scale, not the
+// 1e-5 default that made the titlebar read "zoom: 0%" and the art sit off-screen ("half the SVG").
+void PESvgEditor::fitToWindowIfPending()
+{
+	if (m_needInitialFit) fitToWindow();
+}
+
 
 // ---- R5: create / delete tools ----------------------------------------------------
 

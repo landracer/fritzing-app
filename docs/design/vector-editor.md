@@ -1,5 +1,9 @@
 # Parts Editor → de-facto parts/symbol design editor (A-to-Z)
 
+> **⛔ SUPERSEDED (the live plan is `docs/design/pe-engine-rewrite.md`).** This doc scoped the
+> editor's feature surface, but its renderer is the one being replaced. Keep its feature list as the
+> *what-to-build* reference; the *how* is the engine rewrite.
+
 > Design reference. Newest decisions at top.
 >
 > **Re-scoped (Session 13.1).** The goal is *not* to port svgedit/Inkscape. Inkscape (C++) and

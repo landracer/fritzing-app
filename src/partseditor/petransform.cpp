@@ -68,11 +68,46 @@ static QString fmtNum(double d) {
 static void arcToCubics(QPainterPath * path, QPointF start, QPointF end,
                         double rx, double ry, double xAxisRotDeg, bool largeArc, bool sweepFlag)
 {
-    if (start == end) return;                                  // zero-length arc: no-op
+    rx = std::fabs(rx); ry = std::fabs(ry);
+    if (rx == 0.0 || ry == 0.0) { path->lineTo(end); return; } // degenerate radii -> straight line
+
+    // F.6.5.6 -- an arc whose endpoint EQUALS its startpoint is a FULL ELLIPSE, not a zero-length no-op. The
+    // old code early-returned (`if (start == end) return;`) and dropped the whole disc, so a single self-closing
+    // arc (how a gem/pin icon disc is authored) vanished and the pin read as a "pac-man". A self-closing arc has
+    // no defined chord/rotation to recover a centre from, so the disc is the r=rx×ry ellipse centred on the
+    // author's own point (= the start). Emit it as 4 axis-aligned quadrant cubics (right->bottom->left->top,
+    // CCW under y-down for sweep=0 and CW for sweep=1) with the quarter-circle magic number k.
+    if (QLineF(start, end).length() < 1e-6) {
+        const double k = 0.5522847498307936;
+        const QPointF C = start;                          // centre of the self-closing arc's disc
+        const QPointF R(C.x() + rx, C.y());
+        const QPointF B(C.x(), C.y() + ry);
+        const QPointF L(C.x() - rx, C.y());
+        const QPointF T(C.x(), C.y() - ry);
+        const double kx = rx * k, ky = ry * k;
+        // c1 leaving `a` toward `b`: along a's tangent (horizontal at a side point, vertical at top/bottom),
+        // signed toward b. c2 of the same arc at `b`: the tangent at b back from a.
+        auto c1of = [&](const QPointF & a, const QPointF & b) {
+            return (a.y() == C.y()) ? QPointF(a.x(), a.y() + (b.y() >= a.y() ? ky : -ky))
+                                    : QPointF(a.x() + (b.x() >= a.x() ? kx : -kx), a.y());
+        };
+        auto c2of = [&](const QPointF & a, const QPointF & b) {
+            return (b.y() == C.y()) ? QPointF(b.x() + (a.x() >= b.x() ? kx : -kx), b.y())
+                                    : QPointF(b.x(), b.y() + (a.y() >= b.y() ? ky : -ky));
+        };
+        QVector<QPointF> order = sweepFlag ? (QVector<QPointF>{R, B, L, T}) : (QVector<QPointF>{R, T, L, B});
+        path->moveTo(R);
+        for (int i = 0; i < 4; ++i) {
+            const QPointF a = order[i];
+            const QPointF b = order[(i + 1) % 4];
+            path->cubicTo(c1of(a, b), c2of(a, b), b);
+        }
+        path->closeSubpath();
+        return;
+    }
+
     const double phi = qDegreesToRadians(xAxisRotDeg);
     const double cosPhi = std::cos(phi), sinPhi = std::sin(phi);
-    if (rx == 0.0 || ry == 0.0) { path->lineTo(end); return; } // degenerate radii -> straight line
-    rx = std::fabs(rx); ry = std::fabs(ry);
 
     // F.6.5.1 -- transform the midpoint into the unit circle frame.
     const QPointF d((start.x() - end.x()) / 2.0, (start.y() - end.y()) / 2.0);
@@ -84,9 +119,7 @@ static void arcToCubics(QPainterPath * path, QPointF start, QPointF end,
 
     // F.6.5.3 -- centre in the unit circle frame.
     double sign = (largeArc != sweepFlag) ? 1.0 : -1.0;
-    double num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * rx * x1 * x1;   // (rx^2 ry^2 - rx^2 y1^2 - ry^2 x1^2)
-    // the standard term is rx^2*ry^2 - rx^2*y1^2 - ry^2*x1^2
-    num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1;
+    double num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1;   // (rx^2 ry^2 - rx^2 y1^2 - ry^2 x1^2)
     if (num < 0.0) num = 0.0;
     const double co = sign * std::sqrt(num / (rx * rx * y1 * y1 + ry * ry * x1 * x1));
     const double cxp = co * ( rx * y1);
@@ -95,6 +128,17 @@ static void arcToCubics(QPainterPath * path, QPointF start, QPointF end,
     // F.6.5.4 -- centre in user space.
     QPointF C((cosPhi * cxp - sinPhi * cyp) + (start.x() + end.x()) / 2.0,
               (sinPhi * cxp + cosPhi * cyp) + (start.y() + end.y()) / 2.0);
+
+    // Near-full-arc guard: raw F.6.5.3 is ill-conditioned as the chord ->0 (numerator and denominator both ->0),
+    // so a tiny chord resolves the centre to garbage (this part resolved to x=-5.6e7, blanking the tab). When the
+    // endpoints nearly coincide (near-full arc) but the resolved centre sits absurdly far (>1.5r) from the endpoint
+    // midpoint, reject the spurious root and use the midpoint -- which is the intended centre for a (near-)full disc.
+    const double rmax = qMax(rx, ry);
+    const QPointF mid((start.x() + end.x()) / 2.0, (start.y() + end.y()) / 2.0);
+    if (std::hypot(start.x() - end.x(), start.y() - end.y()) < rmax &&
+        QLineF(mid, C).length() > 1.5 * rmax) {
+        C = mid;
+    }
 
     auto angle = [](double ux, double uy, double vx, double vy) {
         const double dot = ux * vx + uy * vy;
@@ -451,11 +495,19 @@ void PEPathShapeAdapter::onCommand(QChar command, bool relative, QList<double> &
     }
     case 'H':
     case 'V': {
-        const double x = up == QLatin1Char('H') ? (relative ? c.x() + args.value(0) : args.value(0)) : c.x();
-        const double y = up == QLatin1Char('V') ? (relative ? c.y() + args.value(0) : args.value(0)) : c.y();
-        const QPointF q(x, y);
-        p->lineTo(q);
-        m_cursor = q;
+        // H/V take ONE coordinate each, but SVG lets a single command carry an implicit-repeat RUN of them
+        // (e.g. "H4.581 12 20" is three horizontal line-tos, each advancing only x; y stays the running
+        // cursor's). The old code read args.value(0) once and dropped every value after the first, so any part
+        // whose art chains H/V runs (icon/breadboard shapes use absolute H/V heavily) rendered with half its
+        // outline missing -- the "only half the SVG shows on the icon tab" artifact. Honour the full run.
+        for (int i = 0; i < args.count(); ++i) {
+            const QPointF q = (up == QLatin1Char('H'))
+                                  ? QPointF(relative ? c.x() + args.at(i) : args.at(i), c.y())
+                                  : QPointF(c.x(), relative ? c.y() + args.at(i) : args.at(i));
+            p->lineTo(q);
+            m_cursor = q;
+            c = q;                       // running cursor advances for the next implicit value
+        }
         m_lastCurve = QChar();
         break;
     }
