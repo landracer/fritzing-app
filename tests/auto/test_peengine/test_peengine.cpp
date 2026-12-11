@@ -27,7 +27,11 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QtTest>
 #include <QColor>
 #include <QPointF>
+#include <QRectF>
+#include <QPainterPath>
 #include <QTransform>
+#include <functional>
+#include <memory>
 
 #include "peengine/pepaint.h"
 #include "peengine/pelength.h"
@@ -36,6 +40,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "peengine/penode.h"
 #include "peengine/perenderstate.h"
 #include "peengine/pedocument.h"
+#include "peengine/pegeom.h"
 
 using namespace PEEngine;
 
@@ -75,6 +80,14 @@ private slots:
     void clipMaskMarker_resolveToNodes();
     void use_deepClonesTarget();
     void use_cycleGuardSkipsSelf();
+    // ---- S3: per-kind geometry decode (localPath) + full path command table ----
+    void geom_rectHonoursRxRy();
+    void geom_lineAndCircleAndEllipse();
+    void path_implicitRepeatChainDecodes();
+    void path_fullCircleArcIsDiscNotPacMan();
+    void path_nearFullArcStaysAtEndpoints();
+    void path_relativeArcWithHoleDecodes();
+    void geom_resistorBodyNineLinesBecomeNineNodes();
 };
 
 void TestPeEngine::color_hexRgbAndRrggbb() {
@@ -412,6 +425,135 @@ void TestPeEngine::use_cycleGuardSkipsSelf() {
     // u2 ended up cloning g's children (a rect + a use) exactly once.
     int u2Kids = 0; for (const auto & c : u2->children()) if (dynamic_cast<const PEGeometryElement*>(c.get())) ++u2Kids;
     QCOMPARE(u2Kids, 1);   // exactly the cloned inner rect, NOT a recursive blow-up
+}
+
+// ---- S3 helpers + goldens ----
+
+// Build a geometry element carrying raw attrs from a flat list of name/value pairs.
+static PEGeometryElement geomEl(const QString & tag, const QStringList & nameValue) {
+    PEGeometryElement el(nullptr, tag);
+    for (int i = 0; i + 1 < nameValue.count(); i += 2)
+        el.setRawAttribute(nameValue.at(i), nameValue.at(i + 1));
+    return el;
+}
+
+static bool geomLocalPath(const PEGeometryElement & el, QPainterPath & p) {
+    return PEEngine::localPath(el, p);
+}
+
+void TestPeEngine::geom_rectHonoursRxRy() {
+    // rx given without ry: ry takes rx's value. The rounded path must NOT fill the corner
+    // pixel that the identical square rect does (a hard-cornered blob would fill it).
+    QPainterPath rounded, square;
+    QVERIFY(geomLocalPath(geomEl("rect", {"x","0","y","0","width","10","height","10","rx","5"}), rounded));
+    QVERIFY(geomLocalPath(geomEl("rect", {"x","0","y","0","width","10","height","10"}), square));
+    QCOMPARE(rounded.boundingRect(), QRectF(0, 0, 10, 10));
+    QVERIFY(square.contains(QPointF(0.01, 0.01)));     // square fills its corner
+    QVERIFY(!rounded.contains(QPointF(0.01, 0.01)));   // rounded leaves that corner out
+}
+
+void TestPeEngine::geom_lineAndCircleAndEllipse() {
+    QPainterPath line;
+    QVERIFY(geomLocalPath(geomEl("line", {"x1","1","y1","2","x2","3","y2","4"}), line));
+    QCOMPARE(line.boundingRect(), QRectF(1, 2, 2, 2));
+    QPainterPath circle;
+    QVERIFY(geomLocalPath(geomEl("circle", {"cx","5","cy","5","r","3"}), circle));
+    QCOMPARE(circle.boundingRect(), QRectF(2, 2, 6, 6));
+    QPainterPath ellipse;
+    QVERIFY(geomLocalPath(geomEl("ellipse", {"cx","0","cy","0","rx","4","ry","2"}), ellipse));
+    QCOMPARE(ellipse.boundingRect(), QRectF(-4, -2, 8, 4));
+}
+
+void TestPeEngine::path_implicitRepeatChainDecodes() {
+    // The RJ45 pad outer square authored as an implicit-lineto chain (a single 'm' folding
+    // 5 coordinate pairs). A decoder that treated every pair after the first as another
+    // moveTo would DROP the square. boundingRect must be the full 1.88 x 1.88 box.
+    QPainterPath p;
+    const QString d = "m 2.3368 2.8118 1.8796 0 0 1.8796 -1.8796 0 0 -1.8796 z";
+    QVERIFY(PEEngine::decodePathD(d, p));
+    QVERIFY(qAbs(p.boundingRect().width()  - 1.8796) < 1e-3);
+    QVERIFY(qAbs(p.boundingRect().height() - 1.8796) < 1e-3);
+    QVERIFY(qAbs(p.boundingRect().left()   - 2.3368) < 1e-3);
+}
+
+void TestPeEngine::path_fullCircleArcIsDiscNotPacMan() {
+    // A SINGLE self-closing arc (endpoint == startpoint) is a FULL disc. The old bug early-
+    // returned on start==end and dropped the whole disc, so a gem/pin icon disc vanished and
+    // read as a pac-man wedge. The start and end coords are IDENTICAL here, so the decoder's
+    // self-closing branch (not the two-half-arc path) is what must produce the full disc.
+    QPainterPath p;
+    const QString d = "M 10 5 A 5 5 0 1 0 10 5 Z";   // start == end: one self-closing arc
+    QVERIFY(PEEngine::decodePathD(d, p));
+    const QRectF b = p.boundingRect();
+    // The disc is centred on the author's own point (10,5) with r=5, so the box is (5,0,10,10).
+    QVERIFY(qAbs(b.left()   - 5)  < 1e-3);
+    QVERIFY(qAbs(b.top()    - 0)  < 1e-3);
+    QVERIFY(qAbs(b.width()  - 10) < 1e-2);
+    QVERIFY(qAbs(b.height() - 10) < 1e-2);
+    QVERIFY(p.contains(QPointF(10, 5)));   // centre filled (a dropped disc would not)
+}
+
+void TestPeEngine::path_nearFullArcStaysAtEndpoints() {
+    // A near-full arc whose chord ~0 must resolve the centre near the endpoints, not to
+    // garbage. Without the near-full guard, F.6.5.3 diverges and the arc's bbox blows up in
+    // y (observed top=-25,height=30 for this exact path); with the guard it is the honest
+    // disc box (~5,0,10,10). Pin the FULL box (both axes) so the guard is load-bearing.
+    QPainterPath p;
+    const QString d = "M 10 5 A 5 5 0 1 1 10.0001 5.0000 Z";
+    QVERIFY(PEEngine::decodePathD(d, p));
+    const QRectF b = p.boundingRect();
+    QVERIFY(qIsFinite(b.left()) && qIsFinite(b.top()));
+    QVERIFY(qAbs(b.left()   - 5)  < 1e-2);
+    QVERIFY(qAbs(b.top()    - 0)  < 1e-2);   // the divergent case gives top=-25
+    QVERIFY(qAbs(b.width()  - 10) < 1e-1);
+    QVERIFY(qAbs(b.height() - 10) < 1e-1);   // the divergent case gives height=30
+}
+
+void TestPeEngine::path_relativeArcWithHoleDecodes() {
+    // The real bolt path: an outer square (implicit chain) + a round drill hole (arcs).
+    // The hole cancels the non-zero winding at its centre (a hole), while a point inside
+    // the body (outside the hole) stays filled. Both bugs coupled: no arc -> solid quad.
+    QPainterPath p;
+    const QString d = "m 2.3368 2.8118 1.8796 0 0 1.8796 -1.8796 0 0 -1.8796 z "
+                      "M 2.7766 3.7516 a 0.5 0.5 0 1 0 1 0 a 0.5 0.5 0 1 0 -1 0 z";
+    QVERIFY(PEEngine::decodePathD(d, p));
+    QVERIFY(!p.isEmpty());
+    QVERIFY(qAbs(p.boundingRect().width() - 1.8796) < 1e-3);
+    QVERIFY(!p.contains(QPointF(3.2766, 3.7516)));   // hole centre not filled
+    QVERIFY(p.contains(QPointF(2.5, 2.95)));         // body filled
+}
+
+void TestPeEngine::geom_resistorBodyNineLinesBecomeNineNodes() {
+    // The shipped schematic body is 9 id-less <line>s. After load + normalizeIds each is
+    // its own PEGeometryElement (a distinct selectable unit), NOT collapsed onto one by an
+    // id collision, and each decodes to its own line geometry.
+    const QString lines =
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<g id='schematic'>"
+        "<line x1='0' y1='0' x2='0' y2='10'/>"
+        "<line x1='1' y1='0' x2='1' y2='10'/>"
+        "<line x1='2' y1='0' x2='2' y2='10'/>"
+        "<line x1='3' y1='0' x2='3' y2='10'/>"
+        "<line x1='4' y1='0' x2='4' y2='10'/>"
+        "<line x1='5' y1='0' x2='5' y2='10'/>"
+        "<line x1='6' y1='0' x2='6' y2='10'/>"
+        "<line x1='7' y1='0' x2='7' y2='10'/>"
+        "<line x1='8' y1='0' x2='8' y2='10'/>"
+        "</g></svg>";
+    QDomDocument doc;
+    QVERIFY(doc.setContent(lines));
+    std::unique_ptr<PEElement> root = PEDocument::load(doc);
+    int decodedLines = 0;
+    std::function<void(const PENode *)> walk = [&](const PENode * n) {
+        if (const auto * g = dynamic_cast<const PEGeometryElement *>(n)) {
+            QPainterPath p;
+            if (g->tagName() == QLatin1String("line") && geomLocalPath(*g, p)) ++decodedLines;
+        }
+        if (const auto * e = dynamic_cast<const PEElement *>(n))
+            for (const auto & c : e->children()) walk(c.get());
+    };
+    walk(root.get());
+    QCOMPARE(decodedLines, 9);   // all 9 body lines decoded as distinct units
 }
 
 QTEST_MAIN(TestPeEngine)

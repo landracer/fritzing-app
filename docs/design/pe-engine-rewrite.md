@@ -268,14 +268,25 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
   `translate(10,10) scale(2)` maps a point by scaling it first, then translating (map(0,0)=(10,10)).
   A naive `m = m * local` (post-multiply) scales the translate's origin and yields (20,20). The
   golden `transform_composesInOrder` pins the correct (10,10) result; do not "fix" it to 20.
-- **S1/S2 traps:** (1) a `QDomDocument::setContent` fixture MUST quote attribute values (`id="r"`, not `id=r`)
+- **S1/S2/S3 traps:** (1) a `QDomDocument::setContent` fixture MUST quote attribute values (`id="r"`, not `id=r`)
   or the root parses with **zero children** (looks like a loader bug — it's a bad fixture). (2) `color` is
   resolved before `fill`/`stroke` so `currentColor` resolves. (3) children are `std::vector`, not `QList`,
   because `QList<unique_ptr>` cannot instantiate a move-only element's copy path. (4) `<use>` expansion is a
   **snapshot clone** — the cloned subtree is not re-walked, so a `use`→`use`→target chain stays bounded.
-- **Next:** **S3 — `localPath()` per kind.** rect(rx/ry)/circle/ellipse/line/polyline/polygon/path (full
-  command table: implicit-repeat M/L/H/V/C/S/Q/T + arcs)/text(font-metric). Golden: the shipped resistor
-  schematic body (9 id-less `<line>`s → 9 nodes) and icon disc (self-closing arc) and near-full arc don't
-  explode; mutation-test each against the OLD broken decoder.
+  (5) `emit` is a Qt keyword macro — a lambda named `emit` fails to compile (renamed `flush` in pgeom.cpp).
+- **S3 (localPath per kind) DONE:** `src/partseditor/peengine/pegeom.{h,cpp}`. `localPath(PEGeometryElement,
+  QPainterPath&)` dispatches by tag: rect (honours `rx`/`ry`, one defaults to the other), circle/ellipse
+  (addEllipse), line (move+line), polyline (open chain), polygon (closes), path (`decodePathD`). `decodePathD`
+  reuses the app's `SVGPathLexer/Parser` grammar and folds each command by walking `parser.symStack()` DIRECTLY
+  (no `SVGPathRunner` QObject/moc; no `TextMetrics` closure) with `pathCommandArgCount` mirroring the runner's
+  arity check. The path command table (`foldCommand`) honours the implicit-repeat run for EVERY command (M/L
+  advance the running cursor per pair; H/V loop the run; C/S/Q/T/A loop their coordinate groups against an
+  advancing `base`). `arcToCubics` is ported: self-closing arc (start==end) → full disc (4 quadrant cubics),
+  near-full arc (chord<rmax AND centre>1.5r from midpoint) → reject the spurious root. `textBounds` gives a
+  `<text>` a font-metric box honouring text-anchor. Mutation-tested: rx/ry ignore, self-closing early-return,
+  near-full guard removal, and implicit-repeat moveTo-every-pair each fail their golden.
+- **Next:** **S4 — scene / hit-test / selection.** Turn the typed tree into selectable units with local
+  geometry (`localPath`) hit-tested against a point, selection state, and the composed render state consumed
+  for actual painting. Do NOT wire into the app/editor until the engine is whole (S7).
 - **On completion:** rewrite `docs/design/pe-selfpaint-renderer.md` to point here (it documents the
   stack this replaces); this doc becomes the reference for *all* future parts-editor work.

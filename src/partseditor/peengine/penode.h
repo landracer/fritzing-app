@@ -27,6 +27,8 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QHash>
 #include <QString>
 #include <QTransform>
+#include <QPainterPath>
+#include <QRectF>
 #include <memory>
 #include <vector>
 
@@ -149,12 +151,14 @@ protected:
 };
 
 // rect/circle/ellipse/line/polyline/polygon/path. localPath() decoded in S3 from
-// the raw geometry attrs (exposed here by name).
+// rect/circle/ellipse/line/polyline/polygon/path. localPath() decoded in S3 from
+// the raw geometry attrs (see pgeom.h); returns local-coords geometry, transform NOT baked.
 class PEGeometryElement : public PEGraphicsElement {
 public:
     using PEGraphicsElement::PEGraphicsElement;
     std::unique_ptr<PENode> clone() const override;
     QString geom(const QString & name) const { return rawAttribute(name); }
+    QPainterPath localPath() const;   // defined in pgeom.cpp (decode lives there)
 };
 
 // <text>: glyphs resolved from child text runs + font metrics (S3/S5).
@@ -162,7 +166,10 @@ class PETextElement : public PEGraphicsElement {
 public:
     using PEGraphicsElement::PEGraphicsElement;
     std::unique_ptr<PENode> clone() const override;
+    QRectF localBounds() const;        // defined in pgeom.cpp (font-metric box)
 };
+
+
 
 // <linearGradient>/<radialGradient>/<pattern>/<stop> (S2 paint servers).
 class PEPaintElement : public PEElement {

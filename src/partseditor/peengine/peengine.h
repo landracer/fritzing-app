@@ -23,9 +23,10 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 
 // Umbrella for the parts-editor ENGINE (docs/design/pe-engine-rewrite.md). S0 is the
 // scaffold: the typed value layer the parser resolves SVG attributes into. S1 (the
-// parser + typed DOM + cascade) and beyond build on these. The old self-paint stack
-// (peselfpaintitem/peitemplan/peprimitivegeom/petransform/pepath) is frozen and does
-// NOT use any of this -- this is the replacement backbone.
+// parser + typed DOM + cascade), S2 (render-state + paint-server/clip/mask/marker/use)
+// and S3 (localPath per-kind geometry decode + full path command table) build on these.
+// The old self-paint stack (peselfpaintitem/peitemplan/peprimitivegeom/petransform/pepath)
+// is frozen and does NOT use any of this -- this is the replacement backbone.
 
 #include "pepaint.h"
 #include "pelength.h"
@@ -34,5 +35,6 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "penode.h"
 #include "perenderstate.h"
 #include "pedocument.h"
+#include "pegeom.h"
 
 #endif // PEENGINE_PEENGINE_H

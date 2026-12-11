@@ -13,15 +13,29 @@
 > prior "fix" regressed another tab. **Do not patch it further. Do not add new goldens to the old stack.**
 > The whole backbone is being replaced with a proper tree-walk + inherited-state engine (`src/partseditor/peengine/*`).
 > The plan, the architecture contract, and the landable slices are in **`docs/design/pe-engine-rewrite.md`**.
-> **STATUS: S0 + S1 + S2 DONE** — `src/partseditor/peengine/{pepaint,pelength,petransform2d}` (typed value
+> **STATUS: S0 + S1 + S2 + S3 DONE** — `src/partseditor/peengine/{pepaint,pelength,petransform2d}` (typed value
 > parsers) + **S1** (`{pelayoutstate,penode,pedocument}`: typed DOM + ONE-pass cascade + `style=`-as-CSS +
 > `normalizeIds`) + **S2** (`perenderstate`: the composed `PERenderState` transform chain + `PEPaintServer`;
 > `pedocument` now collects an id→node map and resolves `fill/stroke/clip/mask/marker url(#id)` → node
-> pointers once, and expands `<use href="#id">` into a deep clone of its target) are landed, headless,
-> golden-tested in `test_peengine` (28 tests; `cascade_styleOverridesAttribute` and `refTarget`-based paint
-> resolve both mutation-tested — load-bearing). The legacy self-paint stack is still frozen and wired into the
-> app; the engine is NOT yet wired into the editor. **Next: S3 (`localPath()` per kind + full path decode)**
-> per the rewrite doc. Do NOT patch the old stack further.
+> pointers once, and expands `<use href="#id">` into a deep clone of its target) + **S3** (`pegeom`:
+> `localPath()` per kind (rect rx/ry, circle, ellipse, line, polyline, polygon-closed, path) decoding the
+> raw geometry attrs into a `QPainterPath` in the element's LOCAL coords (transform NOT baked), reusing the
+> app's own `SVGPathLexer/Parser` grammar + a direct symStack fold that mirrors `SVGPathRunner::runPath`;
+> full command table with implicit-repeat M/L/H/V/C/S/Q/T + `arcToCubics` (self-closing→disc, near-full
+> guard); `textBounds` font-metric box) are landed, headless, golden-tested in `test_peengine` (35 tests;
+> cascade_styleOverridesAttribute + refTarget paint resolve + rx/ry + self-closing-disc + near-full-arc +
+> implicit-repeat all mutation-tested — load-bearing). The legacy self-paint stack is still frozen and wired
+> into the app; the engine is NOT yet wired into the editor. **Next: S4 (scene/hit-test/selection)** per the
+> rewrite doc. Do NOT patch the old stack further.
+> **S3 meta-lessons:** (1) The path decode does NOT use `SVGPathRunner` (a QObject whose `commandSignal`
+> needs moc + drags the `TextMetrics` closure) — it walks `parser.symStack()` directly and folds each
+> (command, folded-args) via `foldCommand`, mirroring `runPath`'s arity check (`args.count() % argCount==0`).
+> (2) The engine decoder lives on the typed `PEGeometryElement` (raw attrs via `geom()`), NOT `QDomElement`.
+> (3) A golden that only pinned `bbox.width` let a y-divergence slip through — pin the FULL box (both axes)
+> when a guard keeps a coordinate finite. (4) An early-return on a self-closing arc (start==end) is the
+> pac-man bug; the near-full guard (chord<rmax AND resolved centre >1.5r from midpoint) is a SEPARATE branch
+> — test each with a path that ACTUALLY reaches that branch (a two-half-arc path never hits the self-closing
+> branch). (5) `emit` is a Qt keyword macro; a lambda named `emit` fails to compile (renamed `flush`).
 > **S2 meta-lessons:** (1) The id→node map is built DURING the tree walk, then a SECOND pass (`resolveRefs`)
 > resolves every `url(#id)` to a node pointer — so selection/undo never re-look-up by id (rewrite 2.6).
 > (2) `<use>` is expanded by **deep-cloning the target's subtree into the use** (one level, not re-walked),
