@@ -32,6 +32,9 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "peengine/pepaint.h"
 #include "peengine/pelength.h"
 #include "peengine/petransform2d.h"
+#include "peengine/pelayoutstate.h"
+#include "peengine/penode.h"
+#include "peengine/pedocument.h"
 
 using namespace PEEngine;
 
@@ -61,6 +64,11 @@ private slots:
     void transform_composesInOrder();
     void transform_matrixAndSkew();
     void transform_garbageReturnsFalse();
+    // ---- S1: cascade + typed DOM + normalizeIds ----
+    void cascade_styleOverridesAttribute();
+    void cascade_inheritKeepsParent();
+    void normalizeIds_mintsUniqueOnIdlessLeaves();
+    void document_preservesRawGeometryAttrs();
 };
 
 void TestPeEngine::color_hexRgbAndRrggbb() {
@@ -230,6 +238,72 @@ void TestPeEngine::transform_matrixAndSkew() {
 void TestPeEngine::transform_garbageReturnsFalse() {
     QTransform m;
     QVERIFY(!parseTransform("nonsense", &m));
+}
+
+// ===================== S1: typed DOM + cascade + normalizeIds =====================
+
+void TestPeEngine::cascade_styleOverridesAttribute() {
+    // A style= declaration (spec 1) must beat a raw presentation attribute (spec 0).
+    QDomDocument d;
+    d.setContent(QStringLiteral("<svg><rect id=\"r\" fill=\"#000\" style=\"fill:#f7bd13\"/></svg>"));
+    auto tree = PEDocument::load(d);
+    QVERIFY(tree != nullptr);
+    // root <svg> is a container; its single child is the rect.
+    const PEElement * root = dynamic_cast<const PEElement*>(tree.get());
+    QVERIFY(root != nullptr);
+    QCOMPARE(root->children().size(), 1);
+    const auto * rect = dynamic_cast<const PEGeometryElement*>(root->children()[0].get());
+    QVERIFY(rect != nullptr);
+    QCOMPARE(rect->id(), QStringLiteral("r"));
+    // The resolved fill must be the style= colour, not the fill="#000" attribute.
+    QCOMPARE(rect->state().fill.fallback.value, QColor(0xf7, 0xbd, 0x13));
+}
+
+void TestPeEngine::cascade_inheritKeepsParent() {
+    QDomDocument d;
+    d.setContent(QStringLiteral("<svg><g fill=\"red\"><rect id=\"r\" fill=\"inherit\"/></g></svg>"));
+    auto tree = PEDocument::load(d);
+    const PEElement * root = dynamic_cast<const PEElement*>(tree.get());
+    const auto * g = dynamic_cast<const PEContainerElement*>(root->children()[0].get());
+    QVERIFY(g != nullptr);
+    const auto * rect = dynamic_cast<const PEGeometryElement*>(g->children()[0].get());
+    QVERIFY(rect != nullptr);
+    // fill=inherit on the rect -> keeps the group's resolved red.
+    QCOMPARE(rect->state().fill.fallback.value, QColor(255, 0, 0));
+}
+
+void TestPeEngine::normalizeIds_mintsUniqueOnIdlessLeaves() {
+    // The resistor-body style case: a run of identical id-less <line>s must become
+    // N DISTINCT selectable nodes with unique minted ids (the id-collision bug).
+    QDomDocument d;
+    d.setContent(QStringLiteral("<svg><g><line x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"/>"
+                               "<line x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"/>"
+                               "<line x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"/></g></svg>"));
+    auto tree = PEDocument::load(d);
+    const PEElement * root = dynamic_cast<const PEElement*>(tree.get());
+    const auto * g = dynamic_cast<const PEContainerElement*>(root->children()[0].get());
+    QVERIFY(g != nullptr);
+    QCOMPARE(g->children().size(), 3);
+    QSet<QString> ids;
+    for (const auto & c : g->children()) {
+        const auto * line = dynamic_cast<const PEGeometryElement*>(c.get());
+        QVERIFY(line != nullptr);
+        QVERIFY(!line->id().isEmpty());      // each leaf got a minted id
+        QVERIFY(!ids.contains(line->id()));   // and each is unique
+        ids.insert(line->id());
+    }
+    QCOMPARE(ids.size(), 3);
+}
+
+void TestPeEngine::document_preservesRawGeometryAttrs() {
+    QDomDocument d;
+    d.setContent(QStringLiteral("<svg><rect id=\"r\" x=\"1\" y=\"2\" rx=\"0.5\"/></svg>"));
+    auto tree = PEDocument::load(d);
+    const PEElement * root = dynamic_cast<const PEElement*>(tree.get());
+    const auto * rect = dynamic_cast<const PEGeometryElement*>(root->children()[0].get());
+    QVERIFY(rect != nullptr);
+    QCOMPARE(rect->geom(QStringLiteral("x")), QStringLiteral("1"));
+    QCOMPARE(rect->geom(QStringLiteral("rx")), QStringLiteral("0.5"));
 }
 
 QTEST_MAIN(TestPeEngine)

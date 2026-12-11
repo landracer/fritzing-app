@@ -13,11 +13,22 @@
 > prior "fix" regressed another tab. **Do not patch it further. Do not add new goldens to the old stack.**
 > The whole backbone is being replaced with a proper tree-walk + inherited-state engine (`src/partseditor/peengine/*`).
 > The plan, the architecture contract, and the landable slices are in **`docs/design/pe-engine-rewrite.md`**.
-> **STATUS: S0 (engine value layer) is DONE** — `src/partseditor/peengine/{pepaint,pelength,petransform2d}`
-> (typed color/paint/length/transform value parsers, headless, golden-tested in `test_peengine`). The
-> legacy self-paint stack above is still frozen and wired into the app; the engine is NOT yet wired into
-> the editor. **Next: S1 (the parser/typed DOM/cascade)** per the rewrite doc's §6. Do NOT patch the old
-> stack further.
+> **STATUS: S0 + S1 DONE** — `src/partseditor/peengine/{pepaint,pelength,petransform2d}` (typed value
+> parsers) **and S1** (`{pelayoutstate,penode,pedocument}`: the typed DOM tree + the ONE-pass cascade +
+> `style=`-as-CSS parsing + `normalizeIds` per-leaf id minting) are landed, headless, golden-tested in
+> `test_peengine` (24 tests; `cascade_styleOverridesAttribute` mutation-tested — the style-over-attribute
+> precedence guard is load-bearing). The legacy self-paint stack above is still frozen and wired into the
+> app; the engine is NOT yet wired into the editor. **Next: S2 (PERenderState transform chain + paint
+> server/clip/mask/marker/use)** per the rewrite doc's §6. Do NOT patch the old stack further.
+> **S1 meta-lessons:** (1) `QDomDocument::setContent` needs **quoted attribute values** — a test fixture
+> like `<rect id=r/>` (unquoted) parses to a root with **zero children** and every geometry read returns
+> "" (looks like a loader bug; it's a bad fixture). (2) The engine resolves `currentColor` by resolving
+> the `color` property FIRST (two-pass over the merged attr list) so a later `fill="currentColor"` sees the
+> real colour. (3) `PEElement::children()` is a `std::vector<std::unique_ptr<PENode>>` (NOT `QList` — a
+> `QList<unique_ptr>` has no move-only element type and fails to instantiate its copy path); tests index
+> `children()[0]`. (4) The cascade is computed once at load into the node's stored `PELayoutState`; a
+> `style=` declaration (spec 1, 2 if `!important`) is applied AFTER raw presentation attrs (spec 0) so it
+> wins — do NOT re-resolve at paint time.
 > The self-paint / sole-renderer / integration-plan docs below are **historical** — they describe the
 > architecture being replaced. Everything in §1b below is **frozen legacy context** (it documents the
 > old stack's traps; it is still the most current record of *why* the old stack is broken, which is

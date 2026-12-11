@@ -244,23 +244,30 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
 
 ## 6. STATUS
 
-- **Phase:** **S0 (value-layer scaffold) DONE and green.** `src/partseditor/peengine/` now
-  holds the typed value layer (S0): `pepaint` (PEColor/PEPaint + the color/paint parsers and
-  the enum parsers), `pelength` (PELength+resolve, PENumberPercentage, parseNumber/NumberList/
-  PointList), `petransform2d` (parseTransform). All pure QtCore, headless, golden-tested in
-  `tests/auto/test_peengine` (QtTest, `QT += core xml testlib`, 20 tests green). Wired into
-  `pri/partseditor.pri` (the app links them: `release/pe{paint,length,transform2d}.o`) and
-  `tests/auto/auto.pro`. The legacy self-paint stack is untouched. S0 is value TYPES only — no
-  DOM/parser/paint wiring yet.
+- **Phase:** **S0 (value layer) + S1 (parser/typed DOM/cascade) DONE and green.**
+  - **S0** — `src/partseditor/peengine/` holds the typed value layer: `pepaint` (PEColor/PEPaint +
+    color/paint/enum parsers), `pelength` (PELength+resolve, PENumberPercentage, parseNumber/NumberList/
+    PointList), `petransform2d` (parseTransform). Pure QtCore, headless, golden-tested in
+    `tests/auto/test_peengine` (QtTest, `QT += core xml testlib`).
+  - **S1** — `pelayoutstate` (the inherited `PELayoutState` + `pePropId` name→id + `resolve`/`resolveAttrs`),
+    `penode` (`PENode`/`PEElement`/`PEContainerElement`/`PEGraphicsElement`/`PEGeometryElement`/
+    `PETextElement`/`PEPaintElement`, raw-attribute store, `std::vector<unique_ptr<PENode>>` children,
+    per-node local `QTransform`), `pedocument` (`PEDocument::load` walks the `QDomDocument` → typed tree,
+    merges raw presentation attrs (spec 0) with `style=` declarations (spec 1, 2 if `!important`) so style
+    wins, resolves the cascade ONCE per node, and `IdNormalizer::mint` gives every id-less leaf a unique
+    stable id). `test_peengine` is now **24 tests green**.
 - **Trap caught in S0 (a non-negotiable to carry forward):** SVG `transform` composes by
   **pre**-multiplication — an earlier command is the *ancestor* frame of a later one. So
   `translate(10,10) scale(2)` maps a point by scaling it first, then translating (map(0,0)=(10,10)).
   A naive `m = m * local` (post-multiply) scales the translate's origin and yields (20,20). The
   golden `transform_composesInOrder` pins the correct (10,10) result; do not "fix" it to 20.
-- **Next:** **S1 — parser.** The real loader: bytes → typed tree (PENode/PEElement/…). Style/cascade
-  resolved once at load by walking ancestors (build a PELayoutState from the S0 value types);
-  `style=` parsed as a CSS declaration block; `normalizeIds` mints stable per-leaf ids. Golden:
-  parse each shipped `core` sample of every kind, assert resolved style + tree shape; mutation-test
-  the cascade (style=-only art must resolve). Do NOT touch app wiring until S1 is green on its own.
+- **S1 traps:** (1) a `QDomDocument::setContent` fixture MUST quote attribute values (`id="r"`, not `id=r`)
+  or the root parses with **zero children** (looks like a loader bug — it's a bad fixture). (2) `color` is
+  resolved before `fill`/`stroke` so `currentColor` resolves. (3) children are `std::vector`, not `QList`,
+  because `QList<unique_ptr>` cannot instantiate a move-only element's copy path.
+- **Next:** **S2 — `PERenderState`** (the composed transform chain, `parent.currentTransform() * local`,
+  never flattened) + paint-server resolve (`resolvePaintServer`) + clip/mask/marker + `use`/`href` clone.
+  Golden: a nested-transform rect selects+moves correctly; a gradient fill resolves; a clip cuts; a marker
+  draws; a `use` clones. Do NOT touch app wiring until the engine is whole.
 - **On completion:** rewrite `docs/design/pe-selfpaint-renderer.md` to point here (it documents the
   stack this replaces); this doc becomes the reference for *all* future parts-editor work.

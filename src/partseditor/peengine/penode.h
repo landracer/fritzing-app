@@ -1,0 +1,152 @@
+/*******************************************************************
+
+Part of the Fritzing project - http://fritzing.org
+Copyright (c) 2026 Fritzing
+
+Fritzing is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Fritzing is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
+
+********************************************************************/
+
+#ifndef PEENGINE_PENODE_H
+#define PEENGINE_PENODE_H
+
+#include "pelayoutstate.h"
+#include "petransform2d.h"
+
+#include <QHash>
+#include <QString>
+#include <QTransform>
+#include <memory>
+#include <vector>
+
+// ============================================================================
+// The typed DOM (rewrite doc 2.1). A real node hierarchy, NOT raw QDomElement.
+// The cascade (PELayoutState) and the transform are resolved ONCE at load by a
+// single walk (pedocument.cpp) and STORED on each node. Selection/undo later hold
+// the node handle directly (rewrite 2.6, 5.6) -- no id re-resolution.
+//
+// A node keeps its RAW attributes (a name->value map, with specificity + `!important`
+// folded in by the loader). The walk turns each raw attribute/style-declaration into
+// a PEProp and folds it into the node's resolved PELayoutState. Geometry attrs (d/x/
+// y/r/points) stay as raw attributes read by S3's localPath(). A transform is NEVER
+// baked into coordinates -- it stays a QTransform on the node (rewrite 5.2).
+// ============================================================================
+namespace PEEngine {
+
+class PEElement;
+
+class PENode {
+public:
+    enum class Kind { Element, Text };
+    explicit PENode(PEElement * parent = nullptr) : m_parent(parent) {}
+    virtual ~PENode() = default;
+    virtual Kind kind() const = 0;
+    virtual std::unique_ptr<PENode> clone() const = 0;
+
+    PEElement * parent() const { return m_parent; }
+    void setParent(PEElement * p) { m_parent = p; }
+    bool isElement() const { return kind() == Kind::Element; }
+
+protected:
+    PEElement * m_parent;
+};
+
+// A text leaf (the run of characters between tags).
+class PETextNode final : public PENode {
+public:
+    PETextNode(PEElement * parent, QString data) : PENode(parent), m_data(std::move(data)) {}
+    Kind kind() const final { return Kind::Text; }
+    std::unique_ptr<PENode> clone() const final { return std::make_unique<PETextNode>(nullptr, m_data); }
+    const QString & data() const { return m_data; }
+private:
+    QString m_data;
+};
+
+// An element node: raw attributes (name -> value, specificity folded in by the
+// loader), its id, its local transform, its children, and its resolved state.
+class PEElement : public PENode {
+public:
+    PEElement(PEElement * parent, QString tagName)
+        : PENode(parent), m_tagName(std::move(tagName)) {}
+    Kind kind() const override { return Kind::Element; }
+    std::unique_ptr<PENode> clone() const override = 0;
+
+    const QString & tagName() const { return m_tagName; }
+    const QString & id() const { return m_id; }
+    void setId(const QString & id) { m_id = id; }
+
+    void setRawAttribute(const QString & name, const QString & value, int specificity = 0);
+    QString rawAttribute(const QString & name) const;   // "" if absent
+    const QHash<QString, QString> & rawAttributes() const { return m_raw; }
+
+    void setLocalTransform(const QTransform & t) { m_transform = t; }
+    QTransform localTransform() const { return m_transform; }
+    const std::vector<std::unique_ptr<PENode>> & children() const { return m_children; }
+    PENode * addChild(std::unique_ptr<PENode> child);
+    void cloneChildrenInto(PEElement * dst) const;
+
+protected:
+    QString m_tagName;
+    QString m_id;
+    QHash<QString, QString> m_raw;     // raw attribute -> value (style= already expanded by loader)
+    QTransform m_transform;
+    std::vector<std::unique_ptr<PENode>> m_children;
+};
+
+// <g>, <svg>, <switch>, <a>, <defs> -- a container that only groups children.
+class PEContainerElement : public PEElement {
+public:
+    using PEElement::PEElement;
+    Kind kind() const override { return Kind::Element; }
+    std::unique_ptr<PENode> clone() const override;
+};
+
+// A node that paints something (has geometry or text). Carries the resolved state.
+class PEGraphicsElement : public PEElement {
+public:
+    using PEElement::PEElement;
+    Kind kind() const override { return Kind::Element; }
+    const PELayoutState & state() const { return m_state; }
+    void setState(const PELayoutState & s) { m_state = s; }
+protected:
+    PELayoutState m_state;   // resolved once at load; read at paint/hit-test
+};
+
+// rect/circle/ellipse/line/polyline/polygon/path. localPath() decoded in S3 from
+// the raw geometry attrs (exposed here by name).
+class PEGeometryElement : public PEGraphicsElement {
+public:
+    using PEGraphicsElement::PEGraphicsElement;
+    std::unique_ptr<PENode> clone() const override;
+    QString geom(const QString & name) const { return rawAttribute(name); }
+};
+
+// <text>: glyphs resolved from child text runs + font metrics (S3/S5).
+class PETextElement : public PEGraphicsElement {
+public:
+    using PEGraphicsElement::PEGraphicsElement;
+    std::unique_ptr<PENode> clone() const override;
+};
+
+// <linearGradient>/<radialGradient>/<pattern>/<stop> (S2 paint servers).
+class PEPaintElement : public PEElement {
+public:
+    using PEElement::PEElement;
+    std::unique_ptr<PENode> clone() const override;
+};
+
+} // namespace PEEngine
+
+#endif // PEENGINE_PENODE_H
+

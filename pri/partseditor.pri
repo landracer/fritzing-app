@@ -70,6 +70,9 @@ HEADERS += \
     src/partseditor/peengine/pepaint.h \
     src/partseditor/peengine/pelength.h \
     src/partseditor/peengine/petransform2d.h \
+    src/partseditor/peengine/pelayoutstate.h \
+    src/partseditor/peengine/penode.h \
+    src/partseditor/peengine/pedocument.h \
     src/partseditor/peengine/peengine.h
 
 
@@ -119,5 +122,8 @@ SOURCES += \
     src/partseditor/tageditorwidget.cpp \
     src/partseditor/peengine/pepaint.cpp \
     src/partseditor/peengine/pelength.cpp \
-    src/partseditor/peengine/petransform2d.cpp
+    src/partseditor/peengine/petransform2d.cpp \
+    src/partseditor/peengine/pelayoutstate.cpp \
+    src/partseditor/peengine/penode.cpp \
+    src/partseditor/peengine/pedocument.cpp
 
