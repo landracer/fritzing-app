@@ -67,6 +67,10 @@ HEADERS += \
     src/partseditor/hashpopulatewidget.h \
     src/partseditor/baseremovebutton.h \
     src/partseditor/tageditorwidget.h \
+    src/partseditor/peengine/pepaint.h \
+    src/partseditor/peengine/pelength.h \
+    src/partseditor/peengine/petransform2d.h \
+    src/partseditor/peengine/peengine.h
 
 
 SOURCES += \
@@ -113,3 +117,7 @@ SOURCES += \
     src/partseditor/kicadmoduledialog.cpp \
     src/partseditor/hashpopulatewidget.cpp \
     src/partseditor/tageditorwidget.cpp \
+    src/partseditor/peengine/pepaint.cpp \
+    src/partseditor/peengine/pelength.cpp \
+    src/partseditor/peengine/petransform2d.cpp
+
