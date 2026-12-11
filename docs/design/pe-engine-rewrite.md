@@ -244,8 +244,23 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
 
 ## 6. STATUS
 
-- **Phase:** planning complete (this doc). Implementation not started.
-- **Next:** S0 scaffold + S1 parser (pure, headless, golden-tested) — do not touch the app wiring
-  until S1 is green on its own and the path decode (S3) matches the reference behavior on a real part.
+- **Phase:** **S0 (value-layer scaffold) DONE and green.** `src/partseditor/peengine/` now
+  holds the typed value layer (S0): `pepaint` (PEColor/PEPaint + the color/paint parsers and
+  the enum parsers), `pelength` (PELength+resolve, PENumberPercentage, parseNumber/NumberList/
+  PointList), `petransform2d` (parseTransform). All pure QtCore, headless, golden-tested in
+  `tests/auto/test_peengine` (QtTest, `QT += core xml testlib`, 20 tests green). Wired into
+  `pri/partseditor.pri` (the app links them: `release/pe{paint,length,transform2d}.o`) and
+  `tests/auto/auto.pro`. The legacy self-paint stack is untouched. S0 is value TYPES only — no
+  DOM/parser/paint wiring yet.
+- **Trap caught in S0 (a non-negotiable to carry forward):** SVG `transform` composes by
+  **pre**-multiplication — an earlier command is the *ancestor* frame of a later one. So
+  `translate(10,10) scale(2)` maps a point by scaling it first, then translating (map(0,0)=(10,10)).
+  A naive `m = m * local` (post-multiply) scales the translate's origin and yields (20,20). The
+  golden `transform_composesInOrder` pins the correct (10,10) result; do not "fix" it to 20.
+- **Next:** **S1 — parser.** The real loader: bytes → typed tree (PENode/PEElement/…). Style/cascade
+  resolved once at load by walking ancestors (build a PELayoutState from the S0 value types);
+  `style=` parsed as a CSS declaration block; `normalizeIds` mints stable per-leaf ids. Golden:
+  parse each shipped `core` sample of every kind, assert resolved style + tree shape; mutation-test
+  the cascade (style=-only art must resolve). Do NOT touch app wiring until S1 is green on its own.
 - **On completion:** rewrite `docs/design/pe-selfpaint-renderer.md` to point here (it documents the
   stack this replaces); this doc becomes the reference for *all* future parts-editor work.

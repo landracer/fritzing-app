@@ -13,6 +13,11 @@
 > prior "fix" regressed another tab. **Do not patch it further. Do not add new goldens to the old stack.**
 > The whole backbone is being replaced with a proper tree-walk + inherited-state engine (`src/partseditor/peengine/*`).
 > The plan, the architecture contract, and the landable slices are in **`docs/design/pe-engine-rewrite.md`**.
+> **STATUS: S0 (engine value layer) is DONE** — `src/partseditor/peengine/{pepaint,pelength,petransform2d}`
+> (typed color/paint/length/transform value parsers, headless, golden-tested in `test_peengine`). The
+> legacy self-paint stack above is still frozen and wired into the app; the engine is NOT yet wired into
+> the editor. **Next: S1 (the parser/typed DOM/cascade)** per the rewrite doc's §6. Do NOT patch the old
+> stack further.
 > The self-paint / sole-renderer / integration-plan docs below are **historical** — they describe the
 > architecture being replaced. Everything in §1b below is **frozen legacy context** (it documents the
 > old stack's traps; it is still the most current record of *why* the old stack is broken, which is
