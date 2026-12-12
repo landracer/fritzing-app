@@ -39,5 +39,6 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "pescene.h"
 #include "peedit.h"
 #include "peundo.h"
+#include "pemodel.h"
 
 #endif // PEENGINE_PEENGINE_H

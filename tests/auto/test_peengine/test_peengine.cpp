@@ -44,6 +44,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "peengine/pescene.h"
 #include "peengine/peedit.h"
 #include "peengine/peundo.h"
+#include "peengine/pemodel.h"
 
 using namespace PEEngine;
 
@@ -119,6 +120,12 @@ private slots:
     void dom_transformWriteReParses();
     void dom_moveToLayerReparentsDomElement();
     void dom_textContentRoundTripsThroughDom();
+    // ---- S7: the headless editor model (select -> edit -> undo, DOM source of truth) ----
+    void model_selectEditUndoRoundTrip();
+    void model_noOpEditPushesNoStep();
+    void model_pathAnchorAndTextAndColorEdits();
+    void model_moveToLayerRefusesLayerGroup();
+    void model_hitTestSelectsSmallestAreaLeaf();
     // ---- S6: handle-keyed undo/redo ----
     void undo_moveReverseDeltaRoundTrip();
     void undo_movePathRoundTripThroughTransform();
@@ -1197,6 +1204,90 @@ void TestPeEngine::undo_noIdCollisionIdenticalNodes() {
     st.undo();   // undo ONLY y's move
     QCOMPARE(y->geom("x").toDouble(), 0.0);   // y back home
     QCOMPARE(x->geom("x").toDouble(), 2.0);   // x still moved (not collapsed onto y's id)
+}
+
+// ===================== S7: the headless editor model =====================
+
+static QDomDocument svgDoc(const QString & svg) { QDomDocument d; d.setContent(svg); return d; }
+
+void TestPeEngine::model_selectEditUndoRoundTrip() {
+	PEModel m;
+	m.load(svgDoc("<svg xmlns='http://www.w3.org/2000/svg'>"
+	              "<rect id='r' x='4' y='4' width='2' height='1'/></svg>"));
+	// hit-test the rect's interior -> selects it by id.
+	QCOMPARE(m.hitSelect(QPointF(5, 4.5)), QStringLiteral("r"));
+	QCOMPARE(m.selectedKind(), QStringLiteral("rect"));
+	QCOMPARE(m.selectedStrokeWidth(), 0.0);          // authored none/unset
+	QVERIFY(m.moveSelectedBy(QPointF(1.0, 2.0)));     // DOM + typed both move
+	QCOMPARE(m.selectedLocalBounds().topLeft(), QPointF(5.0, 6.0));
+	QVERIFY(m.dirty());
+	QVERIFY(m.undo());                                // handle-keyed undo restores
+	QCOMPARE(m.selectedLocalBounds().topLeft(), QPointF(4.0, 4.0));
+	QVERIFY(m.redo());
+	QCOMPARE(m.selectedLocalBounds().topLeft(), QPointF(5.0, 6.0));
+}
+
+void TestPeEngine::model_noOpEditPushesNoStep() {
+	PEModel m;
+	m.load(svgDoc("<svg xmlns='http://www.w3.org/2000/svg'><rect id='r' x='4' y='4' width='2' height='1' stroke-width='2'/></svg>"));
+	m.hitSelect(QPointF(5, 4.5));
+	// The rect is resizable; moving it to its own current box changes nothing -> returns false, no step, not dirty.
+	QVERIFY(!m.dirty());
+	QVERIFY(!m.moveSelectedTo(QRectF(4, 4, 2, 1)));  // same box: no change, returns false
+	QVERIFY(!m.dirty());
+	QCOMPARE(m.selectedStrokeWidth(), 2.0);
+	QVERIFY(m.setSelectedStrokeWidth(3.0));            // real change
+	QVERIFY(m.dirty());
+	QCOMPARE(m.selectedStrokeWidth(), 3.0);
+	m.undo();
+	QCOMPARE(m.selectedStrokeWidth(), 2.0);            // back to the authored 2 (undo replays the primitive)
+}
+
+void TestPeEngine::model_pathAnchorAndTextAndColorEdits() {
+	PEModel m;
+	m.load(svgDoc("<svg xmlns='http://www.w3.org/2000/svg'>"
+	              "<path id='p' d='M 0,0 L 10,10 L 20,0 Z'/>"
+	              "<text id='t' x='0' y='0' font-size='4'>hi</text></svg>"));
+	// path anchor edit.
+	QCOMPARE(m.hitSelect(QPointF(3, 1.5)), QStringLiteral("p"));
+	QVERIFY(m.selectedKind() == QStringLiteral("path"));
+	const int anchorCount = m.selectedAnchors().size();
+	QVERIFY(anchorCount >= 3);
+	QVERIFY(m.editSelectedAnchor(1, QPointF(9, 9)));   // move the middle vertex
+	m.undo();
+	// text content + font + color.
+	QCOMPARE(m.hitSelect(QPointF(0, 0)), QStringLiteral("t"));
+	QCOMPARE(m.selectedText(), QStringLiteral("hi"));
+	QVERIFY(m.setSelectedText(QStringLiteral("bye")));
+	QVERIFY(m.setSelectedFontSize(8.0));
+	QVERIFY(m.setSelectedFillColor(QColor(255, 0, 0)));
+	QCOMPARE(m.selectedText(), QStringLiteral("bye"));
+	QCOMPARE(m.selectedFontSize(), 8.0);
+	QCOMPARE(m.selectedFillColor(), QColor(255, 0, 0));
+	m.undo(); m.undo(); m.undo();                        // reverse all three
+	QCOMPARE(m.selectedText(), QStringLiteral("hi"));
+}
+
+void TestPeEngine::model_moveToLayerRefusesLayerGroup() {
+	PEModel m;
+	m.load(svgDoc("<svg xmlns='http://www.w3.org/2000/svg'>"
+	              "<g id='copper0'><rect id='pad' x='0' y='0' width='1' height='1'/></g>"
+	              "<g id='silkscreen'/></svg>"));
+	// Selecting the top-level layer group <g id=copper0> must not be selectable; the pad is.
+	QCOMPARE(m.hitSelect(QPointF(0.5, 0.5)), QStringLiteral("pad"));
+	QVERIFY(m.moveSelectedToLayer(QStringLiteral("silkscreen")));
+	// the DOM pad moved into silkscreen:
+	const QDomElement silk = [&]{ for (QDomElement g = m.document().documentElement().firstChildElement(QStringLiteral("g")); !g.isNull(); g = g.nextSiblingElement(QStringLiteral("g"))) if (g.attribute(QStringLiteral("id"))==QLatin1String("silkscreen")) return g; return QDomElement(); }();
+	QCOMPARE(silk.firstChildElement(QStringLiteral("rect")).attribute(QStringLiteral("id")), QStringLiteral("pad"));
+}
+
+void TestPeEngine::model_hitTestSelectsSmallestAreaLeaf() {
+	PEModel m;
+	m.load(svgDoc("<svg xmlns='http://www.w3.org/2000/svg'>"
+	              "<rect id='big' x='0' y='0' width='100' height='100'/>"
+	              "<rect id='small' x='40' y='40' width='2' height='2'/></svg>"));
+	// Click where both overlap -> the SMALLER-area leaf wins (document-order tie-break already favors later).
+	QCOMPARE(m.hitSelect(QPointF(41, 41)), QStringLiteral("small"));
 }
 
 QTEST_MAIN(TestPeEngine)
