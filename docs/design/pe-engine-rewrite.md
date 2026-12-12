@@ -214,10 +214,25 @@ the owned DOM tree; `clone` for insert/remove). No id re-resolution, so no colli
   it refuses an unknown layer (no mis-file on the root). (5) text content/size/family/colour + stroke-width write
   the node's raw attrs (the loader already folded the cascade in at load).
 - **S6 — undo (DONE).** One handle-keyed entry per commit. Ported every undo golden.
-- **S7 — shell wiring.** `PEMainWindow`/`pemainwindow` drive the engine instead of the old renderer.
-  View-menu grid/rulers/zoom/tabs. File ▸ Save (raw DOM, no flatten) + Save-as-new-part (moduleId
-  ATTRIBUTE, de-collided sibling) + close prompt. Menu/actions, per-tab editor (each tab = one
-  instance).
+- **S7 — shell wiring (IN PROGRESS).**
+  - **S7-keystone (DONE):** every typed node is bound to the `QDomElement` it was loaded
+    from (`pedocument.cpp::bindSources`, run after load so load-time fills stay source-less);
+    `PEElement::setRawAttribute/setAttribute/setId/setLocalTransform/setTextContent` and
+    `PEEdit::moveToLayer` MIRROR onto that DOM element, so an engine edit lands on the raw
+    file (the single source of truth) as well as the typed map. Mutation-tested goldens
+    `dom_editMirrorsToDomElement` / `dom_transformWriteReParses` /
+    `dom_moveToLayerReparentsDomElement` / `dom_textContentRoundTripsThroughDom`.
+  - **S7-model (DONE):** `src/partseditor/peengine/pemodel.{h,cpp}` — `PEEngine::PEModel`, a
+    headless editor model that composes `PEScene` (typed tree + hit-test→handle) + `PEUndo`
+    (handle-keyed) + `PEEdit`. select-by-point, move/resize/anchor/stroke/text/font/fill/
+    layer commits (no-op-safe: unchanged value pushes nothing), and handle-keyed undo/redo.
+    Fill/font readout reads the LIVE raw attrs (the resolved `PELayoutState` is frozen at
+    load; edits write raw). `test_peengine` is now **76 tests green** (9 S7 goldens).
+  - **S7-wiring (TODO):** make the `PESvgEditor` widget (`pesvgeditor.{h,cpp}`) drive a
+    `PEModel` instead of the old `PEItemPlan`/`PESelfPaintItem`/`PEPrimGeom` render+hit path,
+    and repoint `PEMainWindow`/`pemainwindow` to it. Keep the public API stable so the shells
+    are unchanged; port the remaining `test_pesvgeditor` behavior goldens.
+
 - **S8 — authoring** (the full-parity gap list): create new part from blank (the old
   `createFakeModelPart` → now our own blank doc builder), create `<text>`/`<path>`, the
   `connectors` layer + per-view terminal-point injection (`addConnectorsIfNeeded` → typed-node
@@ -257,7 +272,7 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
 
 ## 6. STATUS
 
-- **Phase:** **S0 (value layer) + S1 (parser/typed DOM/cascade) + S2 (render-state/paint-server/clip/mask/marker/use) + S3 (localPath) + S4 (scene/hit-test/selection) + S5 (editing primitives) + S6 (handle-keyed undo) DONE and green (67 tests).**
+- **Phase:** **S0 (value layer) + S1 (parser/typed DOM/cascade) + S2 (render-state/paint-server/clip/mask/marker/use) + S3 (localPath) + S4 (scene/hit-test/selection) + S5 (editing primitives) + S6 (handle-keyed undo) DONE and green; S7 keystone (DOM-backed typed nodes) + S7 model (`PEModel`, the headless editor model) DONE and green (76 tests).** The old `PESvgEditor` widget + `PEMainWindow` still drive the frozen self-paint stack; rewiring them onto `PEModel` is the remaining S7 sub-task (see S7-wiring below).
   - **S0** — `src/partseditor/peengine/` holds the typed value layer: `pepaint` (PEColor/PEPaint +
     color/paint/enum parsers), `pelength` (PELength+resolve, PENumberPercentage, parseNumber/NumberList/
     PointList), `petransform2d` (parseTransform). Pure QtCore, headless, golden-tested in

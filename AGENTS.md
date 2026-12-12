@@ -51,6 +51,23 @@
 > storage) is needed. Create/Delete are S8. (3) **The S5 `moveBy(node, delta)` already composes a translate onto the
 > path's own local transform** — undo does the same call with `-delta`, so the localPath is UNCHANGED across the
 > round trip (verified by `undo_movePathRoundTripThroughTransform`).
+> **S7 meta-lessons (keystone + headless model DONE; widget wiring is the remaining sub-task):** (1) **The engine
+> mutates typed nodes; the part svg is the RAW source of truth — so every typed node is bound to its backing
+> `QDomElement` and `setRawAttribute/setAttribute/setId/setLocalTransform/setTextContent` + `moveToLayer` mirror
+> onto it.** `pedocument.cpp::bindSources` runs AFTER the tree is built (not via the constructor) precisely so every
+> load-time `setRawAttribute`/`setLocalTransform` runs against a null source and fills only the typed map — a source
+> bound during load would make a load fill re-write the DOM (e.g. rewrite `rotate(30 5 5)` as canonical `matrix(...)`)
+> = the lossy bake the rewrite forbids. Proven by 4 mutation-tested `dom_*` goldens (each pins its OWN mirror path:
+> setRawAttribute / setLocalTransform / appendChild-reparent / text node). (2) **`PEModel` is the headless editor
+> model** — a thin composition of `PEScene`+`PEUndo`+`PEEdit`: `hitSelect(point)`→handle (id mirrors it), per-kind
+> commits are no-op-safe (an unchanged value pushes NOTHING — a seed must not look like an edit), undo is handle-keyed.
+> (3) **A property the editor EDITS must be READ from the live raw attr, not the resolved `PELayoutState`** — the
+> cascade is resolved ONCE at load and frozen, so a later `fill`/`font` edit writes raw; `selectedFillColor`/
+> `selectedFontSize` read `rawAttribute(...)` (the frozen state would show the load value, not the edit). (4) The old
+> `PEEdit::setStrokeWidth` returns false for a non-positive width, so undo cannot restore a width to 0 — the golden
+> encodes that (start at a non-zero authored width). **Now 76 tests.** The old `PESvgEditor`/`PEMainWindow` are still
+> wired to the frozen self-paint stack; rewiring them onto `PEModel` is the remaining S7 sub-task (S7-wiring).
+
 > The self-paint / sole-renderer / integration-plan docs below are **historical** — they describe the
 > architecture being replaced. Everything in §1b below is **frozen legacy context** (it documents the
 > old stack's traps; it is still the most current record of *why* the old stack is broken, which is
