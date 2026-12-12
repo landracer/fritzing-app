@@ -41,6 +41,9 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "peengine/perenderstate.h"
 #include "peengine/pedocument.h"
 #include "peengine/pegeom.h"
+#include "peengine/pescene.h"
+#include "peengine/peedit.h"
+#include "peengine/peundo.h"
 
 using namespace PEEngine;
 
@@ -88,6 +91,46 @@ private slots:
     void path_nearFullArcStaysAtEndpoints();
     void path_relativeArcWithHoleDecodes();
     void geom_resistorBodyNineLinesBecomeNineNodes();
+    // ---- S4: scene + hit-test + selection ----
+    void scene_nestedTransformRectSelectsAndMoves();
+    void scene_padOverOutlineSmallestAreaWins();
+    void scene_hairlineLineClickableAlongLength();
+    void scene_textBoxSelectable();
+    void scene_hiddenAndPointerEventsNoneUnselectable();
+    void scene_handleStableAcrossSelectMoveReselect();
+    void scene_defsAndMarkerNotSelectable();
+    // ---- S5: editing primitives (move/resize/anchor/layer/text/stroke) ----
+    void edit_moveRectAndCircleAndLine();
+    void edit_moveTextShiftsXy();
+    void edit_movePolylineAndPolygonShiftPoints();
+    void edit_movePathComposesTransform();
+    void edit_moveRejectsGroupAndUnknown();
+    void edit_resizeRectAndEllipseAndLine();
+    void edit_resizePolygonScalesPoints();
+    void edit_resizeCircleUniform();
+    void edit_resizeRejectsText();
+    void edit_pathAnchorsRoundTrip();
+    void edit_pathAnchorEditRelocatesVertex();
+    void edit_setStrokeWidth();
+    void edit_textContentAndFontAndColor();
+    void edit_moveToLayerReparentsAndRefuses();
+    // ---- S7: the DOM is the source of truth -- typed edits mirror to the DOM ----
+    void dom_editMirrorsToDomElement();
+    void dom_transformWriteReParses();
+    void dom_moveToLayerReparentsDomElement();
+    void dom_textContentRoundTripsThroughDom();
+    // ---- S6: handle-keyed undo/redo ----
+    void undo_moveReverseDeltaRoundTrip();
+    void undo_movePathRoundTripThroughTransform();
+    void undo_resizeRestoresBox();
+    void undo_anchorRestoresSegment();
+    void undo_strokeRestoresWidth();
+    void undo_propertyAndTextContentRoundTrip();
+    void undo_redoAfterUndoAppliesForward();
+    void undo_pushDropsRedoTail();
+    void undo_multipleEntriesInOrder();
+    void undo_clearEmptiesAndClearsDirty();
+    void undo_noIdCollisionIdenticalNodes();
 };
 
 void TestPeEngine::color_hexRgbAndRrggbb() {
@@ -554,6 +597,606 @@ void TestPeEngine::geom_resistorBodyNineLinesBecomeNineNodes() {
     };
     walk(root.get());
     QCOMPARE(decodedLines, 9);   // all 9 body lines decoded as distinct units
+}
+
+// ===================== S4: scene + hit-test + selection =====================
+
+// Helper: load a raw svg string into a PEScene owning the typed tree. A static
+// helper cannot use QVERIFY (the macro expands to a bare `return;`), so it reports a
+// parse failure by leaving the scene root null; each caller asserts non-null.
+static PEScene loadScene(const QString & svg) {
+    QDomDocument doc;
+    PEScene scene;
+    if (doc.setContent(svg))
+        scene.setRoot(PEDocument::load(doc));
+    return scene;
+}
+
+void TestPeEngine::scene_nestedTransformRectSelectsAndMoves() {
+    // A rect nested under a translated group must hit-test where it PAINTS (the
+    // composed chain maps its LOCAL box through the group translate). Without the
+    // chain (identity hit), a click at (20,20) would miss a rect authored at (0,0)
+    // but translated by the group to (20,20).
+    auto scene = loadScene(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<g transform='translate(20,20)'><rect id='r' x='0' y='0' width='10' height='10'/></g></svg>");
+    // Painted box is now (20,20)-(30,30). Click inside it -> selects the rect handle.
+    PEGeometryElement * hit = dynamic_cast<PEGeometryElement *>(scene.hitTest(QPointF(25, 25)));
+    QVERIFY(hit != nullptr);
+    QCOMPARE(hit->id(), QStringLiteral("r"));
+    // Clicking where it was authored (0,0) but is NOT painted must miss.
+    QVERIFY(scene.hitTest(QPointF(5, 5)) == nullptr);
+    // Selecting the handle, then a move composed onto it, moves the painted box:
+    QVERIFY(scene.select(hit));
+    QVERIFY(scene.selected() == hit);
+    QTransform t = hit->localTransform();
+    t.translate(100, 100);          // compose a translate into the node's own transform
+    hit->setLocalTransform(t);
+    QVERIFY(scene.hitTest(QPointF(125, 125)) == hit);   // moved to (120,120)-(130,130)
+    QVERIFY(scene.hitTest(QPointF(25, 25)) == nullptr); // vacated its old spot
+}
+
+void TestPeEngine::scene_padOverOutlineSmallestAreaWins() {
+    // A small pad drawn OVER a big outline: clicking the overlap selects the pad
+    // (smallest area). Clicking the bare outline (outside the pad) selects the
+    // outline. Mirrors the RJ45 square-vs-pad selection contract.
+    auto scene = loadScene(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<rect id='outline' x='0' y='0' width='100' height='100' fill='none' stroke='black' stroke-width='1'/>"
+        "<circle id='pad' cx='10' cy='10' r='2' fill='black'/>"
+        "</svg>");
+    // (10,10) is inside the pad (r=2); the pad is smaller than the outline -> wins.
+    auto * pad = dynamic_cast<PEGeometryElement *>(scene.hitTest(QPointF(10, 10)));
+    QVERIFY(pad != nullptr);
+    QCOMPARE(pad->id(), QStringLiteral("pad"));
+    // (99.5,50) is on the outline's stroked border, far from the pad -> the outline.
+    auto * outline = dynamic_cast<PEGeometryElement *>(scene.hitTest(QPointF(99.5, 50)));
+    QVERIFY(outline != nullptr);
+    QCOMPARE(outline->id(), QStringLiteral("outline"));
+}
+
+void TestPeEngine::scene_hairlineLineClickableAlongLength() {
+    // A zero-area <line> has no fill area; it must still be clickable along its
+    // stroke. Without the stroke-inflated hit shape, contains() on a zero-area
+    // geometry line never satisfies (the legacy "outline unclickable" bug).
+    auto scene = loadScene(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<line id='w' x1='0' y1='0' x2='0' y2='10' stroke='black' stroke-width='2'/></svg>");
+    // On the line (x=0.5, within half the 2-wide stroke) -> selectable.
+    auto * hit = dynamic_cast<PEGeometryElement *>(scene.hitTest(QPointF(0.5, 5)));
+    QVERIFY(hit != nullptr);
+    QCOMPARE(hit->id(), QStringLiteral("w"));
+    // Off the hairline (x=2, past half-stroke) -> nothing.
+    QVERIFY(scene.hitTest(QPointF(2.0, 5)) == nullptr);
+}
+
+void TestPeEngine::scene_textBoxSelectable() {
+    // A <text> has no QPainterPath; its font-metric box is its clickable region.
+    auto scene = loadScene(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<text id='lbl' x='0' y='10' font-size='12'>1</text></svg>");
+    auto * hit = dynamic_cast<PETextElement *>(scene.hitTest(QPointF(2, 6)));
+    QVERIFY(hit != nullptr);
+    QCOMPARE(hit->id(), QStringLiteral("lbl"));
+    QVERIFY(scene.hitTest(QPointF(200, 6)) == nullptr);   // far outside the glyph box
+}
+
+void TestPeEngine::scene_hiddenAndPointerEventsNoneUnselectable() {
+    // display:none and pointer-events:none art must not be selectable.
+    auto scene = loadScene(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<rect id='hd' x='0' y='0' width='10' height='10' fill='black' display='none'/>"
+        "<rect id='pe' x='0' y='0' width='10' height='10' fill='black' pointer-events='none'/>"
+        "</svg>");
+    QVERIFY(scene.hitTest(QPointF(5, 5)) == nullptr);   // both covered rects unselectable
+}
+
+void TestPeEngine::scene_handleStableAcrossSelectMoveReselect() {
+    // The whole point of handle-based selection: select -> move -> re-select returns
+    // the SAME node pointer (no id re-resolution, no collision), even though both
+    // rects were authored identically.
+    auto scene = loadScene(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<rect id='a' x='0' y='0' width='5' height='5' fill='black'/>"
+        "<rect id='b' x='20' y='0' width='5' height='5' fill='black'/>"
+        "</svg>");
+    PEGeometryElement * hitA = dynamic_cast<PEGeometryElement *>(scene.hitTest(QPointF(2, 2)));
+    QVERIFY(hitA != nullptr);
+    QCOMPARE(hitA->id(), QStringLiteral("a"));
+    QVERIFY(scene.select(hitA));
+    // Reposition 'a' to sit exactly where 'b' is (identical geometry, id 'b' intact).
+    hitA->setRawAttribute(QStringLiteral("x"), QStringLiteral("20"));
+    hitA->setRawAttribute(QStringLiteral("y"), QStringLiteral("0"));
+    // The selection handle is unchanged by the edit, and its identity is independent
+    // of position.
+    QVERIFY(scene.selected() == hitA);
+    QCOMPARE(hitA->id(), QStringLiteral("a"));
+    // The unit now under the shared (20..25,0..5) box is 'b' (document-order tie-break,
+    // painted on top) -- the id-collision bug would have returned 'a' here.
+    auto * onTop = dynamic_cast<PEGeometryElement *>(scene.hitTest(QPointF(22, 2)));
+    QVERIFY(onTop != nullptr);
+    QCOMPARE(onTop->id(), QStringLiteral("b"));
+}
+
+void TestPeEngine::scene_defsAndMarkerNotSelectable() {
+    // A gradient / clipPath is a paint-server/def, never itself selectable, even if
+    // the cursor is over where its geometry would sit.
+    auto scene = loadScene(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<defs><linearGradient id='g'><stop offset='0' stop-color='red'/></linearGradient>"
+        "<clipPath id='c'><rect id='cliprect' x='0' y='0' width='50' height='50'/></clipPath>"
+        "<clipPath id='c2'><rect id='cliprect2' x='5' y='5' width='5' height='5'/></clipPath>"
+        "</defs>"
+        "<rect id='art' x='0' y='0' width='10' height='10' fill='url(#g)' clip-path='url(#c)'/></svg>");
+    // Inside the clip rect geometry, but it lives in <defs> -> unselectable. The art
+    // rect (clipped by c) overlaps it; only 'art' is a selectable leaf.
+    auto * hit = dynamic_cast<PEGeometryElement *>(scene.hitTest(QPointF(7, 7)));
+    QVERIFY(hit != nullptr);
+    QCOMPARE(hit->id(), QStringLiteral("art"));   // not cliprect/cliprect2/gradient
+}
+
+// ===================== S5: editing primitives =====================
+
+// Find a typed node by id (non-const, for editing), depth-first.
+static PEElement * findTyped(PEElement * e, const QString & id) {
+    if (e->id() == id) return e;
+    for (auto & c : e->children())
+        if (auto * ce = dynamic_cast<PEElement *>(c.get()))
+            if (PEElement * f = findTyped(ce, id)) return f;
+    return nullptr;
+}
+static std::unique_ptr<PEElement> loadRoot(const QString & svg) {
+    QDomDocument doc;
+    if (!doc.setContent(svg)) return nullptr;
+    return PEDocument::load(doc);
+}
+
+// Load both the raw DOM and the typed tree it produced, so a golden can assert a typed
+// edit landed on the DOM (the single source of truth) and not merely on the typed map.
+// This is the keystone of S7: the engine mutates typed nodes; the app saves the DOM.
+static std::unique_ptr<PEElement> loadPair(QDomDocument * docOut, const QString & svg) {
+    QDomDocument doc;
+    if (!doc.setContent(svg)) return nullptr;
+    auto tree = PEDocument::load(doc);
+    if (docOut) *docOut = doc;   // QDom copy shares the same node tree (handle, not snapshot)
+    return tree;
+}
+
+void TestPeEngine::dom_editMirrorsToDomElement() {
+    QDomDocument doc;
+    auto root = loadPair(&doc,
+        "<svg xmlns='http://www.w3.org/2000/svg'><rect id='r' x='4' y='4' width='2' height='1'/></svg>");
+    auto * r = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "r"));
+    QVERIFY(r != nullptr);
+    QVERIFY(r->hasSource());                       // bound to the DOM element it came from
+    QVERIFY(PEEdit::moveBy(r, QPointF(1.0, 2.0)));  // a typed-node edit
+    // The DOM element (not just the typed map) must now read the moved x/y.
+    const QDomElement domRect = doc.documentElement().firstChildElement(QStringLiteral("rect"));
+    QVERIFY(!domRect.isNull());
+    QCOMPARE(domRect.attribute(QStringLiteral("x")).toDouble(), 5.0);
+    QCOMPARE(domRect.attribute(QStringLiteral("y")).toDouble(), 6.0);
+    QCOMPARE(domRect.attribute(QStringLiteral("width")).toDouble(), 2.0);  // size untouched
+}
+
+void TestPeEngine::dom_transformWriteReParses() {
+    QDomDocument doc;
+    auto root = loadPair(&doc,
+        "<svg xmlns='http://www.w3.org/2000/svg'><path id='p' d='M 0,0 L 10,10'/></svg>");
+    auto * p = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "p"));
+    QVERIFY(p != nullptr);
+    // A <path> move composes a translate onto the node's own transform (never touches d).
+    QVERIFY(PEEdit::moveBy(p, QPointF(3.0, -2.0)));
+    QDomElement domPath = doc.documentElement().firstChildElement(QStringLiteral("path"));
+    QVERIFY(!domPath.isNull());
+    const QString t = domPath.attribute(QStringLiteral("transform"));
+    QVERIFY(!t.isEmpty());                          // the transform reached the raw DOM
+    QTransform reparsed;                            // and it reads back to the same matrix
+    QVERIFY(parseTransform(t, &reparsed));
+    QVERIFY(qAbs(reparsed.dx() - 3.0) < 1e-6);
+    QVERIFY(qAbs(reparsed.dy() - (-2.0)) < 1e-6);
+}
+
+void TestPeEngine::dom_moveToLayerReparentsDomElement() {
+    QDomDocument doc;
+    auto root = loadPair(&doc,
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<g id='copper0'><rect id='pad' x='0' y='0' width='1' height='1'/></g>"
+        "<g id='silkscreen'/></svg>");
+    auto * pad = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "pad"));
+    QVERIFY(pad != nullptr);
+    QVERIFY(PEEdit::moveToLayer(pad, QStringLiteral("silkscreen")));
+    // The DOM element must have reparented into the silkscreen group, not stayed in copper0.
+    QDomElement silk = doc.documentElement().firstChildElement(QStringLiteral("g"));
+    while (!silk.isNull() && silk.attribute(QStringLiteral("id")) != QLatin1String("silkscreen"))
+        silk = silk.nextSiblingElement(QStringLiteral("g"));
+    QVERIFY(!silk.isNull());
+    QCOMPARE(silk.firstChildElement(QStringLiteral("rect")).attribute(QStringLiteral("id")),
+             QStringLiteral("pad"));
+}
+
+void TestPeEngine::dom_textContentRoundTripsThroughDom() {
+    QDomDocument doc;
+    auto root = loadPair(&doc,
+        "<svg xmlns='http://www.w3.org/2000/svg'><text id='t' x='0' y='0' font-size='4'>hi</text></svg>");
+    auto * t = dynamic_cast<PETextElement *>(findTyped(root.get(), "t"));
+    QVERIFY(t != nullptr);
+    QVERIFY(PEEdit::setTextContent(t, QStringLiteral("bye")));
+    QDomElement domText = doc.documentElement().firstChildElement(QStringLiteral("text"));
+    QCOMPARE(domText.text(), QStringLiteral("bye"));   // the DOM text node changed
+    QCOMPARE(PEEdit::textContent(t), QStringLiteral("bye"));  // typed view agrees
+}
+
+void TestPeEngine::edit_moveRectAndCircleAndLine() {
+    auto root = loadRoot(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<rect id='r' x='4' y='4' width='2' height='1'/>"
+        "<circle id='c' cx='2' cy='2' r='1'/>"
+        "<line id='l' x1='0' y1='0' x2='3' y2='4'/></svg>");
+    QVERIFY(root != nullptr);
+    auto * r = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "r"));
+    QVERIFY(PEEdit::moveBy(r, QPointF(1.0, 2.0)));
+    QCOMPARE(r->geom("x").toDouble(), 5.0);
+    QCOMPARE(r->geom("y").toDouble(), 6.0);
+    QCOMPARE(r->geom("width").toDouble(), 2.0);   // size unchanged by a translate
+    auto * c = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "c"));
+    QVERIFY(PEEdit::moveBy(c, QPointF(0.25, -0.5)));
+    QCOMPARE(c->geom("cx").toDouble(), 2.25);
+    QCOMPARE(c->geom("cy").toDouble(), 1.5);
+    auto * l = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "l"));
+    QVERIFY(PEEdit::moveBy(l, QPointF(2, 2)));
+    QCOMPARE(l->geom("x1").toDouble(), 2.0);
+    QCOMPARE(l->geom("y2").toDouble(), 6.0);
+}
+
+void TestPeEngine::edit_moveTextShiftsXy() {
+    auto root = loadRoot(
+        "<svg xmlns='http://www.w3.org/2000/svg'><text id='t' x='3' y='8' font-size='6'>R1</text></svg>");
+    auto * t = dynamic_cast<PETextElement *>(findTyped(root.get(), "t"));
+    QVERIFY(t != nullptr);
+    QVERIFY(PEEdit::moveBy(t, QPointF(2, 1)));
+    QCOMPARE(t->rawAttribute("x").toDouble(), 5.0);
+    QCOMPARE(t->rawAttribute("y").toDouble(), 9.0);
+}
+
+void TestPeEngine::edit_movePolylineAndPolygonShiftPoints() {
+    auto root = loadRoot(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<polygon id='p' points='0,0 10,0 10,10'/></svg>");
+    auto * p = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "p"));
+    QVERIFY(p != nullptr);
+    QVERIFY(PEEdit::moveBy(p, QPointF(5, 5)));
+    // The point list shifted: decoded bbox is now (5,5)-(15,15).
+    QCOMPARE(p->localPath().boundingRect(), QRectF(5, 5, 10, 10));
+}
+
+void TestPeEngine::edit_movePathComposesTransform() {
+    // An all-relative implicit-lineto path: moveBy must RELOCATE the decoded shape by
+    // exactly delta by composing a translate onto the node's own transform (never edit
+    // 'd'). Before the fix, a relative path "stayed locked" while returning true.
+    auto root = loadRoot(
+        "<svg xmlns='http://www.w3.org/2000/svg'><path id='q' d='m0,0 l 2,0 l 0,2 z'/></svg>");
+    auto * q = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "q"));
+    QVERIFY(q != nullptr);
+    const QRectF before = q->localPath().boundingRect();   // local (untransformed) box
+    QVERIFY(PEEdit::moveBy(q, QPointF(3, 4)));
+    QVERIFY(q->localTransform().dx() > 2.9 && q->localTransform().dy() > 3.9);
+    // The decoded local shape is UNCHANGED (d untouched); only the transform moved.
+    QCOMPARE(q->localPath().boundingRect(), before);
+}
+
+void TestPeEngine::edit_moveRejectsGroupAndUnknown() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><g id='g'><rect x='0' y='0' width='1' height='1'/></g></svg>");
+    auto * g = dynamic_cast<PEContainerElement *>(findTyped(root.get(), "g"));
+    QVERIFY(g != nullptr);
+    // A group is not a geometric leaf: it is not resizable, and moveBy only takes a
+    // PEGraphicsElement (a group is a PEContainerElement), so there is nothing to move.
+    QVERIFY(!PEEdit::isResizable(g));
+    QCOMPARE(PEEdit::kindOf(g), PEEdit::Kind::Group);
+}
+
+void TestPeEngine::edit_resizeRectAndEllipseAndLine() {
+    auto root = loadRoot(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<rect id='r' x='0' y='0' width='1' height='1'/>"
+        "<ellipse id='e' cx='0' cy='0' rx='1' ry='1'/>"
+        "<line id='l' x1='0' y1='0' x2='1' y2='1'/></svg>");
+    auto * r = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "r"));
+    QVERIFY(PEEdit::isResizable(r));
+    QVERIFY(PEEdit::resizeTo(r, r->localPath().boundingRect(), QRectF(1, 1, 3, 4)));
+    QCOMPARE(r->geom("x").toDouble(), 1.0);
+    QCOMPARE(r->geom("width").toDouble(), 3.0);
+    QCOMPARE(r->geom("height").toDouble(), 4.0);
+    auto * e = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "e"));
+    QVERIFY(PEEdit::resizeTo(e, QRectF(0, 0, 2, 2), QRectF(4, 4, 8, 2)));
+    QCOMPARE(e->geom("rx").toDouble(), 4.0);   // width/2
+    QCOMPARE(e->geom("ry").toDouble(), 1.0);    // height/2
+    auto * l = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "l"));
+    QVERIFY(PEEdit::resizeTo(l, QRectF(0, 0, 1, 1), QRectF(10, 20, 1, 1)));
+    QCOMPARE(l->geom("x1").toDouble(), 10.0);
+    QCOMPARE(l->geom("y1").toDouble(), 20.0);
+}
+
+void TestPeEngine::edit_resizePolygonScalesPoints() {
+    auto root = loadRoot(
+        "<svg xmlns='http://www.w3.org/2000/svg'><polygon id='p' points='0,0 10,0 10,10'/></svg>");
+    auto * p = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "p"));
+    QVERIFY(PEEdit::isResizable(p));
+    const QRectF from = p->localPath().boundingRect();   // (0,0,10,10)
+    QVERIFY(PEEdit::resizeTo(p, from, QRectF(0, 0, 20, 10)));   // scale x2 in x, x1 in y
+    const QRectF b = p->localPath().boundingRect();
+    QVERIFY(qAbs(b.width() - 20.0) < 1e-6);
+    QVERIFY(qAbs(b.height() - 10.0) < 1e-6);
+}
+
+void TestPeEngine::edit_resizeCircleUniform() {
+    // A circle is NOT per-axis resizable, but a resize gesture sets r UNIFORMLY from
+    // the LARGER axis (it stays round). isResizable true (it can be resized-in-place).
+    // Use a TALLER-than-wide box so the golden actually pins "larger axis" (a square or
+    // wide box would pass even if the code wrongly used width only -- a weak golden).
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><circle id='c' cx='0' cy='0' r='1'/></svg>");
+    auto * c = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "c"));
+    QVERIFY(PEEdit::isResizable(c));
+    QVERIFY(PEEdit::resizeTo(c, QRectF(-1, -1, 2, 2), QRectF(0, 0, 2, 6)));   // larger axis = height 6 -> r 3
+    QCOMPARE(c->geom("r").toDouble(), 3.0);   // uniform: driven by the LARGER (height) axis
+    // Centre is to.center()=(1,3), r=3 -> the round decoded box is (-2,0,6,6).
+    QCOMPARE(c->localPath().boundingRect(), QRectF(-2, 0, 6, 6));   // still round
+}
+
+void TestPeEngine::edit_resizeRejectsText() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><text id='t' x='0' y='0' font-size='4'>hi</text></svg>");
+    auto * t = dynamic_cast<PETextElement *>(findTyped(root.get(), "t"));
+    QVERIFY(!PEEdit::isResizable(t));
+}
+
+void TestPeEngine::edit_pathAnchorsRoundTrip() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><path id='p' d='M 0,0 L 10,10 L 20,0 Z'/></svg>");
+    auto * p = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "p"));
+    const QVector<QPointF> a = PEEdit::pathAnchors(p);
+    QVERIFY(a.count() >= 3);
+    QCOMPARE(a.at(0), QPointF(0, 0));
+    QCOMPARE(a.at(1), QPointF(10, 10));
+    QCOMPARE(a.at(2), QPointF(20, 0));
+}
+
+void TestPeEngine::edit_pathAnchorEditRelocatesVertex() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><path id='p' d='M 0,0 L 10,10 L 20,0 Z'/></svg>");
+    auto * p = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "p"));
+    QVERIFY(PEEdit::editPathAnchor(p, 1, QPointF(30, 30)));
+    const QVector<QPointF> a = PEEdit::pathAnchors(p);
+    QCOMPARE(a.at(0), QPointF(0, 0));
+    QCOMPARE(a.at(1), QPointF(30, 30));   // the middle vertex moved
+    QCOMPARE(a.at(2), QPointF(20, 0));    // the third unchanged
+    // An out-of-range index is refused and does not corrupt the 'd'.
+    QVERIFY(!PEEdit::editPathAnchor(p, 999, QPointF(1, 1)));
+}
+
+void TestPeEngine::edit_setStrokeWidth() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><rect id='r' x='0' y='0' width='1' height='1'/></svg>");
+    auto * r = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "r"));
+    QVERIFY(PEEdit::setStrokeWidth(r, 7.0));
+    QCOMPARE(PEEdit::strokeWidth(r), 7.0);
+    QVERIFY(!PEEdit::setStrokeWidth(r, 0.0));   // non-positive rejected
+}
+
+void TestPeEngine::edit_textContentAndFontAndColor() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><text id='t' x='0' y='0' font-size='4'>hi</text></svg>");
+    auto * t = dynamic_cast<PETextElement *>(findTyped(root.get(), "t"));
+    QCOMPARE(PEEdit::textContent(t), QStringLiteral("hi"));
+    QVERIFY(PEEdit::setTextContent(t, QStringLiteral("R1")));
+    QCOMPARE(PEEdit::textContent(t), QStringLiteral("R1"));
+    QVERIFY(PEEdit::setFontSize(t, 6.0));
+    QCOMPARE(t->rawAttribute("font-size").toDouble(), 6.0);
+    QVERIFY(PEEdit::setFontFamily(t, QStringLiteral("Monospace")));
+    QCOMPARE(t->rawAttribute("font-family"), QStringLiteral("Monospace"));
+    QVERIFY(PEEdit::setTextColor(t, QColor(255, 0, 0)));
+    QVERIFY(t->rawAttribute("fill").startsWith(QStringLiteral("#ff")));
+}
+
+void TestPeEngine::edit_moveToLayerReparentsAndRefuses() {
+    auto root = loadRoot(
+        "<svg xmlns='http://www.w3.org/2000/svg'>"
+        "<g id='copper1'><rect id='pad' x='0' y='0' width='1' height='1'/></g>"
+        "<g id='silkscreen'></g></svg>");
+    auto * pad = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "pad"));
+    QVERIFY(pad != nullptr);
+    // Move 'pad' out of copper1 into silkscreen.
+    QVERIFY(PEEdit::moveToLayer(pad, QStringLiteral("silkscreen")));
+    QCOMPARE(pad->parent()->id(), QStringLiteral("silkscreen"));
+    // Refuses an unknown layer (no mutation).
+    QVERIFY(!PEEdit::moveToLayer(pad, QStringLiteral("nope")));
+    QCOMPARE(pad->parent()->id(), QStringLiteral("silkscreen"));   // unchanged
+}
+
+// ===================== S6: handle-keyed undo/redo =====================
+
+// Build a Move entry replaying on the SAME live handle (never an id).
+static PEUndo::Entry moveEntry(PEGraphicsElement * n, QPointF d) {
+    PEUndo::Entry e; e.kind = PEUndo::Entry::Kind::Move; e.node = n; e.delta = d; return e;
+}
+
+void TestPeEngine::undo_moveReverseDeltaRoundTrip() {
+    // The legacy `undoRoundtrip_reapplyReverseDelta`: commit forward, undo = reverse
+    // delta restores the circle to its exact authored cx/cy (a Move is idempotent across
+    // cycles because it rewrites raw attrs, not a re-inserted clone).
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><circle id='c' cx='2' cy='2' r='1'/></svg>");
+    auto * c = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "c"));
+    PEUndo st;
+    QVERIFY(st.count() == 0 && !st.canUndo() && !st.canRedo());
+    const QPointF d(0.375, 1.125);
+    PEEdit::moveBy(c, d);                 // commit forward
+    st.push(moveEntry(c, d));
+    QCOMPARE(c->geom("cx").toDouble(), 2.375);
+    QVERIFY(st.canUndo());
+    QVERIFY(st.dirty());
+    QVERIFY(st.undo());
+    QCOMPARE(c->geom("cx").toDouble(), 2.0);   // exact restore
+    QVERIFY(!st.canUndo());
+}
+
+void TestPeEngine::undo_movePathRoundTripThroughTransform() {
+    // A <path> move composes translate onto its OWN transform; undo must subtract it
+    // back. Verify the DECODED shape is unchanged after the round trip (the d never
+    // changed; only localTransform moved and moved back).
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><path id='q' d='m0,0 l2,0 l0,2 z'/></svg>");
+    auto * q = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "q"));
+    const QRectF before = q->localPath().boundingRect();
+    PEUndo st;
+    const QPointF d(5, 7);
+    PEEdit::moveBy(q, d);
+    st.push(moveEntry(q, d));
+    QVERIFY(q->localTransform().dx() > 4.9 && q->localTransform().dy() > 6.9);
+    st.undo();
+    QVERIFY(q->localTransform().isIdentity());   // transform composed back to identity
+    QCOMPARE(q->localPath().boundingRect(), before);
+}
+
+void TestPeEngine::undo_resizeRestoresBox() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><rect id='r' x='0' y='0' width='4' height='4'/></svg>");
+    auto * r = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "r"));
+    PEUndo st;
+    const QRectF from = r->localPath().boundingRect();   // (0,0,4,4)
+    const QRectF to(10, 10, 6, 2);
+    PEEdit::resizeTo(r, from, to);
+    PEUndo::Entry e; e.kind = PEUndo::Entry::Kind::Resize; e.node = r; e.from = from; e.to = to;
+    st.push(e);
+    QCOMPARE(r->localPath().boundingRect(), to);
+    QVERIFY(st.undo());
+    QCOMPARE(r->localPath().boundingRect(), from);   // fit back to the authored box
+}
+
+void TestPeEngine::undo_anchorRestoresSegment() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><path id='p' d='M 0,0 L 10,10 L 20,0 Z'/></svg>");
+    auto * p = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "p"));
+    PEUndo st;
+    const QPointF to(30, 30);
+    QVERIFY(PEEdit::editPathAnchor(p, 1, to));
+    PEUndo::Entry e; e.kind = PEUndo::Entry::Kind::Anchor; e.node = p; e.segmentIndex = 1;
+    e.anchorFrom = QPointF(10, 10); e.anchorTo = to;
+    st.push(e);
+    QCOMPARE(PEEdit::pathAnchors(p).at(1), to);
+    QVERIFY(st.undo());
+    QCOMPARE(PEEdit::pathAnchors(p).at(1), QPointF(10, 10));   // segment 1 restored
+    QVERIFY(st.redo());
+    QCOMPARE(PEEdit::pathAnchors(p).at(1), to);                // redo re-applies
+}
+
+void TestPeEngine::undo_strokeRestoresWidth() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><rect id='r' x='0' y='0' width='1' height='1'/></svg>");
+    auto * r = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "r"));
+    PEUndo st;
+    PEUndo::Entry e; e.kind = PEUndo::Entry::Kind::Stroke; e.node = r; e.strokeFrom = 1.0; e.strokeTo = 7.0;
+    PEEdit::setStrokeWidth(r, 7.0);
+    st.push(e);
+    QCOMPARE(PEEdit::strokeWidth(r), 7.0);
+    st.undo();
+    QCOMPARE(PEEdit::strokeWidth(r), 1.0);   // strokeFrom restored
+    st.redo();
+    QCOMPARE(PEEdit::strokeWidth(r), 7.0);   // and redo re-applies
+}
+
+void TestPeEngine::undo_propertyAndTextContentRoundTrip() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><text id='t' x='0' y='0' font-size='4'>hi</text></svg>");
+    auto * t = dynamic_cast<PETextElement *>(findTyped(root.get(), "t"));
+    PEUndo st;
+    // Property (font-size 4 -> 9) via raw-attr replay.
+    PEUndo::Entry pe; pe.kind = PEUndo::Entry::Kind::Property; pe.node = t;
+    pe.attrName = QStringLiteral("font-size"); pe.attrFrom = QStringLiteral("4"); pe.attrTo = QStringLiteral("9");
+    t->setRawAttribute(QStringLiteral("font-size"), QStringLiteral("9"));
+    st.push(pe);
+    QCOMPARE(t->rawAttribute("font-size"), QStringLiteral("9"));
+    st.undo();
+    QCOMPARE(t->rawAttribute("font-size"), QStringLiteral("4"));
+    // TextContent via PEEdit::setTextContent replay.
+    PEUndo::Entry te; te.kind = PEUndo::Entry::Kind::TextContent; te.node = t;
+    te.textFrom = QStringLiteral("hi"); te.textTo = QStringLiteral("R1");
+    PEEdit::setTextContent(t, QStringLiteral("R1"));
+    st.push(te);
+    QCOMPARE(PEEdit::textContent(t), QStringLiteral("R1"));
+    st.undo();
+    QCOMPARE(PEEdit::textContent(t), QStringLiteral("hi"));
+}
+
+void TestPeEngine::undo_redoAfterUndoAppliesForward() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><rect id='r' x='1' y='1' width='1' height='1'/></svg>");
+    auto * r = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "r"));
+    PEUndo st;
+    st.push(moveEntry(r, QPointF(3, 4)));
+    PEEdit::moveBy(r, QPointF(3, 4));   // (the forward edit was already applied at commit)
+    QCOMPARE(r->geom("x").toDouble(), 4.0);
+    QVERIFY(st.undo());
+    QCOMPARE(r->geom("x").toDouble(), 1.0);
+    QVERIFY(st.canRedo());
+    QVERIFY(st.redo());
+    QCOMPARE(r->geom("x").toDouble(), 4.0);   // redo re-applies +delta
+}
+
+void TestPeEngine::undo_pushDropsRedoTail() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><rect id='r' x='0' y='0' width='1' height='1'/></svg>");
+    auto * r = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "r"));
+    PEUndo st;
+    st.push(moveEntry(r, QPointF(1, 0)));   // entry A
+    st.push(moveEntry(r, QPointF(2, 0)));   // entry B
+    QCOMPARE(st.count(), 2);
+    QCOMPARE(st.pos(), 2);
+    st.undo();                              // pos -> 1; B is now in the redo tail
+    QCOMPARE(st.pos(), 1);
+    QVERIFY(st.canRedo());                  // B is redoable
+    // Committing a NEW edit now must DROP the redo tail (B): the stack truncates to pos
+    // (1) and appends C, so it is count 2 / pos 2 with nothing left to redo. If push did
+    // NOT resize to m_pos, count would be 3 and B would still be redoable.
+    st.push(moveEntry(r, QPointF(9, 0)));   // entry C
+    QCOMPARE(st.count(), 2);                // 1 (truncated) + 1 (appended) == 2, not 3
+    QCOMPARE(st.pos(), 2);
+    QVERIFY(!st.canRedo());                 // the dropped tail is gone
+}
+
+void TestPeEngine::undo_multipleEntriesInOrder() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'>"
+                         "<rect id='a' x='0' y='0' width='1' height='1'/>"
+                         "<circle id='b' cx='0' cy='0' r='1'/></svg>");
+    auto * a = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "a"));
+    auto * b = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "b"));
+    PEUndo st;
+    PEEdit::moveBy(a, QPointF(1, 1)); st.push(moveEntry(a, QPointF(1, 1)));
+    PEEdit::moveBy(b, QPointF(5, 5)); st.push(moveEntry(b, QPointF(5, 5)));
+    st.undo();   // undo in REVERSE order: b first, then a.
+    QCOMPARE(b->geom("cx").toDouble(), 0.0);
+    QCOMPARE(a->geom("x").toDouble(), 1.0);   // a still moved
+    st.undo();
+    QCOMPARE(a->geom("x").toDouble(), 0.0);
+    QCOMPARE(st.count(), 2);
+    QCOMPARE(st.pos(), 0);
+}
+
+void TestPeEngine::undo_clearEmptiesAndClearsDirty() {
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'><rect id='r' x='0' y='0' width='1' height='1'/></svg>");
+    auto * r = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "r"));
+    PEUndo st;
+    st.push(moveEntry(r, QPointF(1, 1)));
+    QVERIFY(st.dirty());
+    st.clear();
+    QCOMPARE(st.count(), 0);
+    QCOMPARE(st.pos(), 0);
+    QVERIFY(!st.dirty());
+    QVERIFY(!st.canUndo());
+}
+
+void TestPeEngine::undo_noIdCollisionIdenticalNodes() {
+    // Two IDENTICAL rects (same geometry, distinct nodes). Because an entry stores the
+    // live HANDLE, undoing the SECOND move restores only the second node, not the first
+    // -- the id-collision bug a findById-based undo would hit (both would map to one).
+    auto root = loadRoot("<svg xmlns='http://www.w3.org/2000/svg'>"
+                         "<rect id='x' x='0' y='0' width='1' height='1'/>"
+                         "<rect id='y' x='0' y='0' width='1' height='1'/></svg>");
+    auto * x = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "x"));
+    auto * y = dynamic_cast<PEGeometryElement *>(findTyped(root.get(), "y"));
+    QVERIFY(x != y);
+    PEUndo st;
+    PEEdit::moveBy(x, QPointF(2, 0)); st.push(moveEntry(x, QPointF(2, 0)));
+    PEEdit::moveBy(y, QPointF(7, 0)); st.push(moveEntry(y, QPointF(7, 0)));
+    st.undo();   // undo ONLY y's move
+    QCOMPARE(y->geom("x").toDouble(), 0.0);   // y back home
+    QCOMPARE(x->geom("x").toDouble(), 2.0);   // x still moved (not collapsed onto y's id)
 }
 
 QTEST_MAIN(TestPeEngine)

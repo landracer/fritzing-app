@@ -24,6 +24,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "pelayoutstate.h"
 #include "petransform2d.h"
 
+#include <QDomElement>
 #include <QHash>
 #include <QString>
 #include <QTransform>
@@ -81,27 +82,51 @@ class PEElement : public PENode {
 public:
     PEElement(PEElement * parent, QString tagName)
         : PENode(parent), m_tagName(std::move(tagName)) {}
+    PEElement(PEElement * parent, QString tagName, QDomElement source)
+        : PENode(parent), m_tagName(std::move(tagName)), m_source(std::move(source)) {}
     Kind kind() const override { return Kind::Element; }
     std::unique_ptr<PENode> clone() const override = 0;
 
     const QString & tagName() const { return m_tagName; }
     const QString & id() const { return m_id; }
-    void setId(const QString & id) { m_id = id; }
+    void setId(const QString & id);
+
+    // The raw DOM element this typed node was loaded from. The DOM is the part's
+    // single source of truth and stays RAW (rewrite 5.2 / non-negotiable #2): every
+    // edit the engine applies must land on it, not just on the typed `m_raw` map. The
+    // loader set is the live node; a clone made for authoring carries a null source
+    // (it is not yet in a document). setRawAttribute / setAttribute mirror here.
+    const QDomElement & source() const { return m_source; }
+    void setSource(const QDomElement & el) { m_source = el; }
+    bool hasSource() const { return !m_source.isNull(); }
 
     void setRawAttribute(const QString & name, const QString & value, int specificity = 0);
     QString rawAttribute(const QString & name) const;   // "" if absent
     const QHash<QString, QString> & rawAttributes() const { return m_raw; }
+    // Write a raw attribute on BOTH the typed map and the backing DOM element (so the
+    // raw file round-trips). When there is no backing element (an authoring clone),
+    // only the typed map changes.
+    void setAttribute(const QString & name, const QString & value);
+    // Replace the backing DOM element's text content AND the #text# raw attr together.
+    void setTextContent(const QString & text);
+    // The raw text content of a text node (its DOM child text, or the #text# raw attr).
+    QString rawTextContent() const;
 
-    void setLocalTransform(const QTransform & t) { m_transform = t; }
+    void setLocalTransform(const QTransform & t);
     QTransform localTransform() const { return m_transform; }
     const std::vector<std::unique_ptr<PENode>> & children() const { return m_children; }
     PENode * addChild(std::unique_ptr<PENode> child);
+    // Detach and return the child (by live handle), re-parenting it to null. Returns the
+    // released node (now owned by the caller) or nullptr if `child` is not a child of this
+    // element. Used by layer-move: find the layer group, removeChild(node), group.addChild.
+    std::unique_ptr<PENode> removeChild(PENode * child);
     void cloneChildrenInto(PEElement * dst) const;
 
 protected:
     QString m_tagName;
     QString m_id;
     QHash<QString, QString> m_raw;     // raw attribute -> value (style= already expanded by loader)
+    QDomElement m_source;             // the live QDomElement this node is backed by (may be null)
     QTransform m_transform;
     std::vector<std::unique_ptr<PENode>> m_children;
 };

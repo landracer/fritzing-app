@@ -76,4 +76,19 @@ bool parseTransform(const QString & text, QTransform * out) {
     return any;
 }
 
+// Serialize a matrix to the SVG `transform` attribute text parseTransform reads back.
+// A pure translation (the common case: a <path> move composes a translate) is written
+// as `translate(tx,ty)` rather than `matrix(1,0,0,1,tx,ty)` so the attribute stays short
+// and human-readable; anything else uses the full matrix form. An identity returns ""
+// so the caller can drop the attribute entirely (an untransformed node carries none).
+QString transformToString(const QTransform & t) {
+    if (t.isIdentity()) return QString();
+    // Pure translation: a==1 b==0 c==0 d==1, finite e,f.
+    if (t.type() == QTransform::TxTranslate)
+        return QStringLiteral("translate(%1,%2)").arg(t.dx()).arg(t.dy());
+    return QStringLiteral("matrix(%1,%2,%3,%4,%5,%6)")
+        .arg(t.m11()).arg(t.m12()).arg(t.m21()).arg(t.m22()).arg(t.m31()).arg(t.m32());
+}
+
 } // namespace PEEngine
+

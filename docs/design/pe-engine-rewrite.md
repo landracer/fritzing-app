@@ -197,10 +197,23 @@ the owned DOM tree; `clone` for insert/remove). No id re-resolution, so no colli
 - **S4 — scene + hit-test + selection.** Build the QGraphics scene from the resolved tree (NoIndex,
   no id lookup, paint via the same code path, hit-test via transform-chain ∩ path, smallest-area).
   Golden: same end-to-end selection/move/undo goldens the old suite had (port them).
-- **S5 — editing primitives** (move/resize/anchor/layer) — the same *behaviors* the old PE had, but
-  reading typed node values and replaying through one handle. Port every old golden (moveBy, resizeTo,
-  editPathAnchor, layer-move, stroke-width, text-*) against the new engine.
-- **S6 — undo.** One handle-keyed entry per commit. Port every undo golden.
+- **S5 — editing primitives (DONE)** (move/resize/anchor/layer) — the same *behaviors* the old PE had, but
+  reading typed node values and replaying through one handle. Ported every old golden (moveBy, resizeTo,
+  editPathAnchor, layer-move, stroke-width, text-*) against the new engine in `src/partseditor/peengine/peedit.{h,cpp}`
+  (`PEEngine::PEEdit`). Key contracts pinned by `test_peengine` goldens (56 tests):
+  (1) **moveBy** per kind rewrites the node's OWN geometry attrs; a `<path>` composes `translate(delta)` onto
+  the node's OWN transform and NEVER touches `d` (an all-relative path "stayed locked" under the old d-edit
+  scheme) — verified by the DECODED local shape being unchanged and `localTransform().dx/dy` moving by delta.
+  (2) **resizeTo** is per-kind; a `<circle>` is NOT per-axis resizable but a resize sets `r` UNIFORMLY from the
+  LARGER axis (pinned with a taller-than-wide box so a width-only mutant fails); text/path/group are not box-
+  resizable. (3) **path node-edit**: `pathAnchors` flattens the decoded path via `QPainterPath::toSubpathPolygons`
+  (arcs/curics → segments); `editPathAnchor` replaces a flat-index vertex and re-encodes ABSOLUTE `M/L..Z` per
+  subpath (the normalized-intermediate rule; the old "keep relative convention" is overridden — absolute re-encode
+  bypasses every fold bug). (4) **moveToLayer** reparents into the layer group found from the ROOT (a layer group
+  is a SIBLING of the node's parent, so searching from the parent MISSES it — the first draft did exactly this);
+  it refuses an unknown layer (no mis-file on the root). (5) text content/size/family/colour + stroke-width write
+  the node's raw attrs (the loader already folded the cascade in at load).
+- **S6 — undo (DONE).** One handle-keyed entry per commit. Ported every undo golden.
 - **S7 — shell wiring.** `PEMainWindow`/`pemainwindow` drive the engine instead of the old renderer.
   View-menu grid/rulers/zoom/tabs. File ▸ Save (raw DOM, no flatten) + Save-as-new-part (moduleId
   ATTRIBUTE, de-collided sibling) + close prompt. Menu/actions, per-tab editor (each tab = one
@@ -244,7 +257,7 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
 
 ## 6. STATUS
 
-- **Phase:** **S0 (value layer) + S1 (parser/typed DOM/cascade) + S2 (render-state/paint-server/clip/mask/marker/use) DONE and green.**
+- **Phase:** **S0 (value layer) + S1 (parser/typed DOM/cascade) + S2 (render-state/paint-server/clip/mask/marker/use) + S3 (localPath) + S4 (scene/hit-test/selection) + S5 (editing primitives) + S6 (handle-keyed undo) DONE and green (67 tests).**
   - **S0** — `src/partseditor/peengine/` holds the typed value layer: `pepaint` (PEColor/PEPaint +
     color/paint/enum parsers), `pelength` (PELength+resolve, PENumberPercentage, parseNumber/NumberList/
     PointList), `petransform2d` (parseTransform). Pure QtCore, headless, golden-tested in
@@ -285,8 +298,50 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
   near-full arc (chord<rmax AND centre>1.5r from midpoint) → reject the spurious root. `textBounds` gives a
   `<text>` a font-metric box honouring text-anchor. Mutation-tested: rx/ry ignore, self-closing early-return,
   near-full guard removal, and implicit-repeat moveTo-every-pair each fail their golden.
-- **Next:** **S4 — scene / hit-test / selection.** Turn the typed tree into selectable units with local
-  geometry (`localPath`) hit-tested against a point, selection state, and the composed render state consumed
-  for actual painting. Do NOT wire into the app/editor until the engine is whole (S7).
+- **S4 (scene + hit-test + selection) DONE:** `src/partseditor/peengine/pescene.{h,cpp}` — `PEScene` OWNS the
+  typed tree (`std::unique_ptr<PEElement> m_root`) and turns it into SELECTABLE UNITS. `hitTest(QPointF)` walks
+  the tree in DOCUMENT ORDER collecting editable leaves, hit-tests each `sceneHitPath(node)` (the node's
+  `localPath()`/`localBounds()` mapped through `composedTransform(node)` — the SAME pre-multiply chain paint
+  uses), and returns the **smallest-area** leaf's **node handle** (a live `PEGraphicsElement*`), ties broken by
+  document order (later = on top). **No id lookup anywhere** — the handle IS the identity (rewrite 2.6/5.6), so a
+  run of identical primitives stays N distinct units. `select(node)`/`selected()`/`clearSelection()` hold the
+  handle. `isEditable` gates on `PEGeometryElement`/`PETextElement` (not a paint-server/`defs`/`symbol`/`marker`
+  /`clipPath`/`mask`/gradient/pattern/stop/filter container) and honours `pointer-events:none`/`display:none`/
+  `visibility:hidden|collapse`. `localHitPath` STROKES the fill geometry by `stroke-width` (SVG initial 1) so a
+  zero-area `<line>` is clickable along its length (the legacy "outline unclickable" bug) and unions the text
+  font-metric box. `collectEditable` treats a non-selectable container as a HARD BOUNDARY it does not descend
+  into (so a `<rect>` inside a `<clipPath>`/`<defs>` is never selectable) and only walks real groupers
+  (`g`/`svg`/`switch`/`a`). `test_peengine` is now **42 tests green** (7 S4 goldens). Mutation-tested, each
+  golden fails when its behaviour is removed: identity hit-shape (no composed chain) → nested-transform golden
+  fails; no-stroke-inflate → hairline golden fails; no visibility/pointer-events guards → hidden golden fails;
+  descend-into-defs → defs golden fails; tie-break-earliest (not smallest/on-top) → handle-stability golden fails.
+- **S4 meta-lessons:** (1) The scene is **headless pure logic** (no `QGraphicsScene`) like S0–S3; a `QGraphicsItem`
+  shell (S7) drives it. (2) Selection returns the **node handle**, never an id — proven by `scene_handleStable…`:
+  after a live edit, the selected handle object is unchanged and the on-top unit under a coincident box is the
+  *document-order-later* one (`b`), which an id-collision lookup would have wrongly collapsed to `a`. (3) A
+  hit shape that is fill-only can never be clicked on a hairline — **stroke the geometry** (`QPainterPathStroker`
+  at stroke-width, default 1), exactly as the legacy `hitShape()` did; the composed chain must be applied to the
+  STROKED local shape (a nested translate then positions the clickable region). (4) A `<clipPath>`/`<defs>`/
+  `<marker>` subtree is a **definition boundary**: collectEditable must STOP there, or its inner `<rect>` becomes
+  spuriously selectable (this is what the first `scene_defsAndMarkerNotSelectable` run caught as a real bug).
+- **S5 (editing primitives) DONE** — see §4 S5 (move/resize/anchor/layer/text/stroke). `test_peengine` grew to 56.
+- **S6 (handle-keyed undo) DONE (this session):** `src/partseditor/peengine/peundo.{h,cpp}` — `PEEngine::PEUndo`, a
+  headless `Entry{ Kind ∈ {Move,Resize,Anchor,Stroke,Property,TextContent}; PEGraphicsElement* node; … }` stack with
+  `push/undo/redo/clear/canUndo/canRedo/count/pos/dirty`. **The entry stores the live node HANDLE (the same pointer
+  `PEScene::hitTest` returns), never an id** — so the legacy `findById(e.id)` collapse onto the first match is
+  structurally impossible. `undo()`/`redo()` call `PEUndo::apply(e, forward)` which re-invokes the SAME `PEEdit`
+  primitive the forward commit used (`moveBy(node, ±delta)`, `resizeTo(node, currentBounds, from/to)`,
+  `editPathAnchor(node, seg, anchor)`, `setStrokeWidth(node, …)`, `setRawAttribute(name, value)`, `setTextContent`).
+  A `push` drops the redo tail (`m_stack.resize(m_pos)` then append). Create/Delete are NOT here — they need a
+  clone+reinsert and belong to **S8 authoring**. `test_peengine` is now **67 tests green** (11 S6 goldens).
+  Mutation-tested: the "ignores the forward flag" mutation on moveBy fails 5 goldens; the stroke-branch mutation fails
+  `undo_strokeRestoresWidth`. `undo_noIdCollisionIdenticalNodes` proves two identical rects stay two distinct units.
+- **S6 meta-lessons:** (1) Because a Move stores the delta and replays `moveBy(node, -delta)`, a `<path>`'s inverse
+  move subtracts the composed translate back to identity — the decoded local shape is UNCHANGED across the cycle
+  (the whole S5 path-move contract survives undo). (2) A resize/anchor undo re-derives the CURRENT bounds to scale
+  from — it must fit back to the recorded `from`, not replay the raw geometry string.
+- **Next:** **S7 — shell wiring**: `PEMainWindow` drives the headless engine (`PEScene` + `PEEdit` + `PEUndo`) instead
+  of the old self-paint renderer; a `QGraphicsItem` shell paints the tree; File ▸ Save (raw DOM, no flatten),
+  per-tab editor, menus/actions.
 - **On completion:** rewrite `docs/design/pe-selfpaint-renderer.md` to point here (it documents the
   stack this replaces); this doc becomes the reference for *all* future parts-editor work.

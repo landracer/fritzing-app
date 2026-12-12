@@ -36,5 +36,8 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "perenderstate.h"
 #include "pedocument.h"
 #include "pegeom.h"
+#include "pescene.h"
+#include "peedit.h"
+#include "peundo.h"
 
 #endif // PEENGINE_PEENGINE_H

@@ -75,6 +75,9 @@ HEADERS += \
     src/partseditor/peengine/pedocument.h \
     src/partseditor/peengine/perenderstate.h \
     src/partseditor/peengine/pegeom.h \
+    src/partseditor/peengine/pescene.h \
+    src/partseditor/peengine/peedit.h \
+    src/partseditor/peengine/peundo.h \
     src/partseditor/peengine/peengine.h
 
 
@@ -129,5 +132,8 @@ SOURCES += \
     src/partseditor/peengine/penode.cpp \
     src/partseditor/peengine/pedocument.cpp \
     src/partseditor/peengine/perenderstate.cpp \
-    src/partseditor/peengine/pegeom.cpp
+    src/partseditor/peengine/pegeom.cpp \
+    src/partseditor/peengine/pescene.cpp \
+    src/partseditor/peengine/peedit.cpp \
+    src/partseditor/peengine/peundo.cpp
     

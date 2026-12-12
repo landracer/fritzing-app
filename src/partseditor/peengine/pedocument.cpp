@@ -86,6 +86,7 @@ static std::unique_ptr<PEElement> makeTypedElement(const QDomElement & el, PEEle
     return std::make_unique<PEContainerElement>(parentEl, tag);   // g/svg/switch/a/defs/...
 }
 
+
 // Resolve `url(#id)` -> the id string (without '#'), or "" if not a url() form.
 static QString refTarget(const QString & v) {
     if (v.compare(QLatin1String("none"), Qt::CaseInsensitive) == 0) return QString();
@@ -197,6 +198,25 @@ static void expandUse(PEElement * root, const QHash<QString, PEElement*> & byId)
     }
 }
 
+// Bind each typed node to the raw QDomElement it was loaded from, walking the DOM and
+// the typed tree in the SAME document order so element k of one matches element k of the
+// other. Runs AFTER the tree is built (so no load-time write mirrors onto the DOM). From
+// here on, a PEEdit mutation calls setRawAttribute/setTextContent/setLocalTransform on a
+// node whose source is live, so the edit lands on the raw file (the single source of
+// truth) as well as the typed map. A typed node with no DOM counterpart (a <use> clone
+// child) keeps a null source and edits only its typed map until it is authored in.
+static void bindSources(PEElement * typed, const QDomElement & dom) {
+    typed->setSource(dom);
+    // Pair the typed element-children with the DOM element-children positionally. Both
+    // were produced in document order, so the kth element child of each is the same node.
+    std::vector<PEElement *> kids;
+    for (auto & c : typed->children())
+        if (auto * ce = dynamic_cast<PEElement *>(c.get())) kids.push_back(ce);
+    int i = 0;
+    for (QDomElement c = dom.firstChildElement(); !c.isNull(); c = c.nextSiblingElement(), ++i)
+        if (i < static_cast<int>(kids.size())) bindSources(kids[i], c);
+}
+
 std::unique_ptr<PEElement> PEDocument::load(const QDomDocument & doc) {
     const QDomElement root = doc.documentElement();
     IdNormalizer idNorm;
@@ -204,12 +224,22 @@ std::unique_ptr<PEElement> PEDocument::load(const QDomDocument & doc) {
     QHash<QString, PEElement*> byId;
     auto rootEl = std::make_unique<PEContainerElement>(nullptr, root.tagName());
     if (!root.attribute(QStringLiteral("id")).isEmpty()) rootEl->setId(root.attribute(QStringLiteral("id")));
+    // NOTE: source is bound AFTER the tree is built (see bindSources below), NOT passed
+    // through the constructors, so every load-time setRawAttribute/setId/setLocalTransform
+    // runs with a null source and fills ONLY the typed map. A source set during load would
+    // make those calls mirror back onto the DOM (rewriting e.g. `rotate(30 5 5)` as a
+    // canonical `matrix(...)`) -- exactly the lossy bake the rewrite forbids.
     byId.insert(rootEl->id(), rootEl.get());
     const QString tAttr = root.attribute(QStringLiteral("transform"));
     if (!tAttr.isEmpty()) { QTransform t; if (parseTransform(tAttr, &t)) rootEl->setLocalTransform(t); }
     for (QDomNode n = root.firstChild(); !n.isNull(); n = n.nextSibling())
         if (n.isElement())
             walkElement(n.toElement(), rootEl.get(), PELayoutState{}, idNorm, leaf, byId);
+    // Bind sources BEFORE resolveRefs/expandUse so the DOM<->tree positional pairing is
+    // still 1:1 (expandUse clones children into <use> nodes, which would break the count
+    // pairing). resolveRefs/expandUse only read raw attrs + add source-less clones, so
+    // they are unaffected by the (still-null) sources being bound in the other order.
+    bindSources(rootEl.get(), root);
     // resolve all url(#id) refs + expand <use> once the id map is complete.
     resolveRefs(rootEl.get(), byId);
     expandUse(rootEl.get(), byId);

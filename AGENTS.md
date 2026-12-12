@@ -13,37 +13,44 @@
 > prior "fix" regressed another tab. **Do not patch it further. Do not add new goldens to the old stack.**
 > The whole backbone is being replaced with a proper tree-walk + inherited-state engine (`src/partseditor/peengine/*`).
 > The plan, the architecture contract, and the landable slices are in **`docs/design/pe-engine-rewrite.md`**.
-> **STATUS: S0 + S1 + S2 + S3 DONE** — `src/partseditor/peengine/{pepaint,pelength,petransform2d}` (typed value
-> parsers) + **S1** (`{pelayoutstate,penode,pedocument}`: typed DOM + ONE-pass cascade + `style=`-as-CSS +
+> `petransform2d}` (typed value parsers) + **S1** (`{pelayoutstate,penode,pedocument}`: typed DOM + `style=`-as-CSS +
 > `normalizeIds`) + **S2** (`perenderstate`: the composed `PERenderState` transform chain + `PEPaintServer`;
 > `pedocument` now collects an id→node map and resolves `fill/stroke/clip/mask/marker url(#id)` → node
 > pointers once, and expands `<use href="#id">` into a deep clone of its target) + **S3** (`pegeom`:
-> `localPath()` per kind (rect rx/ry, circle, ellipse, line, polyline, polygon-closed, path) decoding the
-> raw geometry attrs into a `QPainterPath` in the element's LOCAL coords (transform NOT baked), reusing the
-> app's own `SVGPathLexer/Parser` grammar + a direct symStack fold that mirrors `SVGPathRunner::runPath`;
-> full command table with implicit-repeat M/L/H/V/C/S/Q/T + `arcToCubics` (self-closing→disc, near-full
-> guard); `textBounds` font-metric box) are landed, headless, golden-tested in `test_peengine` (35 tests;
-> cascade_styleOverridesAttribute + refTarget paint resolve + rx/ry + self-closing-disc + near-full-arc +
-> implicit-repeat all mutation-tested — load-bearing). The legacy self-paint stack is still frozen and wired
-> into the app; the engine is NOT yet wired into the editor. **Next: S4 (scene/hit-test/selection)** per the
-> rewrite doc. Do NOT patch the old stack further.
-> **S3 meta-lessons:** (1) The path decode does NOT use `SVGPathRunner` (a QObject whose `commandSignal`
-> needs moc + drags the `TextMetrics` closure) — it walks `parser.symStack()` directly and folds each
-> (command, folded-args) via `foldCommand`, mirroring `runPath`'s arity check (`args.count() % argCount==0`).
-> (2) The engine decoder lives on the typed `PEGeometryElement` (raw attrs via `geom()`), NOT `QDomElement`.
-> (3) A golden that only pinned `bbox.width` let a y-divergence slip through — pin the FULL box (both axes)
-> when a guard keeps a coordinate finite. (4) An early-return on a self-closing arc (start==end) is the
-> pac-man bug; the near-full guard (chord<rmax AND resolved centre >1.5r from midpoint) is a SEPARATE branch
-> — test each with a path that ACTUALLY reaches that branch (a two-half-arc path never hits the self-closing
-> branch). (5) `emit` is a Qt keyword macro; a lambda named `emit` fails to compile (renamed `flush`).
-> **S2 meta-lessons:** (1) The id→node map is built DURING the tree walk, then a SECOND pass (`resolveRefs`)
-> resolves every `url(#id)` to a node pointer — so selection/undo never re-look-up by id (rewrite 2.6).
-> (2) `<use>` is expanded by **deep-cloning the target's subtree into the use** (one level, not re-walked),
-> so a `use` whose target contains the same use does NOT blow up — proven by `use_cycleGuardSkipsSelf`
-> (bounded node count). (3) `PERenderState::current() = parent.current() * local` (pre-multiply, same rule
-> as S0 transform_composesInOrder). (4) The self-use cycle guard (`targetEl == useEl → skip`) is a
-> correctness no-op guard, NOT an infinite-recursion guard — the clone is a snapshot; be honest in the
-> comment about what each guard actually guarantees.
+> `localPath(PEGeometryElement, QPainterPath&)` per kind — rect/circle/ellipse/line/polyline/polygon/path — reusing the
+> app's own `SVGPathLexer/Parser` grammar + a direct symStack fold that mirrors `SVGPathRunner::runPath`) +
+> **S4** (`pescene`: `PEScene` OWNS the typed tree and turns it into SELECTABLE UNITS — `hitTest(QPointF)` walks
+> the tree in document order collecting editable leaves, hit-tests each `sceneHitPath(node)` (localPath/localBounds
+> mapped through `composedTransform(node)`, the SAME pre-multiply chain paint uses), returns the smallest-area leaf's
+> **node handle** (a live `PEGraphicsElement*`, NO id lookup), ties broken by document order (later=on top);
+> `select/selected/clearSelection` hold the handle; `isEditable` respects pointer-events:none/display:none/
+> visibility:hidden and refuses paint-server/defs/symbol/marker/clipPath/mask/gradient/pattern/stop/filter as HARD
+> boundaries it never descends into; `localHitPath` strokes the fill geometry by stroke-width (default 1) so
+> hairlines are clickable and unions the text box) + **S5** (`peedit`: `PEEdit` editing primitives on the typed
+> nodes — `moveBy` per-kind rewrites the node's OWN geometry attrs; a `<path>` composes `translate(delta)` onto the
+> node's OWN transform and NEVER touches `d`; `resizeTo` per-kind with a UNIFORM-r circle (larger axis) and non-
+> resizable text/path/group; `pathAnchors` flattens via `QPainterPath::toSubpathPolygons` and `editPathAnchor`
+> re-encodes ABSOLUTE `M/L..Z` per subpath; `moveToLayer` reparents into a layer group found from the ROOT) +
+> **S6 (this session, DONE)** (`peundo`: `PEEngine::PEUndo` — one handle-keyed `Entry` per commit (Kind ∈
+> {Move, Resize, Anchor, Stroke, Property, TextContent}) + `push`/`undo`/`redo`/`clear`/`canUndo`/`canRedo`/`count`/
+> `pos`/`dirty`; **undo() and redo() re-invoke the SAME `PEEdit` primitive on the stored live handle**, so the legacy
+> `findById(e.id)` id-collision trap is STRUCTURALLY impossible — the entry stores the pointer, not an id. Create/
+> Delete are NOT in S6 — they are S8 authoring; S6 covers every edit an EXISTING node supports.)
+> are landed, headless, golden-tested in `test_peengine` (67 tests; +11 S6 goldens: `undo_moveReverseDeltaRoundTrip`
+> + `undo_movePathRoundTripThroughTransform` + `undo_resizeRestoresBox` + `undo_anchorRestoresSegment` +
+> `undo_strokeRestoresWidth` + `undo_propertyAndTextContentRoundTrip` + `undo_redoAfterUndoAppliesForward` +
+> `undo_pushDropsRedoTail` + `undo_multipleEntriesInOrder` + `undo_clearEmptiesAndClearsDirty` +
+> `undo_noIdCollisionIdenticalNodes`, all mutation-tested — the S6 mutation class "move/resize/anchor/stroke/property
+> ignores the forward flag" fails its own golden, and a single move-undo mutation fails 5 of the 11). The legacy
+> self-paint stack is still frozen and wired into the app; the engine is NOT yet wired into the editor. **Next: S7
+> (shell wiring: PEMainWindow drives the engine, not the old renderer). Do NOT patch the old stack further.**
+> **S6 meta-lessons:** (1) **The id-collision trap is STRUCTURALLY gone** — the entry stores a `PEGraphicsElement*`,
+> never a string id, so `undo_noIdCollisionIdenticalNodes` passes for the right reason. (2) **Move/Resize/Anchor/
+> Stroke/Property/TextContent are "existing-node" kinds** — they are idempotent across cycles because they rewrite
+> raw attrs / compose a transform, so no clone/re-insert dance (the legacy's fragile QDomElement + parent + slot
+> storage) is needed. Create/Delete are S8. (3) **The S5 `moveBy(node, delta)` already composes a translate onto the
+> path's own local transform** — undo does the same call with `-delta`, so the localPath is UNCHANGED across the
+> round trip (verified by `undo_movePathRoundTripThroughTransform`).
 > The self-paint / sole-renderer / integration-plan docs below are **historical** — they describe the
 > architecture being replaced. Everything in §1b below is **frozen legacy context** (it documents the
 > old stack's traps; it is still the most current record of *why* the old stack is broken, which is

@@ -40,6 +40,13 @@ namespace PEEngine {
 // local transform as identity rather than silently mis-transforming).
 bool parseTransform(const QString & text, QTransform * out);
 
+// Serialize a matrix back to the canonical SVG `matrix(a,b,c,d,e,f)` form so a typed
+// transform write (e.g. a <path> move composing a translate) lands on the raw DOM
+// element in a form parseTransform reads back exactly. An identity matrix returns an
+// empty string (the caller drops the attribute rather than writing `matrix(1,0,0,1,0,0)`).
+QString transformToString(const QTransform & t);
+
 } // namespace PEEngine
+
 
 #endif // PEENGINE_PETRANSFORM2D_H
