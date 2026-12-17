@@ -110,6 +110,24 @@ It drives the real `PEMainWindow` tab widget through the real event loop and log
 `sync` / `repaint` / `items` / `zoom`, plus `GAP <n>ms gui-thread starved` from a 10 ms heartbeat, and
 `MODAL <class> auto-dismissed: <text>` for stray dialogs.
 
+**Highlight probe (`PE_BENCH_HIGHLIGHT=1 PE_BENCH_SHOTS=<dir>`):** the same bench plus, on every view tab,
+an **OFF/ON pair** of `QWidget::grab()` shots taken around `highlightConnector(<first connector of that
+view>)`. Diff the pair — the changed pixels can only be the ring. This is how the S10c "no highlight on the
+PCB tab" fix was verified on the user's own part (`sparkfun-connectors-rj45-8-pth-fix2.fzp`):
+
+| tab | A/B changed pixels, before the fix | after the fix |
+|---|---|---|
+| Breadboard | 674 (140 amber) | 674 (140) |
+| Schematic | 1421 (325) | 1421 (325) |
+| **PCB** | **0 — nothing was drawn** | **1100 (352 amber)** |
+| Icon | 0 | 0 (correct: this view carries no connectors) |
+
+**Diff the pair; never count amber in a single shot.** PCB copper is recoloured to `#fdde68` / `#f9a435`
+and authored `#f7bd13`, all within a few channel units of the ring's `#ffc400`, so a colour match on a pcb
+tab is a coin toss. The A/B diff cancels artwork, chrome and fit-zoom, so anything left is the ring
+(AGENTS §5: "an A/B diff is strictly better"). Same run, no `GAP` lines, repaints 0–44 ms — the ring is a
+couple of `QGraphicsRectItem`s with a cosmetic pen and no font, so it cannot cost anything (R1/R3).
+
 **Baseline to compare against** (Qt 6.12, this box, 2026-12-15, after the engine rewiring):
 
 | tab | repaint | zoom |

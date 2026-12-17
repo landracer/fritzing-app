@@ -181,6 +181,9 @@ private slots:
 	void highlight_ringsLinkedGraphicWithTerminalModeOff();
 	void highlight_survivesRebuildAndIgnoresMissingPin();
 	void linkerDock_defaultsToShowAndRemembersAHide();
+	void link_graphicIdsForViewHonoursDeclaredNames();
+	void highlight_ringsTheLinkedGraphicInEveryView();
+	void place_createsTheGraphicTheFzpDeclares();
 	void textEdit_contentSizeFaceRoundTripAndUndo();
 	void textEdit_noOpDoesNotPushUndo();
 	void uniquePartFile_decollides();
@@ -3248,4 +3251,156 @@ void TestPESvgEditor::linkerDock_defaultsToShowAndRemembersAHide()
 	}
 	QSettings().sync();
 }
+
+// The per-view graphic ids the shell feeds an editor (PEMainWindow::updateConnectorGraphicIds), built
+// here the same way, so a test that needs them cannot accidentally test the guessing path instead.
+static QMap<QString, QStringList> declaredIdsFor(const QDomElement & fzpRoot, const QString & view)
+{
+	QMap<QString, QStringList> ids;
+	const QStringList cids = PELink::connectorIdsForView(fzpRoot, view);
+	for (const QString & cid : cids) ids.insert(cid, PELink::graphicIdsForView(fzpRoot, cid, view));
+	return ids;
+}
+
+// Load a view exactly the way PEMainWindow::loadViewDocument does: seed the view's declared layers BEFORE
+// setDocument, then the connector ids, then the per-view graphic ids the fzp declares.
+static void loadViewTheAppsWay(PESvgEditor & ed, const QDomElement & fzpRoot,
+                               const QDomDocument & doc, const QString & view)
+{
+	QStringList layers;
+	const QSet<QString> declared = PELink::declaredLayersByView(fzpRoot).value(view);
+	for (const QString & l : declared) layers << l;
+	ed.setDefaultVisibleLayers(layers);
+	ed.setDocument(doc, view);
+	ed.setConnectors(PELink::connectorIdsForView(fzpRoot, view));
+	ed.setConnectorGraphicIds(declaredIdsFor(fzpRoot, view));
+}
+
+void TestPESvgEditor::link_graphicIdsForViewHonoursDeclaredNames()
+{
+	// Fritzing has NO convention for a connector graphic's name. Breadboard and schematic overwhelmingly
+	// use connectorNpin, while measured over the 1456 shipped core pcb svgs 943 use connectorNpad and only
+	// 253 connectorNpin. A pcb connector also carries TWO <p> (copper0 + copper1) for the ONE view,
+	// sharing one svgId. So the name is read from the declaration and never derived from the connector id:
+	// deriving "...pin" is exactly what made the highlight ring the schematic and ring nothing on PCB.
+	QDomDocument fzp;
+	QVERIFY(fzp.setContent(QStringLiteral(
+		"<module moduleId='NamingModuleID'>"
+		"<connectors><connector id='connector0'><views>"
+		"<p layer='breadboard' svgId='connector0pin'/>"
+		"<p layer='schematic' svgId='connector0pin' terminalId='connector0terminal'/>"
+		"<p layer='copper0' svgId='connector0pad'/>"
+		"<p layer='copper1' svgId='connector0pad'/>"
+		"</views></connector></connectors>"
+		"<views>"
+		"<breadboardView><layers><layer layerId='breadboard'/></layers></breadboardView>"
+		"<schematicView><layers><layer layerId='schematic'/></layers></schematicView>"
+		"<pcbView><layers><layer layerId='copper0'/><layer layerId='copper1'/>"
+		"<layer layerId='silkscreen'/></layers></pcbView>"
+		"</views></module>")));
+
+	const QDomElement root = fzp.documentElement();
+	QStringList pin;
+	pin << QStringLiteral("connector0pin");
+	QCOMPARE(PELink::graphicIdsForView(root, QStringLiteral("connector0"), QStringLiteral("breadboardView")), pin);
+	QCOMPARE(PELink::graphicIdsForView(root, QStringLiteral("connector0"), QStringLiteral("schematicView")), pin);
+	// Both copper declarations collapse onto the one graphic, deduped -- and it is not the pin spelling.
+	QStringList pad;
+	pad << QStringLiteral("connector0pad");
+	QCOMPARE(PELink::graphicIdsForView(root, QStringLiteral("connector0"), QStringLiteral("pcbView")), pad);
+	// A connector this view does not carry resolves to NOTHING, so a caller refuses rather than guessing
+	// a position for a graphic that does not exist here.
+	QCOMPARE(PELink::graphicIdsForView(root, QStringLiteral("connector9"), QStringLiteral("pcbView")),
+	         QStringList());
+
+	// And on the shipped part the report was made against: its copper resolves to its declared name.
+	const QDomDocument real =
+		parseFileToDom(QStringLiteral(SRC_ROOT "/parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp"));
+	QVERIFY2(!real.isNull(), "could not parse the shipped RJ45 fzp");
+	const QStringList realPcb =
+		PELink::graphicIdsForView(real.documentElement(), QStringLiteral("connector0"),
+		                          QStringLiteral("pcbView"));
+	QVERIFY2(!realPcb.isEmpty(), "the shipped RJ45 declares no copper graphic for connector0");
+	QVERIFY2(!realPcb.contains(QStringLiteral("connector0pin")),
+	         "the shipped RJ45 copper resolved to the pin convention instead of its declared name");
+}
+
+void TestPESvgEditor::highlight_ringsTheLinkedGraphicInEveryView()
+{
+	// The report: "I see the highlight working on the schematic tab. I still dont see it highlighting on
+	// the PCB tab." Both naming families of the shipped library are exercised on purpose -- the resistor
+	// names its copper connector0pin, the RJ45 names it connector0pad, and the second spelling is what two
+	// thirds of the pcb library uses. A highlight that understands only one of them works on one tab of one
+	// part, which is exactly how this one shipped.
+	struct Fixture { const char * fzpPath; const char * naming; };
+	const Fixture fixtures[] = {
+		{ SRC_ROOT "/parts/core/resistor.fzp", "pin-named copper" },
+		{ SRC_ROOT "/parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp", "pad-named copper" }
+	};
+
+	for (const Fixture & f : fixtures) {
+		const QString fzpPath = QString::fromLatin1(f.fzpPath);
+		const QString naming = QString::fromLatin1(f.naming);
+		const QDomDocument fzp = parseFileToDom(fzpPath);
+		QVERIFY2(!fzp.isNull(), qPrintable(QStringLiteral("could not parse %1").arg(fzpPath)));
+		const QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+		for (auto it = docs.constBegin(); it != docs.constEnd(); ++it) {
+			PESvgEditor ed;
+			loadViewTheAppsWay(ed, fzp.documentElement(), it.value(), it.key());
+
+			const QStringList declared =
+				PELink::graphicIdsForView(fzp.documentElement(), QStringLiteral("connector0"), it.key());
+			QVERIFY2(!declared.isEmpty(),
+			         qPrintable(naming + QStringLiteral(" / %1: connector0 declares no graphic here")
+					                    .arg(it.key())));
+
+			const QRectF box = boxOf(ed, declared.value(0));
+			QVERIFY2(box.width() > 0 || box.height() > 0,
+			         qPrintable(naming + QStringLiteral(" / %1: the declared graphic '%2' has no geometry")
+					                    .arg(it.key(), declared.value(0))));
+
+			ed.setHighlightedConnector(QStringLiteral("connector0"));
+			QVERIFY2(ringEncloses(ed.scene(), box),
+			         qPrintable(naming + QStringLiteral(" / %1: highlighting connector0 drew no ring around '%2'")
+					                    .arg(it.key(), declared.value(0))));
+		}
+	}
+}
+
+void TestPESvgEditor::place_createsTheGraphicTheFzpDeclares()
+{
+	// The same wrong assumption sat in the AUTHORING path: place mode wrote connectorNpin unconditionally,
+	// so on a part whose copper is declared connectorNpad the user's click drew a graphic that no
+	// declaration points at, and the panel went right on saying "pin missing". Authoring honours the
+	// declared name, so one click actually realizes the link the fzp asks for.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY2(!fzp.isNull(), "could not parse the shipped RJ45 fzp");
+
+	const QStringList declared =
+		PELink::graphicIdsForView(fzp.documentElement(), QStringLiteral("connector0"),
+		                          QStringLiteral("pcbView"));
+	QVERIFY2(!declared.isEmpty(), "this test needs a part that declares a copper graphic");
+	const QString declaredId = declared.value(0);
+
+	const QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("pcbView"));
+	QDomElement pad;
+	if (!PELink::findGraphic(doc, declaredId, &pad))
+		QFAIL("expected the declared copper graphic in the shipped pcb svg to strip for this test");
+	pad.parentNode().removeChild(pad);
+
+	PESvgEditor ed;
+	loadViewTheAppsWay(ed, fzp.documentElement(), doc, QStringLiteral("pcbView"));
+
+	QVERIFY2(ed.placeConnectorAt(QStringLiteral("connector0"), QString(), QPointF(40, 43)),
+	         "placing on the pcb view wrote nothing");
+	QDomElement created, stray;
+	QVERIFY2(PELink::findGraphic(ed.document(), declaredId, &created),
+	         qPrintable(QStringLiteral("place mode did not create the graphic the fzp declares (%1)")
+	                    .arg(declaredId)));
+	QVERIFY2(!PELink::findGraphic(ed.document(), QStringLiteral("connector0pin"), &stray),
+	         "place mode fell back to the 'pin' convention, leaving the declared link unrealized");
+}
+
 

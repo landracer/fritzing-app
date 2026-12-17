@@ -1192,7 +1192,7 @@ bool PESvgEditor::createPinFor(const QString & cid, QPointF scenePoint, qreal ra
 	const QDomElement group = terminalLayerGroup();
 	if (group.isNull() || cid.isEmpty()) return false;
 	if (!PELink::ensurePin(m_model.documentMut(), group.attribute(QStringLiteral("id")),
-								cid + QStringLiteral("pin"), scenePoint, radius))
+								authoredGraphicIdFor(cid), scenePoint, radius))
 		return false;
 	m_dirty = true;                      // the raw svg is the source of truth, and this just wrote to it
 	emit dirtyChanged(true);
@@ -1226,7 +1226,10 @@ bool PESvgEditor::placeConnectorAt(const QString & cid, const QString & terminal
     if (group.isNull()) return false;          // never author outside a layer group
     QDomDocument & doc = m_model.documentMut();
     const QString layerId = group.attribute(QStringLiteral("id"));
-    if (!PELink::ensurePin(doc, layerId, cid + QStringLiteral("pin"), scenePoint, PELink::pinRadius(doc)))
+    // Named for what the fzp declares for THIS view, not for the "pin" convention: on a part whose copper
+    // graphic is connector0pad, creating connector0pin would leave the declared link just as unrealized
+    // as before the click.
+    if (!PELink::ensurePin(doc, layerId, authoredGraphicIdFor(cid), scenePoint, PELink::pinRadius(doc)))
         return false;
 
     bool anchored = false;
@@ -1289,13 +1292,14 @@ bool PESvgEditor::terminalHandlePos(const QString & cid, QPointF * pos) const
 	const QString termId = PETerminal::terminalIdForConnector(cid);
 	QPointF p;
 	if (PETerminal::terminalCenter(m_model.document(), termId, &p)) { if (pos) *pos = p; return true; }
-	// No terminal yet: seed at the centre of its svg pad (the id the FZP references as connectorNpin).
-	const QString padId = cid + QStringLiteral("pin");
-	if (const auto * node = m_model.findByRawId(padId)) {
-		const QRectF b = PEScene::sceneHitPath(node).boundingRect();
-		if (b.isValid() && (b.width() > 0 || b.height() > 0)) { if (pos) *pos = QPointF(b.center().x(), b.center().y()); return true; }
-	}
-	return false;
+	// No terminal yet: seed at the centre of the graphic this connector is linked to in this view, using
+	// the SAME resolution the highlight ring uses -- so the handle and the ring can never disagree about
+	// which graphic represents the connector, and both follow the fzp's declared name (on copper that is
+	// usually connectorNpad, not connectorNpin, which is why the handles used to land nowhere on PCB).
+	QRectF box;
+	if (!connectorGraphicBox(cid, &box)) return false;
+	if (pos) *pos = box.center();
+	return true;
 }
 QString PESvgEditor::hitTerminalHandle(const QPointF & scenePoint) const
 {
@@ -1352,14 +1356,44 @@ void PESvgEditor::drawTerminalHandles()
 }
 
 
+void PESvgEditor::setConnectorGraphicIds(const QMap<QString, QStringList> & idsByConnector)
+{
+	m_connectorGraphicIds = idsByConnector;
+	// The ring may be up already (the shell feeds these on load, after authoring, and on every dashboard
+	// refresh), so re-draw it now: feeding the ids is exactly what can make a previously unresolvable
+	// connector resolvable, and the user must not have to click the row twice to see it.
+	drawConnectorHighlight();
+}
+
+QStringList PESvgEditor::connectorGraphicCandidates(const QString & cid) const
+{
+	// Declared first: the fzp is the source of truth for which graphic carries this connector in this
+	// view, and the name varies (connectorNpad on most shipped copper, connectorNpin elsewhere). The
+	// conventions are only fallbacks for a part that declares nothing -- a from-scratch connector whose
+	// <p> the shell has stamped but whose svg art has never been drawn.
+	QStringList candidates = m_connectorGraphicIds.value(cid);
+	candidates << cid + QStringLiteral("pin");
+	const QString term = PETerminal::terminalIdForConnector(cid);
+	if (!term.isEmpty()) candidates << term;
+	candidates.removeDuplicates();
+	return candidates;
+}
+
+QString PESvgEditor::authoredGraphicIdFor(const QString & cid) const
+{
+	const QString declared = m_connectorGraphicIds.value(cid).value(0);
+	// Author under the name the fzp already declares, or realizing the link would create a graphic the
+	// declaration does not point at: the cell would still read PinMissing after the user's click.
+	return declared.isEmpty() ? cid + QStringLiteral("pin") : declared;
+}
+
 // The scene box of the graphic a connector is actually LINKED to in this view. This is what the highlight
 // ring wraps: the user asked to see "the shape it's linked to", so the ring must land on the art the fzp
 // names (<p svgId="connectorNpin"/>), not on a marker the editor invented.
 bool PESvgEditor::connectorGraphicBox(const QString & cid, QRectF * box) const
 {
 	if (cid.isEmpty() || box == nullptr) return false;
-	const QStringList candidates = { cid + QStringLiteral("pin"),
-		                             PETerminal::terminalIdForConnector(cid) };
+	const QStringList candidates = connectorGraphicCandidates(cid);
 	for (const QString & id : candidates) {
 		const auto * node = m_model.findByRawId(id);
 		if (node == nullptr) continue;

@@ -307,6 +307,54 @@
 > that acts on the canvas in front of them, and the cost of finding it is paid on every part, finished or
 > not. Default-on + remember an explicit hide is the cheaper bargain for any tool panel.
 
+> **S10c meta-lessons (the PCB half of the highlight: a connector graphic's NAME is not a convention):**
+> the user came back with *"I see the highlight working on the schematic tab. I still dont see it
+> highlighting on the PCB tab."* One assumption caused it — `cid + "pin"`. `PESvgEditor::connectorGraphicBox()`
+> resolved the ring target as `connectorNpin` / `connectorNterminal` and never consulted the fzp, and
+> **measured over the 1456 shipped core pcb svgs, 943 author `connector0pad` while only 253 author
+> `connector0pin`.** So the ring landed on about a third of the pcb library and on nothing for the rest,
+> while breadboard and schematic (which really do use `pin`) looked fine — the view asymmetry *was* the
+> tell. The same assumption sat in **three** places: the highlight box; the place-mode authoring
+> (`ensurePin(..., cid + "pin", ...)`, which drew a graphic no declaration points at, so the panel kept
+> saying "pin missing" *after* the user's click); and the terminal-handle seed. Fix: pure
+> `PELink::graphicIdsForView(fzpRoot, connectorId, view)` (reuses `pForView`'s view scoping — refactored to
+> `psForView` returning terminals-then-others, which preserves `pForView`'s exact old ordering — and dedupes
+> the copper0/copper1 pair that share one svgId), fed into each editor by
+> `PEMainWindow::updateConnectorGraphicIds()` on every load and every dashboard refresh. The editor stays
+> fzp-agnostic (it owns one view's svg); the shell translates the declaration; `connectorGraphicCandidates()`
+> and `authoredGraphicIdFor()` are the only two consumers, so highlight, handles and authoring cannot drift.
+> `pin` survives only as the fallback for a from-scratch connector with no declaration yet.
+> (1) **"Works on one view, not another" is a DATA assumption, not a rendering bug.** Same code, same
+> chrome, different library naming. Measure the library first
+> (`grep -rlE "id=['\"]connector0pad" parts/svg/core/pcb | wc -l`) — it answered in one command what would
+> otherwise have been another round of paint-path spelunking.
+> (2) **I reproduced against the wrong part AGAIN — the third time this file has written that lesson down.**
+> My first headless probe used the shipped resistor and reported "the ring exists in all three views, so this
+> must be live-app-only" — true of the fixture, false of the user's part. The app's own debug log
+> (`~/.local/share/Fritzing/Fritzing/debug.txt`, lines `PE loadViewDocument: … resolving '<svg>'`) names the
+> exact fzp and per-view svgs of the last real session; read it before hand-building anything. The reported
+> part was `sparkfun-connectors-rj45-8-pth-fix2.fzp` ("RJ45 Jack"), whose copper is `connector0pad`.
+> (3) **`strings` has TWO encodings and a zero from one proves nothing.** I "proved" the app binary predated
+> the linker with `strings -el build/Fritzing | grep -c 'Connector linker'` → 0. Plain `strings` finds every
+> one of those literals: `tr("…")` is stored as UTF-8 char data, only `QStringLiteral` is UTF-16 (the
+> inverse of the note elsewhere in this file). Check both; the honest staleness signal was mtime vs HEAD
+> (binary 00:56, commit 01:21 — older than HEAD, but it did contain the feature).
+> (4) **Restore mutations with absolute paths and verify AFTER the restore.** My mutation script `cd`'d into
+> the build dir mid-run, so its `cp backup src/partseditor/…` restore resolved against the wrong directory,
+> failed with "No such file or directory", and left the tree MUTATED — the exact `cd`-leak trap this file
+> already documents. `grep -c MUTANT` after the restore (and `git status`) is now part of the loop, not an
+> afterthought.
+> (5) **Three mutants, each killed by exactly its own test:** ignore the declared map in the highlight →
+> `highlight_ringsTheLinkedGraphicInEveryView` fails as `pad-named copper / pcbView: highlighting connector0
+> drew no ring around 'connector0pad'` (the user's sentence, machine-checked); ignore it in
+> `placeConnectorAt` → only `place_createsTheGraphicTheFzpDeclares`; make the resolver return empty → all
+> three. The golden drives **both** naming families (resistor = pin, RJ45 = pad) across all three linkable
+> views through the app's real load shape (`loadViewTheAppsWay`: declared layers → doc → connector ids →
+> declared graphic ids). **Now 82 tests in `test_pesvgeditor`.**
+> (6) **General rule to apply before writing any connector-graphic code:** never derive a graphic id from a
+> connector id by concatenation. Read `<p svgId>` through `PELink::graphicIdsForView`. The fzp is the source
+> of truth, and the library proves the name varies by view as often as not.
+
 
 
 

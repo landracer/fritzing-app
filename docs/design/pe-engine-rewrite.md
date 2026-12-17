@@ -649,14 +649,16 @@ fixes:
 * `PESvgEditor::drawConnectorHighlight()` is now its own function, called from `drawTerminalHandles()`
   **before** that early return. Terminal Mode is a question about draggable handles; it was never a question
   about whether a selection is visible.
-* It rings **the graphic the connector is linked to** — `connectorNpin` first (the id the fzp's
-  `<p svgId="…"/>` names for this view), else the `connectorNterminal` locator rect — resolved through
+* It rings **the graphic the connector is linked to** — the id the fzp's `<p svgId="…"/>` declares for this
+  view, else the `connectorNterminal` locator rect — resolved through
   `PEScene::sceneHitPath(node).boundingRect()` so a pad inside a transformed group rings where it is drawn,
   not where its raw attributes say. Ring = cosmetic amber pen (one device px at any zoom) + a faint wash,
   because a plated through-hole is authored `fill:none` with a thick stroke, and at fit-zoom a bare hairline
   ring is two pixels of amber lost in copper. The box test is `width() > 0 || height() > 0`, never
   `QRectF::isValid()` (that is false for any axis-aligned connector line — the same trap that once blanked
   every horizontal line out of selection).
+  *(As first written, "the id the fzp declares" was aspirational: the code derived `connectorNpin` by
+  concatenation and so missed two thirds of the pcb library — §6f.)*
 * **No ring when the view has no graphic for that connector.** That state is `PELink::PinMissing`; drawing a
   ring at a guessed position would be a lie, and the row already offers "Place pin here".
 
@@ -676,6 +678,81 @@ linked pad **and** an A/B pixel diff), `highlight_survivesRebuildAndIgnoresMissi
 ring; a missing pin gets none), `linkerDock_defaultsToShowAndRemembersAHide` (pins and restores the key).
 Mutants: drop the highlight call → geometry assert; create the ring but `setVisible(false)` → **passed** the
 geometry check (Qt lists invisible items) and died only on the pixel diff, which is why both halves stay;
+**Tests: 3 new goldens (79 total, all mutation-tested).**
+`highlight_ringsLinkedGraphicWithTerminalModeOff` (drives the default state; asserts a ring enclosing the
+linked pad **and** an A/B pixel diff), `highlight_survivesRebuildAndIgnoresMissingPin` (rebuild keeps the
+ring; a missing pin gets none), `linkerDock_defaultsToShowAndRemembersAHide` (pins and restores the key).
+Mutants: drop the highlight call → geometry assert; create the ring but `setVisible(false)` → **passed** the
+geometry check (Qt lists invisible items) and died only on the pixel diff, which is why both halves stay;
 revert the selection guard → the rebuild golden; flip the dock default → the preference golden.
+
+### 6f. A connector graphic's name is not a convention (2026-12-17, S10c)
+
+**"I see the highlight working on the schematic tab. I still dont see it highlighting on the PCB tab."**
+
+Not a paint bug, not a z-order bug, not a zoom bug: a **naming assumption**. The highlight resolved its
+target by concatenation — `cid + "pin"`, else `cid + "terminal"` — and never asked the fzp which graphic the
+connector actually is in this view.
+
+```
+$ grep -rlE "id=['\"]connector0pad" parts/svg/core/pcb | wc -l   →  943
+$ grep -rlE "id=['\"]connector0pin" parts/svg/core/pcb | wc -l   →  253   (of 1456 files)
+```
+
+So on copper the declaration is usually `connector0pad`, and the code looked for a graphic that does not
+exist → no ring. Breadboard and schematic really do use `…pin`, which is why those tabs worked and why this
+read as "PCB is broken" rather than "the resolver is broken". The part in the user's session (from
+`~/.local/share/Fritzing/Fritzing/debug.txt`) was `sparkfun-connectors-rj45-8-pth-fix2.fzp`:
+
+```xml
+<p layer="breadboard" svgId="connector0pin"/>
+<p layer="schematic"  svgId="connector0pin" terminalId="connector0terminal"/>
+<p layer="copper0"    svgId="connector0pad"/>
+<p layer="copper1"    svgId="connector0pad"/>
+```
+
+Note the two copper `<p>` sharing ONE svgId for ONE view — per-view resolution has to dedupe, not pick one.
+
+**The contract.** A connector's graphic id is *read*, never derived:
+
+* `PELink::graphicIdsForView(fzpRoot, connectorId, viewXmlName)` — the declared `<p svgId>` values for that
+  view, best candidate first (a `<p>` carrying a `terminalId` leads, matching the existing `pForView`
+  scoping), deduped. Empty when the connector is not in that view, so a caller refuses instead of guessing.
+  Built on `psForView()`, which is `pForView()`'s filter extracted to return the whole ordered set; the
+  single-element `pForView()` keeps its exact previous ordering (terminals before others), so nothing that
+  already worked changed.
+* `PEMainWindow::updateConnectorGraphicIds()` is the only place the fzp is translated into per-view ids, and
+  it feeds every view editor — on each `loadViewDocument` and on each dashboard refresh (an fzp-side edit
+  such as `connectorCountChanged` stamps new `<p svgId>` values, so the map must follow the fzp).
+* `PESvgEditor` stays fzp-agnostic: it receives `setConnectorGraphicIds(cid → svgIds)`. Two private consumers
+  only — `connectorGraphicCandidates()` (read: highlight ring, terminal-handle seeding) and
+  `authoredGraphicIdFor()` (write: `ensurePin`) — so the ring, the handles and the authoring cannot disagree
+  about which graphic represents a connector.
+* `cid + "pin"` survives **only** as the last fallback for a from-scratch connector whose `<p>` the shell
+  stamped and whose art has never been drawn. It is never the first choice.
+
+**Three symptoms, one assumption.** The same concatenation sat in `connectorGraphicBox()` (no ring on PCB),
+in `placeConnectorAt()` / `createPinFor()` (place mode drew `connector0pin` on a part declaring
+`connector0pad`, so the panel went on reporting *pin missing* after the user had clicked — authoring that
+looked like it worked and fixed nothing), and in `terminalHandlePos()` (Terminal-Mode handles had no seed
+position on such a pcb). Grep for the assumption, not the symptom.
+
+**Tests: 3 new goldens (82 total, all mutation-tested).**
+
+* `link_graphicIdsForViewHonoursDeclaredNames` — pure: a fixture fzp with pin/pin/pad/pad declarations
+  resolves breadboard→`connector0pin`, schematic→`connector0pin`, pcb→`connector0pad` (the two copper
+  declarations collapsing to one entry), and an undeclared connector to empty; plus the shipped RJ45's copper
+  must not resolve to the `pin` spelling.
+* `highlight_ringsTheLinkedGraphicInEveryView` — the user's sentence as a machine check. Runs **both naming
+  families** (resistor = pin-named copper, RJ45 = pad-named copper) across all three linkable views through
+  the app's real load shape (`loadViewTheAppsWay`: declared layers → `setDocument` → connector ids → declared
+  graphic ids), asserting for each a ring that encloses the *declared* graphic's own box.
+* `place_createsTheGraphicTheFzpDeclares` — strip the declared pad from the shipped RJ45 pcb, place at a
+  point, and require the created element to carry the DECLARED id and not a stray `connector0pin`.
+
+Mutants, each killed by its own test: ignore the declared map in the highlight → `pad-named copper / pcbView:
+highlighting connector0 drew no ring around 'connector0pad'`; ignore it in `placeConnectorAt` → only the
+place golden; make `graphicIdsForView` return empty → all three. Restored after each, verified by grepping for
+the mutant marker **after** the restore (see AGENTS S10c on a `cd` leak that silently defeated a restore).
 
 

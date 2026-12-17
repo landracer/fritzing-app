@@ -101,6 +101,21 @@ QMap<QString, QSet<QString> > declaredLayersByView(const QDomElement & fzpRoot);
 // Connector ids participating in a view (any <p> whose layer that view declares), fzp order.
 QStringList connectorIdsForView(const QDomElement & fzpRoot, const QString & viewXmlName);
 
+// The graphic id(s) a connector is DECLARED under in one view, best candidate first (a <p> carrying
+// a terminalId leads, then document order; duplicates removed). Empty when the connector is not in
+// that view.
+//
+// This exists because THE NAME IS NOT A CONVENTION. Fritzing has no rule that a connector's graphic
+// is called connectorNpin: measured over the 1456 shipped core pcb svgs, 943 author connector0pad
+// and only 253 author connector0pin, while breadboard and schematic overwhelmingly use ...pin. So
+// code that derives cid + "pin" finds the graphic on the schematic tab and finds NOTHING on the pcb
+// tab for two thirds of the library -- which is exactly how the canvas highlight came to ring the
+// schematic and stay invisible on PCB. Anything that must land on the linked graphic (the highlight
+// ring, and the authoring that realizes a declared link) has to read the declared svgId from the fzp
+// through here; the "pin" spelling may only ever be a fallback for a part with no declaration.
+QStringList graphicIdsForView(const QDomElement & fzpRoot, const QString & connectorId,
+                              const QString & viewXmlName);
+
 // Find an element by its id attribute anywhere in the tree. QDom::getElementById needs a
 // registered DTD or a setTagNames call, which part svgs do not have.
 bool findGraphic(const QDomDocument & svgDoc, const QString & id, QDomElement * out = nullptr);

@@ -87,6 +87,16 @@ public:
 	// reversible op to record yet (see pe-engine-rewrite.md S8).
 	void reloadFromDocument(bool markDirty = true);
 	void setConnectors(const QStringList & connectorIds);   // the view's connector ids, for terminal-handle authoring (C)
+	// The graphic id(s) the fzp declares for each connector IN THE VIEW THIS EDITOR SHOWS, keyed by
+	// connector id -- resolved by the shell through PELink::graphicIdsForView, because this editor owns
+	// one view's svg and deliberately knows nothing about the fzp. The highlight ring and the authoring
+	// that realizes a declared link try these FIRST: the graphic's name is not a convention (943 of the
+	// 1456 shipped core pcb svgs call it connectorNpad, only 253 connectorNpin), so deriving
+	// "cid + pin" found the schematic and found nothing on PCB for two thirds of the library. Not cleared
+	// by setDocument/reloadFromDocument: the shell re-feeds it on every load, and reloadFromDocument is
+	// the same document, so a stale entry cannot outlive the part it belongs to.
+	void setConnectorGraphicIds(const QMap<QString, QStringList> & idsByConnector);
+	QMap<QString, QStringList> connectorGraphicIds() const { return m_connectorGraphicIds; }
 	// Display labels for the handles (connector id -> short text, e.g. "1", "GND"). A canvas of anonymous red
 	// dots is not an affordance on an 8-pin part: the user has to see WHICH handle is which. Unset ids fall
 	// back to their numeric suffix.
@@ -545,8 +555,16 @@ private:
 	// does not highlight anything"). The ring goes round the graphic the connector is LINKED to in this
 	// view, so what lights up is the thing the link points at, not a marker of the editor's own invention.
 	void drawConnectorHighlight();
-	// Scene box of the graphic @p cid is linked to in THIS view -- its connectorNpin pad, else its
-	// connectorNterminal locator rect. False when this view has no graphic for it yet (PELink::PinMissing).
+	// The ids to try, in order, to find the graphic this connector is linked to in THIS view: what the
+	// fzp declares (<p svgId=...>, fed in by the shell), then Fritzing's most common convention
+	// (cid + "pin"), then the declared terminal locator rect. Duplicates removed.
+	QStringList connectorGraphicCandidates(const QString & cid) const;
+	// The id to author a NEW graphic under: the one the fzp already declares for this view (so realizing
+	// the link makes the cell read Linked), else cid + "pin" for a from-scratch connector that has no
+	// declaration to honour yet.
+	QString authoredGraphicIdFor(const QString & cid) const;
+	// Scene box of the graphic @p cid is linked to in THIS view (see connectorGraphicCandidates for how
+	// that graphic is named). False when this view has no graphic for it yet (PELink::PinMissing).
 	bool connectorGraphicBox(const QString & cid, QRectF * box) const;
 	QString handleLabelFor(const QString & cid) const;    // label text for a handle (name, else numeric suffix)
 
@@ -625,6 +643,7 @@ private:
 	// Terminal authoring (roadmap C): the connectors this view exposes handles for (supplied by the shell
 	// from the FZP), whether the handles are shown, and the connector whose handle is currently being dragged.
 	QStringList m_connectorIds;
+	QMap<QString, QStringList> m_connectorGraphicIds;   // cid -> the svgIds the fzp declares for it in THIS view
 	bool m_terminalEditing = false;
 	QMap<QString, QString> m_connectorLabels;   // connector id -> handle label text (from the fzp <name>)
 	QString m_highlightedConnector;             // dashboard-driven highlight; "" when none

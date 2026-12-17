@@ -188,6 +188,12 @@ protected:
 	// The connector ids whose terminals this view anchors (from each connector's <p layer=.../>), used to
 	// seed a view editor's terminal handles (roadmap C).
 	QStringList connectorIdsForView(ViewLayer::ViewID viewID);
+	// Hand every view editor the graphic id each connector is DECLARED as in that view (the fzp's
+	// <p svgId="..."/>). The editor cannot resolve this itself -- it owns one view's svg, not the fzp --
+	// and the name is not a convention: measured over the 1456 shipped core pcb svgs, 943 call the
+	// graphic connectorNpad and only 253 connectorNpin. Fed on every load and every dashboard refresh so
+	// the highlight ring, the terminal handles and place-mode authoring all aim at the declared graphic.
+	void updateConnectorGraphicIds();
 	// The live view documents keyed by fzp view xml name, for the link model. Each editor's own document
 	// wins (it is what the canvas renders and what save writes); the master doc is the fallback.
 	QMap<QString, QDomDocument> linkViewDocs();

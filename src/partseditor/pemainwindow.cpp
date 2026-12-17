@@ -1171,6 +1171,11 @@ bool PEMainWindow::loadViewDocument(ViewLayer::ViewID viewID) {
 	// editor copper ones, etc). The handles only appear in Terminal Mode (View menu); seeding here means
 	// toggling it on needs no fzp re-read.
 	editor->setConnectors(connectorIdsForView(viewID));
+	// ...and which graphic each of those connectors is declared as IN THIS VIEW (connectorNpad on most
+	// shipped copper, connectorNpin elsewhere). Without this the editor could only guess, and guessing
+	// wrong means the canvas highlight and the terminal handles land on nothing exactly on the views
+	// where the name differs -- i.e. PCB.
+	updateConnectorGraphicIds();
 	DebugDialog::debug(QString("PE loadViewDocument: %1 loaded ok (layers=%2)").arg(viewName, declaredLayers.join(",")));
 	return true;
 }
@@ -1205,6 +1210,26 @@ QStringList PEMainWindow::connectorIdsForView(ViewLayer::ViewID viewID)
 	return ids;
 }
 
+void PEMainWindow::updateConnectorGraphicIds()
+{
+	// The one place the fzp's declaration is translated into per-view graphic ids. Nothing downstream may
+	// derive a connector's graphic name from the connector id: Fritzing has no such convention (943 of the
+	// 1456 shipped core pcb svgs declare connectorNpad, 253 connectorNpin), and every place that assumed
+	// "...pin" silently found the schematic and missed the copper -- the reported "highlight works on the
+	// schematic tab, not on PCB".
+	if (m_fzpDocument.isNull()) return;
+	const QDomElement root = m_fzpDocument.documentElement();
+	Q_FOREACH (ViewLayer::ViewID vid, m_viewOrder) {
+		PESvgEditor * editor = editorFor(vid);
+		if (editor == nullptr) continue;
+		const QString xmlName = ViewLayer::viewIDXmlName(vid);
+		QMap<QString, QStringList> ids;
+		Q_FOREACH (const QString & cid, PELink::connectorIdsForView(root, xmlName))
+			ids.insert(cid, PELink::graphicIdsForView(root, cid, xmlName));
+		editor->setConnectorGraphicIds(ids);
+	}
+}
+
 QMap<QString, QDomDocument> PEMainWindow::linkViewDocs()
 {
 	// Only the three views that can carry a connector (PELink::linkableViews); the icon view never does.
@@ -1228,6 +1253,9 @@ int PEMainWindow::refreshLinkDashboard()
 	// Per-tab chips. Each view gets its OWN count: a chip on the PCB tab reporting the schematic's
 	// problems would send the user hunting for a pin that is not on that page, which is worse than no chip.
 	const QList<PELink::Row> rows = PELink::build(m_fzpDocument.documentElement(), docs);
+	// An fzp-side edit changes the declared ids too (connectorCountChanged stamps a fresh
+	// <p svgId="..."/>), so re-feed every editor alongside the dashboard.
+	updateConnectorGraphicIds();
 	for (ViewLayer::ViewID vid : m_viewOrder) {
 		PESvgEditor * e = editorFor(vid);
 		if (e == nullptr) continue;
@@ -2081,6 +2109,41 @@ void PEMainWindow::benchStep()
 	                             .arg(syncMs).arg(repaintMs).arg(extra);
 	QFile f(m_benchLog);
 	if (f.open(QIODevice::WriteOnly | QIODevice::Append)) { f.write(line.toUtf8()); f.close(); }
+
+	// Optional highlight probe (PE_BENCH_HIGHLIGHT=1, PE_BENCH_SHOTS=<dir>): the VISUAL half of the
+	// "highlight does not show on the PCB tab" report. The goldens prove the ring resolves and paints when a
+	// test feeds the editor the ids itself; they cannot prove the running SHELL feeds them. Grabbing the
+	// editor widget (not the root window) keeps the WM and the 9840px virtual desktop out of the way.
+	// Shot as an OFF/ON PAIR rather than by hunting amber pixels: pcb copper is recoloured to #fdde68 /
+	// #f9a435 and authored #f7bd13, all within a few units of the ring's #ffc400, so a colour match on a pcb
+	// tab would be a coin toss. An A/B diff can only be the ring (AGENTS Sec.5: "an A/B diff is strictly better").
+	if (ed != nullptr && !qEnvironmentVariable("PE_BENCH_HIGHLIGHT").isEmpty()) {
+		const QString stem = QDir(qEnvironmentVariable("PE_BENCH_SHOTS", QDir::tempPath()))
+									 .absoluteFilePath(QStringLiteral("highlight_r%1_%2")
+												   .arg(m_benchRound)
+												   .arg(tabs->tabText(m_benchIndex).toLower()));
+		ed->setHighlightedConnector(QString());     // baseline: nothing is ringing
+		page->repaint();
+		const bool offSaved = page->grab().save(stem + QStringLiteral("_off.png"));
+
+		const QString cid = connectorIdsForView(editorViewId(page)).value(0);
+		highlightConnector(cid);
+		page->repaint();
+		const bool onSaved = page->grab().save(stem + QStringLiteral("_on.png"));
+
+		QFile hf(m_benchLog);
+		if (hf.open(QIODevice::WriteOnly | QIODevice::Append)) {
+			hf.write(QString("highlight idx=%1 name=%2 cid=%3 ring=%4 off=%5 on=%6 saved=%7\n")
+						 .arg(m_benchIndex)
+						 .arg(tabs->tabText(m_benchIndex))
+						 .arg(cid)
+						 .arg(ed->highlightedConnector())
+						 .arg(stem + QStringLiteral("_off.png"))
+						 .arg(stem + QStringLiteral("_on.png"))
+						 .arg(offSaved && onSaved).toUtf8());
+			hf.close();
+		}
+	}
 
 	// Leave the loop alone long enough for this switch's own show/layout/paint work to land, so the
 	// heartbeat attributes it to this step.

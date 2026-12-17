@@ -120,16 +120,17 @@ static QList<QDomElement> psOf(const QDomElement & connector) {
     return out;
 }
 
-// The <p> that places a connector in a view. Scope by the connector's per-view element when the fzp
-// has one, and fall back to matching <p layer> against the layers that view declares (the flat-fzp
-// route PEMainWindow::connectorIdsForView uses). Prefer a <p> carrying a terminalId: a pcb
-// connector commonly has BOTH copper0 and copper1 <p> for the one view, sharing svgId and document,
-// while only the schematic <p> carries a terminal -- picking the wrong one hides the declaration.
-static QDomElement pForView(const QDomElement & connector, const QString & viewXmlName,
-                            const QSet<QString> & declared) {
+// Every <p> of this connector that belongs to a view, best candidate first: a <p> carrying a
+// terminalId leads (a pcb connector commonly has BOTH copper0 and copper1 <p> for the one view,
+// sharing svgId and document, while only the schematic <p> carries a terminal -- picking the wrong
+// one hides the declaration), then the rest in document order. Scope by the connector's per-view
+// element when the fzp has one, falling back to matching <p layer> against the layers that view
+// declares (the flat-fzp route PEMainWindow::connectorIdsForView uses).
+static QList<QDomElement> psForView(const QDomElement & connector, const QString & viewXmlName,
+                                    const QSet<QString> & declared) {
     const QDomElement views = connector.firstChildElement(QStringLiteral("views"));
     const QDomElement viewEl = views.isNull() ? QDomElement() : views.firstChildElement(viewXmlName);
-    QDomElement first;
+    QList<QDomElement> terminals, others;
     const QList<QDomElement> ps = psOf(connector);
     for (QDomElement p : ps) {
         bool inViewEl = false;
@@ -139,10 +140,17 @@ static QDomElement pForView(const QDomElement & connector, const QString & viewX
             }
         }
         if (!inViewEl && !declared.contains(p.attribute(QStringLiteral("layer")))) continue;
-        if (!p.attribute(QStringLiteral("terminalId")).isEmpty()) return p;
-        if (first.isNull()) first = p;
+        if (!p.attribute(QStringLiteral("terminalId")).isEmpty()) terminals << p;
+        else others << p;
     }
-    return first;
+    return terminals + others;
+}
+
+// The <p> that places a connector in a view (null when it is not in that view).
+static QDomElement pForView(const QDomElement & connector, const QString & viewXmlName,
+                            const QSet<QString> & declared) {
+    const QList<QDomElement> ps = psForView(connector, viewXmlName, declared);
+    return ps.isEmpty() ? QDomElement() : ps.first();
 }
 
 QStringList connectorIdsForView(const QDomElement & fzpRoot, const QString & viewXmlName) {
@@ -154,6 +162,25 @@ QStringList connectorIdsForView(const QDomElement & fzpRoot, const QString & vie
     for (QDomElement c = connectors.firstChildElement(QStringLiteral("connector")); !c.isNull();
          c = c.nextSiblingElement(QStringLiteral("connector"))) {
         if (!pForView(c, viewXmlName, declared).isNull()) ids << c.attribute(QStringLiteral("id"));
+    }
+    return ids;
+}
+
+QStringList graphicIdsForView(const QDomElement & fzpRoot, const QString & connectorId,
+                              const QString & viewXmlName)
+{
+    QStringList ids;
+    if (fzpRoot.isNull() || connectorId.isEmpty()) return ids;
+    const QDomElement connectors = fzpRoot.firstChildElement(QStringLiteral("connectors"));
+    if (connectors.isNull()) return ids;
+    const QSet<QString> declared = declaredLayersByView(fzpRoot).value(viewXmlName);
+    for (QDomElement c = connectors.firstChildElement(QStringLiteral("connector")); !c.isNull();
+         c = c.nextSiblingElement(QStringLiteral("connector"))) {
+        if (c.attribute(QStringLiteral("id")) != connectorId) continue;
+        for (const QDomElement & p : psForView(c, viewXmlName, declared)) {
+            const QString svgId = p.attribute(QStringLiteral("svgId"));
+            if (!svgId.isEmpty() && !ids.contains(svgId)) ids << svgId;
+        }
     }
     return ids;
 }
