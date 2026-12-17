@@ -55,6 +55,14 @@ public:
 public:
 	static bool onCoreList(const QString & moduleID);
 
+	// A missing-parts report is a MODAL dialog (QMessageBox::exec()), so it blocks its caller until a person
+	// clicks OK. That is correct at the keyboard and indistinguishable from a hang for anything unattended (CI,
+	// the parts-editor tab bench, a script): the process just sits in exec(), and every wall-clock figure taken
+	// around startup turns out to be human think-time rather than app cost. Unattended runs clear this switch
+	// and the list is written to the debug log instead of popping a dialog.
+	static void setModalReportsEnabled(bool enabled);
+	static bool modalReportsEnabled();
+
 Q_SIGNALS:
 	void loadedViews(ModelBase *, QDomElement & views);
 	void loadedProjectProperties(const QDomElement & projectProperties);
@@ -87,6 +95,7 @@ protected:
 
 protected:
 	static QList<QString> CoreList;
+	static bool sModalReportsEnabled;
 
 };
 

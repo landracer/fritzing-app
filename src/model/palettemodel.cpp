@@ -27,6 +27,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "modelpart.h"
 #include "../utils/folderutils.h"
+#include "../debugdialog.h"
 #include "../utils/fmessagebox.h"
 #include "../utils/textutils.h"
 #include "../items/moduleidnames.h"
@@ -59,12 +60,18 @@ PaletteModel::PaletteModel() : ModelBase(true) {
 	m_loadedFromFile = false;
 	m_loadingContrib = false;
 	m_fullLoad = false;
+	// Bins are application content, not a document the user chose to open: a modal 'these parts are missing'
+	// box during startup gives an end user nothing to act on and blocks the launch until it is clicked. The
+	// list still goes to the debug log (see ModelBase::loadInstances). A user's own document keeps its report
+	// -- MainWindow enables it on the sketch model.
+	m_reportMissingModules = false;
 }
 
 PaletteModel::PaletteModel(bool makeRoot, bool doInit) : ModelBase( makeRoot ) {
 	m_loadedFromFile = false;
 	m_loadingContrib = false;
 	m_fullLoad = false;
+	m_reportMissingModules = false;   // see the note above
 
 	if (doInit) {
 		PaletteModel::initParts(false);
@@ -164,6 +171,66 @@ void PaletteModel::countParts(QDir & dir, QStringList & nameFilters, int & partC
 	}
 }
 
+// The moduleID a .fzp declares, read without constructing a ModelPart for it. Needed because loadPart() with
+// update=false treats a moduleID that is already present as a duplicate-id ERROR and raises a dialog -- so the
+// parts the database supplied have to be recognised and skipped, not handed to loadPart().
+static QString fzpModuleID(const QString & path)
+{
+	QFile file(path);
+	if (!file.open(QFile::ReadOnly | QFile::Text)) return QString();
+
+	QDomDocument domDocument;
+	if (!domDocument.setContent(&file, QDomDocument::ParseOption::UseNamespaceProcessing)) return QString();
+
+	QDomElement root = domDocument.documentElement();
+	if (root.isNull() || root.tagName() != "module") return QString();
+
+	return root.attribute("moduleId");
+}
+
+void PaletteModel::loadMissingApplicationParts()
+{
+	QStringList nameFilters;
+	nameFilters << QStringLiteral("*") + FritzingPartExtension;
+
+	QDir dir(QStringLiteral(":/resources/parts"));
+	if (!dir.exists()) return;
+
+	int before = m_partHash.size();
+	loadUnloadedResourcePartsAux(dir, nameFilters);
+
+	const int added = m_partHash.size() - before;
+	if (added > 0) {
+		DebugDialog::debug(QStringLiteral("loaded %1 application part(s) the parts database did not provide").arg(added));
+	}
+}
+
+void PaletteModel::loadUnloadedResourcePartsAux(QDir & dir, QStringList & nameFilters)
+{
+	const QFileInfoList list = dir.entryInfoList(nameFilters, QDir::Files | QDir::NoSymLinks);
+	for (const QFileInfo & fileInfo : list) {
+		const QString path = fileInfo.absoluteFilePath();
+		const QString moduleID = fzpModuleID(path);
+		if (moduleID.isEmpty() || containsModelPart(moduleID)) continue;   // already loaded, or unreadable
+
+		// Qualified call on purpose. These parts top up the in-memory reference model, they are not library
+		// additions: SqliteReferenceModel::loadPart would addPart() them into the user's parts.db, which is not
+		// what a full load does either (during initParts m_init is set, so addPart is skipped there). In memory
+		// only keeps both paths identical. loadPart() marks anything under ResourcePath as core, so these behave
+		// like the shipped core parts.
+		PaletteModel::loadPart(path, false);
+		DebugDialog::debug(QStringLiteral("loaded application part '%1' from %2 (absent from the parts database)")
+		                   .arg(moduleID, path));
+	}
+
+	const QStringList dirs = dir.entryList(QDir::AllDirs | QDir::NoSymLinks | QDir::NoDotAndDotDot);
+	for (const QString & temp2 : dirs) {
+		dir.cd(temp2);
+		loadUnloadedResourcePartsAux(dir, nameFilters);
+		dir.cdUp();
+	}
+}
+
 void PaletteModel::loadPartsAux(QDir & dir, QStringList & nameFilters, int & loadingPart, int totalPartCount) {
 	//QString temp = dir.absolutePath();
 	QFileInfoList list = dir.entryInfoList(nameFilters, QDir::Files | QDir::NoSymLinks);
@@ -187,14 +254,29 @@ void PaletteModel::loadPartsAux(QDir & dir, QStringList & nameFilters, int & loa
 	}
 }
 
+// All three reports below fire from inside a load loop, where a click-wait stops the entire process -- wrong
+// for anything unattended (see ModelBase::modalReportsEnabled). Interactive behaviour is unchanged.
+static void reportPartLoadProblem(const QString & text, bool informative = false)
+{
+	if (!ModelBase::modalReportsEnabled()) {
+		DebugDialog::debug(QStringLiteral("part load problem (dialog suppressed, unattended run): %1").arg(text));
+		return;
+	}
+	if (informative) {
+		FMessageBox::information(nullptr, QObject::tr("Fritzing"), text);
+	}
+	else {
+		FMessageBox::warning(nullptr, QObject::tr("Fritzing"), text);
+	}
+}
+
 ModelPart * PaletteModel::loadPart(const QString & path, bool update) {
 
 	QFile file(path);
 	if (!file.open(QFile::ReadOnly | QFile::Text)) {
-		FMessageBox::warning(nullptr, QObject::tr("Fritzing"),
-		                     QObject::tr("Cannot read file %1:\n%2.")
-		                     .arg(path)
-		                     .arg(file.errorString()));
+		reportPartLoadProblem(QObject::tr("Cannot read file %1:\n%2.")
+		                      .arg(path)
+		                      .arg(file.errorString()));
 		return nullptr;
 	}
 
@@ -208,12 +290,11 @@ ModelPart * PaletteModel::loadPart(const QString & path, bool update) {
 	QDomDocument domDocument;
 	QDomDocument::ParseResult parseResult = domDocument.setContent(&file, QDomDocument::ParseOption::UseNamespaceProcessing);
 	if (!parseResult) {
-		FMessageBox::information(nullptr, QObject::tr("Fritzing"),
-		                         QObject::tr("Parse error (2) at line %1, column %2:\n%3\n%4")
-		                         .arg(parseResult.errorLine)
-		                         .arg(parseResult.errorColumn)
-		                         .arg(parseResult.errorMessage)
-		                         .arg(path));
+		reportPartLoadProblem(QObject::tr("Parse error (2) at line %1, column %2:\n%3\n%4")
+		                      .arg(parseResult.errorLine)
+		                      .arg(parseResult.errorColumn)
+		                      .arg(parseResult.errorMessage)
+		                      .arg(path), true);
 		return nullptr;
 	}
 
@@ -319,11 +400,10 @@ ModelPart * PaletteModel::loadPart(const QString & path, bool update) {
 
 	if (m_partHash.value(moduleID, NULL)) {
 		if(!update) {
-			FMessageBox::warning(nullptr, QObject::tr("Fritzing"),
-			                     QObject::tr("The part '%1' at '%2' does not have a unique module id '%3'.")
-			                     .arg(modelPart->title())
-			                     .arg(path)
-			                     .arg(moduleID));
+			reportPartLoadProblem(QObject::tr("The part '%1' at '%2' does not have a unique module id '%3'.")
+			                      .arg(modelPart->title())
+			                      .arg(path)
+			                      .arg(moduleID));
 			return nullptr;
 		} else {
 			m_partHash[moduleID]->copyStuff(modelPart);

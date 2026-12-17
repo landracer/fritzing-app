@@ -55,6 +55,14 @@ public:
 	QList<ModelPart *> findContribNoBin();
 	QList<ModelPart *> allParts();
 
+	// ':/resources/parts' ships application parts inside the binary (net labels, logo text, board templates).
+	// parts.db is built from the parts library and holds most of them -- 46 of the 49 here -- but not the
+	// handful that exist nowhere else, so anything referencing those reported them missing at startup. Load
+	// exactly the ones still absent; call this AFTER the database has been read, since it decides by asking
+	// containsModelPart(). Handing a duplicate moduleID to loadPart(update=false) raises an error dialog, so
+	// the parts the db already provided must be recognised and skipped rather than re-loaded.
+	void loadMissingApplicationParts();
+
 protected:
 	QHash<QString, ModelPart *> m_partHash;
 	bool m_loadedFromFile;
@@ -74,6 +82,7 @@ protected:
 	void loadParts(bool dbExists);
 	void loadPartsAux(QDir & dir, QStringList & nameFilters, int & loadedPart, int totalParts);
 	void countParts(QDir & dir, QStringList & nameFilters, int & partCount);
+	void loadUnloadedResourcePartsAux(QDir & dir, QStringList & nameFilters);
 	ModelPart * makeSubpart(ModelPart * originalModelPart, const QString & newSubID, const QDomDocument & superpartDoc);
 
 public:
