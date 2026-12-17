@@ -271,6 +271,58 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
    background satisfies.
 
 ## 6. STATUS
+- **PERF-FIX (ruler label font; wired surface, this session — NOT the S8 authoring slice below):** the reported "clicking another view tab takes
+  seconds" was **one line** in the M3 ruler paint — labels drawn in SCENE space at `7.5 / scale` pt. At PCB fit
+  (`scale ~= 21` on a 15-unit viewBox) that is **0.36 pt**, a zero-pixel glyph run that Qt rasterises at roughly
+  **3 s per label**. Measured on the reported part (`sparkfun-connectors-rj45-8-pth-fix2.fzp`): first PCB visit
+  **51 048 ms -> 4 ms**, GUI-thread starvation gap eliminated entirely; all other tabs were already <= 171 ms,
+  which is what made the symptom look tab-dependent and intermittent.
+- **Unattended-mode fix (found while timing the above; the "startup takes minutes" claim was WRONG).** The
+  launch does not take minutes -- `ModelBase::loadFromFile` reports unresolvable parts with a **modal**
+  `FMessageBox::exec()`, so on a box whose library is missing a couple of module ids the process waits for a
+  human to click OK. Measured: an interactive launch held a `_NET_WM_STATE_MODAL` window for 2m42s until one
+  synthetic Return released it in <6 s; the same launch unattended reaches the bench in ~7 s. Added
+  `ModelBase::setModalReportsEnabled(bool)` (static, default true), cleared by `FApplication::startup()` when
+  `PE_BENCH_TABS` or `FRITZING_UNATTENDED` is set -- the list then goes to the debug log instead of a dialog, so
+  the library gap stays visible. Interactive behaviour unchanged and re-verified (modal still appears, OK still
+  releases it). The bench also calls `dismissStrayModals()` before every timed step and logs
+  `MODAL <class> auto-dismissed`, because a mid-walk dialog parks its wait inside the NEXT step's measurement.
+  Post-change numbers stand: PCB at zoom 21 repaints in 3-5 ms, 0 starvation gaps, 18/18 suites green.
+- **The missing-parts startup dialog itself was a loader bug, now fixed at the source (it was never something an
+  end user could act on).** `PaletteModel::loadParts` skips `:/resources/parts` whenever `parts.db` exists, on the
+  stated assumption that the database already holds those parts. True for 46 of the 49 application parts shipped in
+  the `.qrc`, false for 3 that exist ONLY inside the binary -- `v5NetLabelModuleID`, `NotoSchematicLogoTextModuleID`
+  and `NotoBreadboardLogoTextModuleID` (confirmed absent from `parts.db` with sqlite). With a `parts.db` present they
+  never reached the reference model, so the Core Parts bin reported "Unable to find 2 part(s)" and blocked the launch.
+  `PaletteModel::loadMissingApplicationParts()` now walks `:/resources/parts` and loads only module ids
+  `containsModelPart()` does not know, and runs from `FApplication::loadReferenceModel` AFTER `loadFromDB` -- earlier
+  placement cannot know what is genuinely missing (initParts runs before the db read), and re-loading a
+  db-provided id would hit `loadPart(update=false)`'s duplicate-module-id dialog. `PaletteModel`'s constructors also
+  set `m_reportMissingModules = false` (bins are app content: log, do not block), while a user's own document keeps
+  its report via the sketch model. Verified live: an interactive launch with no env vars logs the 3 parts loading,
+  emits no `unable to find` line, and opens its window with zero modals; the bin-vs-library completeness diff now
+  leaves only `__spacer__` and the `generic_*`/`mystery_part_*` ids that `PartFactory::genFZP` synthesises at runtime.
+  - **Fix:** labels are painted in **DEVICE space** (`resetTransform()` + `mapFromScene`) at a size supplied by
+    the single seam `PESvgEditor::rulerLabelPointSize(qreal zoomScale)`, deliberately independent of zoom, so
+    neither legibility nor rasterisation cost can degenerate. Tick marks stay in scene space (cosmetic pens have
+    no such cliff). Golden: `test_pesvgeditor::rulerLabelsStayLegibleAndBoundedAtHighZoom` (size contract across
+    the whole zoom range + a real widget paint at the zoom that used to hang + an A/B chrome-presence check
+    against rulers-off, using a part-sized document). `test_pesvgeditor` is now **54 tests green**.
+  - **Diagnostic rig kept (env-gated, inert on a normal launch):** `PE_BENCH_FZP` / `PE_BENCH_TABS` /
+    `PE_BENCH_ROUNDS` drive the real `PEMainWindow` tab widget through the real event loop and log `sync` +
+    `repaint` per tab plus `GAP <n>ms gui-thread starved` from a 10 ms heartbeat. This exists because the
+    offscreen test harness paints the identical scene in single-digit milliseconds and therefore CANNOT see a
+    paint-cost freeze; `processEvents()`-based timing measures a pending-socket park, not the UI. See AGENTS.md
+    S8 meta-lessons (1)-(5).
+  - **Unrelated crash fixed en route (it was corrupting measurements):** `QNetworkReply` is a child of its
+    `QNetworkAccessManager`; both `VersionChecker::finished` and `FApplication::gotOrderFab` destroyed the
+    manager before the reply, so the reply's own deferred delete hit freed memory
+    (`glibc "corrupted size vs. prev_size"`, SIGABRT in `~QNetworkAccessManager`). Delete the reply first, then
+    the manager.
+  - **Open defect, deliberately NOT fixed here:** the ruler marks/labels are painted in `drawBackground`, i.e.
+    UNDER the items, so once artwork covers the viewport edge (measured: zoom >= 6 on a 400x300 document) the
+    rulers are invisible. Moving them to `drawForeground` is the fix, but `grab()`/`render()` do not capture
+    `drawForeground`, so the headless presence check must move with it. Tracked in AGENTS.md S8 (7).
 
 - **Phase:** **S0 (value layer) + S1 (parser/typed DOM/cascade) + S2 (render-state/paint-server/clip/mask/marker/use) + S3 (localPath) + S4 (scene/hit-test/selection) + S5 (editing primitives) + S6 (handle-keyed undo) DONE and green; S7 keystone (DOM-backed typed nodes) + S7 model (`PEModel`, the headless editor model) DONE and green (76 tests).** The old `PESvgEditor` widget + `PEMainWindow` still drive the frozen self-paint stack; rewiring them onto `PEModel` is the remaining S7 sub-task (see S7-wiring below).
   - **S0** — `src/partseditor/peengine/` holds the typed value layer: `pepaint` (PEColor/PEPaint +
@@ -360,3 +412,270 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
   per-tab editor, menus/actions.
 - **On completion:** rewrite `docs/design/pe-selfpaint-renderer.md` to point here (it documents the
   stack this replaces); this doc becomes the reference for *all* future parts-editor work.
+
+### 6b. Render-correctness pass on the wired engine (2026-12-15, post-S9 wiring)
+
+Three user-reported defects on the now-wired engine (`PESvgEditor` + `peengine/*`). Two were real and are
+fixed and golden-tested in `test_pesvgeditor` (**57 tests green**); the third turned out to be a surfacing
+gap, not a broken path. Reproduced against real shipped assets, never a hand-written fixture.
+
+**(1) PCB: drill holes painted over — FIXED (`render_pcbPadHoleStaysSeeThrough`).**
+`PELeafItem::paintLeaf` resolved authored visibility as `fillVis = haveOverride || fill.isVisible()`, so on the
+PCB tab (where a per-layer recolour override is active) *every* element got a fill — including the ones the
+author set to `fill="none"`. A standard Fritzing through-hole pad **is** a `fill="none"` circle with a thick
+stroke: an annulus whose empty middle IS the drill hole
+(`<circle fill="none" cx="37.5" cy="43" r="27.5" stroke-width="20" id="connector0pin"/>`). Forcing the fill
+painted every pad as a solid disc, so nothing showed through the hole. Measured: the drill centre sampled
+`#fffdde68` (copper) before the fix, white after. Scope check: **694 of the 1455** shipped pcb svgs use
+`fill:none`, and every plated through-hole in the library is drawn that way.
+*Contract:* a layer-colour override **recolours the ink that exists; it never decides which ink exists**.
+Authored visibility (and a `url(#…)` paint-server reference) is the only thing that gates a fill/stroke.
+The existing `fill-rule` handling was already correct and was not the cause — the RJ45 pad-with-hole path
+golden kept passing throughout, which is why "the hole is broken" needed the *annulus* fixture to show up.
+
+**(2) Schematic: part lettering MIA — FIXED (`render_schematicLabelPaintsInk`).**
+`PEEngine::textBounds` fed the authored size to `QFont::setPointSizeF()`. SVG `font-size` is in the view's own
+user units, and schematic views are authored in **millimetres** (`font-size='0.881944'`), so the request was
+for a ~1 px face: FreeType fails outright — `render glyph failed err=62`, one per digit — and Qt draws nothing
+at all. Quantified with an A/B render of the real resistor schematic (text present vs every `<text>` removed
+from a byte-independent copy): **3 differing pixels** on the broken path — i.e. the labels literally were not
+there — versus a legible glyph run after the fix and **zero** glyph failures.
+*Contract:* one em mapping, used by BOTH the metrics box and the paint (guardrails R5). `textBounds` measures
+at a fixed 128× overscale and divides back (exact, DPI-independent, fractional-safe — `QFont::setPixelSize` is
+int-only, so the naive route is unavailable); `paintText` paints in **device space** at
+`em = textUserFontSize × levelOfDetailFromTransform`, drawing at the mapped **baseline point** (a point draw is
+never clipped; `drawText(rect, …)` clips to the rect). Below ~2 device px the run is skipped rather than
+handed to the rasteriser as a degenerate request. This is the artwork's own size and must scale with the art —
+it is *not* the R1 chrome-label case; R1 still forbids dividing a chrome label size by the zoom.
+Also folded in: `textFontFamily` strips CSS quotes and takes the first list entry (`font-family="'Droid Sans'"`
+is ordinary in the library, and passing the quotes defeats the font match), raw attribute wins over the frozen
+cascade value (so an edit repaints) with the cascade as fallback (so a size declared on an enclosing `<g>`
+works), and text with neither fill nor stroke paints nothing instead of invented black.
+
+**(3) "No way to connect the schematic to the PCB" — the path WORKS; it is invisible.**
+Verified end to end by `terminal_linkConnectorToViewWritesRectInThatViewsLayer` on the real resistor:
+`setConnectors` → `setTerminalEditing(true)` → `terminalHandlePos("connector0")` seeds on the connector's own
+`connector0pin` pad → press/move/release writes `<rect id="connector0terminal">` **inside that view's layer
+group** (not the svg root) and it reads back where it landed. So the netlist binding the OE offered
+(fzp `<p svgId="connectorNpin" terminalId="connectorNterminal" layer="…"/>` + the per-view locator rect) is
+intact for both views; anchoring the same connector id in the schematic and on the pcb is the link.
+*What is actually missing is the workflow surface, not the engine:*
+* handles are hidden by default behind **View ▸ Show Terminal Handles** — no toolbar/mode button, no shortcut,
+  no on-canvas hint, and `pesvgeditor.h` still advertises a "File ▸ Terminal Mode" that does not exist;
+* nothing reports **per-connector, per-view link state** ("connector0: pcb anchored ✓ / schematic not
+  anchored ✗"), so there is no way to see whether the two views are tied together, which is the whole point
+  of the operation;
+* `PEConnectorsView` (the Connectors tab) drives connector count/type/metadata via `initConnectors`, but does
+  not surface or lead the anchoring step.
+So the work item is a UX decision (a terminal mode with status, or a Connectors-tab-driven "anchor in each
+view" flow), not an engine slice. Do not re-derive this from scratch: the primitives are
+`PESvgEditor::{setConnectors,setTerminalEditing,terminalHandlePos,hitTerminalHandle,drawTerminalHandles,
+terminalLayerGroup}` + `PETerminal::{setTerminalRect,terminalCenter,terminalIdForConnector}`, all live and
+green.
+
+### 6c. The connector LINK layer — schematic↔pcb authoring (2026-12-16, closes §6b's open item)
+
+The called-out gap ("the old parts editor could tie the schematic to the pcb through a pin/hole, and a
+from-scratch part has no way to do it") is now implemented as `PELink` (pure) + `PELinkWidget` (thin view),
+wired into `PEMainWindow` as the **Links** tab.
+
+**How the link actually works in Fritzing** — this is the thing to understand before changing any of it:
+there is no wire object between views. One connector id ties the views together, declared per-connector in
+the fzp and realized by a *named graphic* in each view's svg:
+
+```xml
+<p layer="breadboard" svgId="connector0pin" legId="connector0leg"/>
+<p layer="schematic"  svgId="connector0pin" terminalId="connector0terminal"/>
+<p layer="copper0"    svgId="connector0pin"/>
+```
+
+* **`svgId`** = the graphic that must exist in that view. Missing ⇒ `PinMissing` (declared and broken).
+* **`terminalId`** = the tiny locator rect the user drags. Declared but absent ⇒ `AnchorMissing`.
+* **Terminals are a schematic-view concept.** Measured on the shipped library: 1004 of 1283 core schematic
+  svgs carry `connectorNterminal`, only 3 of 1455 pcb svgs do, and **no** shipped fzp declares a
+  `terminalId` on a copper layer. A dashboard that demanded an anchor in every view would call nearly every
+  part in the library broken, so state is driven strictly by *declared vs present*, never by an assumed
+  shape. This is pinned by `link_demandsAnchorsOnlyWhereDeclared` and re-verified live: the shipped resistor
+  and the RJ45 both read **0 problems**.
+
+**The gap that made this necessary:** `PEMainWindow::connectorCountChanged` clones `<connector>` elements and
+rewrites `<p svgId="connectorNpin"/>` — and writes **nothing** into any view svg. Bump a from-scratch part to
+8 pins and you get 8 declared, unrealized links: the app believes the part has pins it has never drawn.
+`PELink::realizeAll` is the one call that closes that, and the Links tab surfaces it (status-bar message on
+count-change → tab → "Create Missing Graphics").
+
+**Design decisions worth keeping:**
+* **Never misfile art.** `ensurePin`/`ensureTerminal` write *into the declared layer group*; an unknown
+  group is a recorded failure, never an append to the `<svg>` root — root-level art is invisible to the
+  layer filter and unresolvable by the app.
+* **A created pin is an annulus** (`fill:none` + thick stroke), the library's own through-hole idiom, so the
+  middle stays a drill hole. A solid disc has no hole (see `pe-performance-guardrails.md` §6 / §6b).
+* **Placement is proportional and deterministic**: radius scales with the view's `viewBox` (a pcb viewBox is
+  ~17 units, a breadboard's ~850 — one fixed radius is a dot in one and a blob in the other) and a batch is
+  staggered so new pins never pile on one pixel. Two runs on identical input must produce identical bytes,
+  or the action is not reproducible; pinned by
+  `link_realizeAllPlacesPinsApartAndScalesToTheView`.
+* **Bulk authoring writes raw QDom, so it is not yet undoable.** `PESvgEditor::reloadFromDocument()`
+  resets the engine's undo stack (there is no reversible op to record — see S8 create/delete). What it must
+  never do is come back **clean**: a raw-DOM write never touches the model's dirty flag, so the reload has
+  to *set* it, or the Save/Discard prompt won't fire and the user loses every graphic just created. That was
+  a real bug in the first draft, caught by `reloadFromDocumentKeepsDirtyAndPicksUpExternalWrites`, and both
+  halves of that golden are mutation-tested.
+* **Domestic note:** `PELink::viewBox` deliberately parses a *more* permissive separator grammar than
+  `TextUtils::extractViewBox` (which splits on `,| ` without skipping empties and so rejects `"0, 0, 10, 20"`).
+  All 8,957 shipped svgs are plain space-separated, so the difference is invisible on shipped content but
+  not on an imported/hand-authored part. Being strictly more permissive is safe here because the value only
+  chooses where a *new* pin lands, and anything unparseable is reported rather than guessed.
+
+**Tests** (`test_pesvgeditor`, 66 total): `link_shippedResistor_isFullyLinked`,
+`link_detectsUnrealizedPin`, `link_demandsAnchorsOnlyWhereDeclared`,
+`link_ensurePinRealizesTheLinkAndRefusesUnknownLayer`, `link_declareAndClearTerminal`,
+`link_viewBoxParsesAndRejectsJunk`, `link_realizeAllClosesTheFromScratchGap`,
+`link_realizeAllPlacesPinsApartAndScalesToTheView`,
+`reloadFromDocumentKeepsDirtyAndPicksUpExternalWrites`.
+
+**Verified in the running app, not only headless** (`PE_BENCH_FZP`/`PE_BENCH_TABS`, `FRITZING_UNATTENDED`):
+the Links tab is tab index 6 of 7; the shipped resistor and the RJ45 both log
+`PE link dashboard: 0 unrealized link(s)`; a fixture carrying a declared-but-undrawn `connector2pin` logs
+`3 unrealized link(s)`; Links-tab repaint 9–53 ms with no `GAP`/`MODAL` lines.
+
+**Not done at the time of writing (superseded in places by §6d — read that before acting on this list):**
+clicking "Create Missing Graphics" was not exercised through real GUI automation (the env-gated bench exits
+when it finishes, and a `.fzp` command-line arg opens the main app, not the parts editor) — the button's
+handler is the same `realizeAll` + `reloadFromDocument` proven above, but the literal click path is
+unverified. `PELinkWidget::connectorSelected` **is now connected** (§6d wired it via
+`PESvgEditor::setHighlightedConnector`, which existed but was unreachable). Undo for bulk link creation still
+waits on S8; the per-view click-to-place path added in §6d inherits that same limitation.
+
+### 6d. The PER-VIEW linker — interactive, click-for-click (2026-12-16, S10)
+
+§6c shipped a correct link model and a whole-part dashboard, and the user's verdict was honest and right:
+*"it's not intuitive to work with. Each page that needs to link (breadboard, schematic, PCB) needs access to
+the linker on their tabs — this way the linking is interactive, click for click, similar to the old PE. We can
+keep the Links tab as a great verification page."*
+
+That is a real distinction the first cut blurred. **Verification and authoring are different jobs with
+different shapes:**
+
+| | Links tab (§6c) | Per-view linker (this section) |
+|---|---|---|
+| question it answers | "is this part whole?" | "tie THIS pin out, here" |
+| scope | the whole part, every view at once | the view on screen |
+| authoring | batch `realizeAll()` → pins land on a viewBox centre, you drag them in after | one click puts the pin where the pointer is |
+| when you use it | after a connector bump, to audit | while building, one pin at a time |
+
+**The two halves, split deliberately**
+
+* **`PELinkPanel` in a `QDockWidget`** (`pelinkpanel.{h,cpp}`) — the workspace. One panel, retargeted to
+  whichever view tab is current (`PEMainWindow::retargetLinkPanel()` from `tabWidget_currentChanged`), so
+  breadboard/schematic/PCB all get linking on their own page **without three copies of the state**. A dock
+  and not a tab because linking happens *while looking at the canvas you are clicking on* — a tab would hide
+  it. Per-row **Place pin here / Anchor to pin**, a per-view **Place All Missing Here**, a per-view
+  Terminal Mode box, and a right-click **Clear anchor here** (the old PE's `removeTerminalPoint`).
+* **`PELinkChip`** (`pelinkchip.{h,cpp}`) — the notice. One line floated over each view's canvas,
+  "3 links need placing — click to fix", hidden at zero so it cannot decay into decoration. Clicking it
+  opens the dock. A panel you must know to open is a panel you do not know you need.
+
+**The editor primitive that makes it click-for-click: place mode**
+
+`PESvgEditor::beginPlaceConnector(cid, terminalId)` arms the next canvas click;
+`placeConnectorAt(cid, terminalId, scenePoint)` writes the pad **and** the declared anchor at exactly that
+point, then `handlePress` disarms before returning. The branch sits **before every hit test** — the user said
+"put this pin here", and a shape under the cursor must not steal the click. `Escape` cancels
+(`PESvgEditorView::keyPressEvent`), `setDocument` cancels (an armed placement belongs to the document it was
+armed on, or a pending click lands a pin in the wrong svg), and the viewport takes a cross cursor so an armed
+editor is recognisable from across the room.
+
+This closes the workflow gap §6c could not: batch creation is two jobs (create, then drag in) where the old
+PE asked for one.
+
+**Ownership, unchanged on purpose:** the editor writes the view svg; the shell owns `m_fzpDocument`. The click
+emits `connectorPlaced(cid, terminalId)` and `PEMainWindow::stampPlacedTerminal` writes
+`<p terminalId="…"/>`. Neither reaches into the other's document.
+
+**Two-way selection sync, finally live.** `setHighlightedConnector` / `connectorActivated` /
+`setConnectorLabels` all already existed in `PESvgEditor` and were wired to nothing — §6c even documented
+`connectorSelected` as needing "a select-by-id entry point PESvgEditor does not have". It had one. Both
+directions are connected now: clicking a row rings that connector **in every view** (you ask "show me pin 5"
+to see where it sits across views), and grabbing a handle selects the row. **Meta-lesson: before accepting a
+documented "blocked, needs an API that does not exist", grep for it.** The gap note was stale within one
+session, and the missing entry point was already implemented, tested-adjacent, and simply unconnected.
+
+**Shared decisions, so the two surfaces cannot disagree.** The dock renders `PELink::actionFor(cell)`; it
+does not re-derive a row's button from `Cell::state`. `PELink::problemsIn(rows, view)` is per-view (a chip on
+the PCB tab reporting the schematic's problems would send the user hunting for a pin that is not on the page).
+`PELink::pinRadius(doc)` was factored out of `realizeAll` so a click-placed pin and a batch-placed pin are the
+same size in the same view. `realizeAll(..., onlyView)` scopes the batch to one view.
+
+**Tests: 10 new goldens in `test_pesvgeditor` (76 total, all mutation-tested).**
+`link_actionForDrivesThePerViewRow`, `link_problemsInCountsOneViewOnly`, `link_pinRadiusScalesWithTheView`,
+`link_realizeOnlyViewLeavesTheOthersAlone`, `place_clickWritesPinAndAnchorWherePointed`,
+`place_escapeWritesNothing`, `place_refusesViewWithNoLayerGroup`, `place_undeclaredTerminalWritesPinOnly`,
+`chip_showsTheCountAndHidesWhenClean`, `panel_listsThisViewsConnectorsAndCountsProblems`.
+
+Five mutants, each killed by exactly the test that should kill it and nothing else: drop the `onlyView`
+filter → `link_realizeOnlyViewLeavesTheOthersAlone`; drop the view filter in `problemsIn` →
+`link_problemsInCountsOneViewOnly`; never hide the chip → `chip_showsTheCountAndHidesWhenClean`; neuter the
+place branch in `handlePress` → `place_clickWritesPinAndAnchorWherePointed`; skip the anchor write →
+`place_clickWritesPinAndAnchorWherePointed`.
+
+**Still open (honest):**
+1. **Undo.** Bulk `realizeAll` and the new place click both write raw DOM, so neither is reversible;
+   `reloadFromDocument` resets history. Reversible create/delete is S8. Until then a user who places 8 pins
+   cannot Ctrl+Z them — worth stating out loud rather than leaving to be discovered.
+2. **The literal click path** still needs manual GUI QA (no GUI automation here). The handler is
+   `placeConnectorAt`, which the goldens drive directly through `handlePress`, but the real dock→canvas
+   gesture is unverified by machine.
+3. **A stale-panel class of bug is guarded, not structurally impossible**: the dock acts on
+   `currentLinkEditor()`, so a future navigation path that forgets `retargetLinkPanel()` would write into the
+   view the user left. Every navigation path that exists calls it.
+4. **An fzp-only edit has no dirty flag.** `stampPlacedTerminal` relies on the same click having dirtied the
+   editor's svg. True for every path that exists; a future fzp-only edit needs its own flag.
+
+4. **An fzp-only edit has no dirty flag.** `stampPlacedTerminal` relies on the same click having dirtied the
+   editor's svg. True for every path that exists; a future fzp-only edit needs its own flag.
+
+### 6e. First real drive of the linker — highlight + defaults (2026-12-16, S10b)
+
+The user opened the parts editor and came back with two concrete reports. Both were real, both were small,
+and neither was where the symptom pointed.
+
+**"Highlight on canvas does not highlight the connection/shape it's linked to."** It highlighted nothing at
+all, in every view, by default. The amber highlight was drawn *inside* `drawTerminalHandles()`, whose first
+statement is `if (!m_terminalEditing || !m_scene) return;` — Terminal Mode ships off, so `setHighlightedConnector()`
+resolved the connector, set the member, called a function that returned immediately, and drew nothing. Two
+fixes:
+
+* `PESvgEditor::drawConnectorHighlight()` is now its own function, called from `drawTerminalHandles()`
+  **before** that early return. Terminal Mode is a question about draggable handles; it was never a question
+  about whether a selection is visible.
+* It rings **the graphic the connector is linked to** — `connectorNpin` first (the id the fzp's
+  `<p svgId="…"/>` names for this view), else the `connectorNterminal` locator rect — resolved through
+  `PEScene::sceneHitPath(node).boundingRect()` so a pad inside a transformed group rings where it is drawn,
+  not where its raw attributes say. Ring = cosmetic amber pen (one device px at any zoom) + a faint wash,
+  because a plated through-hole is authored `fill:none` with a thick stroke, and at fit-zoom a bare hairline
+  ring is two pixels of amber lost in copper. The box test is `width() > 0 || height() > 0`, never
+  `QRectF::isValid()` (that is false for any axis-aligned connector line — the same trap that once blanked
+  every horizontal line out of selection).
+* **No ring when the view has no graphic for that connector.** That state is `PELink::PinMissing`; drawing a
+  ring at a guessed position would be a lie, and the row already offers "Place pin here".
+
+**A second bug under it:** `updateSelectionVisual()` began with `if (m_selectedId.isEmpty() …) return;`, and
+`rebuildScene()` ends in that function — so *every* tab load or finished edit silently discarded the terminal
+handles as well as the highlight. Chrome refresh must never sit behind a selection guard.
+
+**"Set those on by default."** The dock now opens shown. `PELinkPanel::dockShownByDefault()` (key
+`partsEditorShowConnectorLinker`, default **true**) is the single source of the decision, and a deliberate
+hide is remembered — but only when `PEMainWindow::isVisible()`, because `QDockWidget` also fires
+`visibilityChanged(false)` when the *main window* is hidden or closed. Persisting that would have written
+`false` on every normal shutdown and silently un-done the new default for every later launch.
+
+**Tests: 3 new goldens (79 total, all mutation-tested).**
+`highlight_ringsLinkedGraphicWithTerminalModeOff` (drives the default state; asserts a ring enclosing the
+linked pad **and** an A/B pixel diff), `highlight_survivesRebuildAndIgnoresMissingPin` (rebuild keeps the
+ring; a missing pin gets none), `linkerDock_defaultsToShowAndRemembersAHide` (pins and restores the key).
+Mutants: drop the highlight call → geometry assert; create the ring but `setVisible(false)` → **passed** the
+geometry check (Qt lists invisible items) and died only on the pixel diff, which is why both halves stay;
+revert the selection guard → the rebuild golden; flip the dock default → the preference golden.
+
+

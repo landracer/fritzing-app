@@ -41,9 +41,13 @@
 > `undo_strokeRestoresWidth` + `undo_propertyAndTextContentRoundTrip` + `undo_redoAfterUndoAppliesForward` +
 > `undo_pushDropsRedoTail` + `undo_multipleEntriesInOrder` + `undo_clearEmptiesAndClearsDirty` +
 > `undo_noIdCollisionIdenticalNodes`, all mutation-tested — the S6 mutation class "move/resize/anchor/stroke/property
-> ignores the forward flag" fails its own golden, and a single move-undo mutation fails 5 of the 11). The legacy
-> self-paint stack is still frozen and wired into the app; the engine is NOT yet wired into the editor. **Next: S7
-> (shell wiring: PEMainWindow drives the engine, not the old renderer). Do NOT patch the old stack further.**
+> ignores the forward flag" fails its own golden, and a single move-undo mutation fails 5 of the 11).
+> **CORRECTION (verified 2026-12-16, supersedes the two sentences above):** the legacy self-paint stack is
+> **DELETED, not frozen** — `peselfpaintitem`, `peitemplan`, `peprimitivegeom` and `petransform` no longer exist on
+> disk and are gone from `pri/partseditor.pri`. `PESvgEditor` runs on `PEEngine::PEModel` today (`m_model`,
+> `pesvgeditor.h`), so **S7 / S7-wiring are DONE** and the engine is what the app ships. Everything from S6 down in
+> this block is history; the live TODO is the slices that follow (S8 authoring, S9 render+link, and the per-view
+> linker below). Do not go looking for the old renderer — it is not there.
 > **S6 meta-lessons:** (1) **The id-collision trap is STRUCTURALLY gone** — the entry stores a `PEGraphicsElement*`,
 > never a string id, so `undo_noIdCollisionIdenticalNodes` passes for the right reason. (2) **Move/Resize/Anchor/
 > Stroke/Property/TextContent are "existing-node" kinds** — they are idempotent across cycles because they rewrite
@@ -65,8 +69,247 @@
 > cascade is resolved ONCE at load and frozen, so a later `fill`/`font` edit writes raw; `selectedFillColor`/
 > `selectedFontSize` read `rawAttribute(...)` (the frozen state would show the load value, not the edit). (4) The old
 > `PEEdit::setStrokeWidth` returns false for a non-positive width, so undo cannot restore a width to 0 — the golden
-> encodes that (start at a non-zero authored width). **Now 76 tests.** The old `PESvgEditor`/`PEMainWindow` are still
-> wired to the frozen self-paint stack; rewiring them onto `PEModel` is the remaining S7 sub-task (S7-wiring).
+> encodes that (start at a non-zero authored width). **Now 76 tests in `test_peengine`.** *(Written when S7-wiring
+> was still open; it has since landed — `PESvgEditor` is now a thin shell over `PEModel`, see the correction above.)*
+
+> **S8 meta-lessons (the "clicking another view tab hangs for ages" freeze — FOUND, FIXED, GUARDED):** the
+> report was real and it was **one line**: the M3 ruler labels were painted in SCENE space with
+> `f.setPointSizeF(7.5 / scale)`. At PCB fit (`scale ≈ 21` on a 15-unit viewBox) that is **0.36 pt** — a
+> zero-pixel glyph run — and Qt's rasteriser spends **~3 s per label**. Measured on the exact reported part
+> (`sparkfun-connectors-rj45-8-pth-fix2.fzp`, 6 tabs): first PCB visit **51 048 ms** → after the fix **4 ms**;
+> every other tab was always ≤ 171 ms, which is why "only one tab hangs" and "it depends which tab I came
+> from" both sounded true. Fix = paint the labels in **DEVICE space** (`resetTransform()` + `mapFromScene`) at
+> a zoom-independent size behind a single seam, `PESvgEditor::rulerLabelPointSize(qreal zoomScale)`, so neither
+> legibility nor cost can degenerate with zoom. Golden `rulerLabelsStayLegibleAndBoundedAtHighZoom`.
+> **Now 54 tests in `test_pesvgeditor`.**
+> (1) **A tiny font is a PERFORMANCE bug, not just a legibility one.** `pointSizeF < ~1` under a large
+> transform does not merely "draw invisibly small" — it draws at the *correct* device height (the transform
+> scales it back up) while the glyph rasterisation path degenerates. Any `size / zoom` division in a paint path
+> is a smell: prefer resetting the transform and painting in device px, which the rulers now do for text while
+> ticks stay in scene space (a cosmetic pen has no such cliff).
+> (2) **`processEvents()`-based timing LIES.** My first rig timed a tab switch by pumping
+> `processEvents(AllEvents)` and reported a 50 s "switch"; the pump parks inside `g_main_context_iteration`
+> waiting on a *pending network socket* (the startup version check) while the UI is perfectly responsive — and
+> the dispatcher-level event filter I used to attribute it corrupted the heap (`glibc corrupted size vs.
+> prev_size`). Measure the real event loop and detect a stall with a **10 ms heartbeat timer** (a precise timer
+> can only be late when its own thread is busy or blocked, so a big gap *is* user-visible stutter). Both are
+> baked into the env-gated PE bench (`PE_BENCH_FZP` / `PE_BENCH_TABS` / `PE_BENCH_ROUNDS`; logs `sync` +
+> `repaint` per tab plus `GAP <n>ms gui-thread starved` lines).
+> (3) **`gdb -p` cannot attach here** (`/proc/sys/kernel/yama/ptrace_scope = 1`), so live stack-sampling is
+> dead — but **`coredumpctl dump -o core` + `gdb <bin> <core>` works without ptrace**, and that is how the
+> unrelated crash below got its stack. A non-root box still has a post-mortem path; use it before guessing.
+> (4) **A second, unrelated SIGABRT was riding along and polluting every measurement**: a `QNetworkReply` is a
+> **child of its `QNetworkAccessManager`**, so `networkReply->manager()->deleteLater();
+> networkReply->deleteLater();` destroys the parent first, frees the reply, then delivers the reply's own
+> deferred delete into freed memory (`~QNetworkAccessManager` → `_int_free` → abort). Fixed at both sites
+> (`src/version/versionchecker.cpp::finished`, `src/fapplication.cpp::gotOrderFab`) by deleting the **reply
+> first, then the manager**. It fired on any launch that reached the version feed, which is why some diagnostic
+> runs silently produced no log line at all — a crash masquerading as a measurement flake.
+> (5) **Mutation-test BOTH halves of a fix, and expect a headless harness to miss paint-COST bugs.** Mutant A
+> (restore `7.5/zoom` inside the seam) fails the pure size contract. Mutant B (bypass the seam in the paint
+> call) **survived** the first golden — because offscreen `QWidget::render()` does NOT reproduce the freeze
+> (334 ms with the bug vs 137 ms fixed): it needs the on-screen paint engine. So I dropped a tempting
+> `chrome(21x)/chrome(1x)` ratio assertion — it measured an *assumption* (chrome ink legitimately varies,
+> measured 314 px at 21x vs 1220 px at 1x with the fix) and the margin over the broken value (216 px) was a
+> guaranteed flake — and left the COST guarded by the app-bench numbers, documented in-place in the test.
+> Do not claim a timing golden you cannot make fail.
+> (6) **`QSettings` in a test binary resolves to `~/.config/Unknown Organization/test_pesvgeditor.conf`** (no
+> org/app names set — the AGENTS §5 trap) and that file OUTLIVES the process: my ruler test wrote
+> `partsEditorShowRulers=false` and permanently broke `rulerToggle_roundTripsPreference`'s "default is on"
+> assert in every *later* run. Any golden that toggles a persisted preference must **pin it on entry** (remove
+> the key so the real default applies) and **restore exactly what it found** (an unset value stays unset). The
+> suite is now run-state independent — verified green twice with the polluted conf left in place.
+> (7) **Separate open defect found while proving the fix, NOT yet fixed: ruler chrome is painted in
+> `drawBackground`, i.e. UNDER the artwork.** Measured with a 400×300-unit doc: chrome A/B-diffs 688 px at
+> zoom 1.5 and 645 px at 3, then **0 px from zoom 6 up** — once the art covers the viewport edge the rulers are
+> simply hidden, so at high zoom the user sees no ruler at all (the same "I see no measurement system" family of
+> reports). The honest fix is to move the tick marks + labels to `drawForeground`, but note AGENTS §5:
+> `grab()`/`render()` do NOT capture `drawForeground`, so the headless presence check has to move with it. The
+> new golden therefore uses a **part-sized** document (a real pcb viewBox), where the strip is not covered.
+> (8) **An automated run's wall-clock can be HUMAN THINK-TIME, not app cost.** I reported "startup is 5-10
+> minutes on this box" and it was false: `ModelBase::loadFromFile` (src/model/modelbase.cpp ~437) reports
+> unresolvable parts with a **modal `FMessageBox::exec()`**, so on this box the launch parks on that dialog
+> until a person clicks OK. Proof, measured end to end: an interactive launch sat on a `_NET_WM_STATE_MODAL`
+> window titled "Fritzing" from 12:11:22 to 12:14:04, and one `xdotool key Return` later (12:14:10) startup
+> completed and the main window appeared. The same launch with nobody to click reaches the bench in ~7 s.
+> **Fix:** `ModelBase::setModalReportsEnabled(bool)` (static, default true) — unattended runs clear it via env
+> `PE_BENCH_TABS` or `FRITZING_UNATTENDED` (set at the top of `FApplication::startup()`), and the missing list
+> goes to the debug log instead of a dialog, so the underlying library gap stays visible rather than being
+> papered over (`unable to find 2 part(s); modal report suppressed (unattended run)`). Interactive behaviour was
+> left untouched *at that point* (re-verified then: the modal still appeared and OK/Return still released it) —
+> see (9) for why that dialog is now impossible for shipped content. The tab
+> bench additionally sweeps strays now — `dismissStrayModals()` logs `MODAL <class> auto-dismissed: <text>` and
+> closes anything modal before each timed step, because a dialog that appears mid-walk lands its wait inside the
+> NEXT measured step as a huge, completely misleading cost. **Generalise: before accepting any wall-clock from
+> an unattended GUI run, prove no modal is up — a GUI process waiting on a click is indistinguishable from a
+> hang from the outside, and the numbers look plausible.** The ruler-fix numbers above are unaffected (they are
+> per-tab *paint* measurements taken after startup, and reconfirmed post-change: PCB at zoom 21 repaints in
+> 3-5 ms, 0 starvation gaps, all 18 suites green).
+> (9) **The `Unable to find 2 part(s)` startup dialog was a real loader bug — fixed at the source, because an
+> end user has nothing they can do about it.** Measured root cause: `PaletteModel::loadParts` skips
+> `:/resources/parts` whenever `parts.db` exists ("otherwise these will already be in the database"). That holds
+> for 46 of the 49 application parts shipped in the `.qrc`, but NOT for 3 that exist *only* inside the binary
+> (`v5NetLabelModuleID`, `NotoSchematicLogoTextModuleID`, `NotoBreadboardLogoTextModuleID` — none of them is in
+> `parts.db`, verified with sqlite). So on any box that has a `parts.db`, those ids never entered the reference
+> model, and the Core Parts bin — which references them — raised the modal. **Fix:**
+> `PaletteModel::loadMissingApplicationParts()` walks `:/resources/parts` and loads only module ids
+> `containsModelPart()` does not already know; it is called from `FApplication::loadReferenceModel` **after** the
+> db load. Placement is load-bearing twice: (a) `initParts`/`loadParts` run BEFORE `loadFromDB`, so calling it
+> any earlier cannot tell what is genuinely missing (it would re-load all 49 and let file copies override db
+> copies); (b) `PaletteModel::loadPart(path, /*update=*/false)` treats a repeat module id as an ERROR and raises
+> yet another dialog, so the db-supplied 46 must be recognised and skipped, not handed to it. Separately
+> `PaletteModel`'s constructors now set `m_reportMissingModules = false`: bins are app content, so the list goes
+> to the log instead of a modal; a user's own document keeps its report (MainWindow enables it on the *sketch*
+> model, which is a `ModelBase`, not a `PaletteModel`). The three dialogs inside `PaletteModel::loadPart`
+> (unreadable file / parse error / duplicate module id) are gated on `modalReportsEnabled()` too — same
+> click-wait-inside-a-load-loop trap. Verified on the live app rather than a unit test (no suite links the palette
+> model; its link closure is the whole app): an interactive launch with **no env vars** logs
+> `loaded application part 'v5NetLabelModuleID' … (absent from the parts database)` ×3, prints **zero**
+> `unable to find … part(s)` lines, and reaches its titled main window with 0 modal windows up. **Keep this
+> completeness probe:** diff every `moduleIdRef` in the shipped bins against (db ∪ `resources/parts/**` ∪
+> `parts/**`); after the fix what remains is `__spacer__` (not a part) and the `generic_*` / `mystery_part_*` ids
+> that `PartFactory::genFZP` synthesises at runtime, which resolve and never reach the report. Meta:
+> **`QStringLiteral` data is UTF-16, so `strings bin | grep` only finds it via `strings -el`** — I nearly decided
+> my change had not compiled.
+
+> **S9 meta-lessons (render-correctness on the wired engine + the connector LINK layer — DONE this session):**
+> two reported render bugs fixed and one missing feature built, all golden-tested in `test_pesvgeditor`
+> (**66 tests**, all 17 suites green) and re-verified in the running app.
+> **(1) PCB drill holes were painted over.** The layer-colour override decided *which ink exists* instead of
+> only *what colour it is*: `fillVis = haveOverride || …` forced a fill onto a `fill="none"` pad, so every
+> plated through-hole — which the library draws as an **annulus** (circle, `fill:none`, thick stroke; the empty
+> middle IS the drill) — became a solid disc. 694 of 1455 shipped pcb svgs author `fill:none`. Fix: authored
+> visibility always wins, the override only supplies colour. Golden `render_pcbPadHoleStaysSeeThrough`,
+> **mutation-tested** (restoring the `haveOverride ||` fails it with `drill hole painted over with #fffdde68`).
+> **(2) Schematic part labels were invisible.** SVG `font-size` is in the view's OWN user units and schematics
+> are authored in millimetres (`font-size='0.881944'`); `QFont` takes an integer size, so asking for that number
+> requests a ~1 px face and FreeType fails outright (`render glyph failed err=62`) — **draws literally nothing,
+> silently on screen**. Fix: resolve the em as `userSize * levelOfDetail` and paint in **device space** with
+> `setPixelSize` (the item has an identity transform, so the painter's world transform IS the view transform).
+> Golden `render_schematicLabelPaintsInk` is an **A/B diff** (part vs same part with every `<text>` deleted) plus
+> a glyph-height range and a message-handler capture of the font error — a bare ink count would have been
+> satisfied by the artwork. **Mutation-tested** (reverting to `setPointSizeF` → "deleting every `<text>` changed
+> 3 px"). Note this is *artwork* em sizing, not chrome labelling: guardrail **R1 still forbids dividing a chrome
+> label size by the zoom** (that division is the 51 s freeze).
+> **(3) The connector LINK layer — the "the old PE could tie schematic to pcb, this one can't" gap.** In
+> Fritzing there is no wire between views: one connector id ties them, declared as `<p layer=".." svgId=
+> "connectorNpin" terminalId="connectorNterminal"/>` and realized by a *named graphic* in each view's svg.
+> `PEMainWindow::connectorCountChanged` cloned `<connector>` + rewrote `<p svgId>` and wrote **nothing** into any
+> svg, so a from-scratch part with 8 pins had 8 declared-but-unrealized links. New pure unit
+> `src/partseditor/pelinkstatus.{h,cpp}` (`PELink::build` → per-connector × per-view `Linked / PinMissing /
+> AnchorMissing / NotInView / NoDocument`, plus `ensurePin`/`ensureTerminal`/`declareTerminal`/`clearTerminal`/
+> `realizeAll`) + thin view `pelinkwidget.{h,cpp}` wired as the **Links** tab in `PEMainWindow` (refreshed from
+> `reloadAllTabs`, `connectorCountChanged`, and each editor's `linkStateChanged`; status-bar nudge when a bump
+> creates unrealized links). Full contract in `docs/design/pe-engine-rewrite.md` §6c.
+> **S9 meta-lessons:** (a) **Terminals are a SCHEMATIC-view concept — measure before you demand them.**
+> 1004/1283 core schematic svgs carry `connectorNterminal`, only 3/1455 pcb svgs do, and **no** shipped fzp
+> declares a `terminalId` on copper; a dashboard that required an anchor per view would call nearly every
+> shipped part broken. Drive state from *declared vs present*, never an assumed shape
+> (`link_demandsAnchorsOnlyWhereDeclared`). (b) **A new `reloadFromDocument()` that only *preserved* the dirty
+> flag was wrong** — a raw-DOM write from outside the editor never touches the model's dirty flag, so there is
+> nothing to preserve; the reload must **set** it or the Save/Discard prompt won't fire and bulk-authored art
+> is lost on close. Caught by writing the golden *for the new method* (`reloadFromDocumentKeepsDirtyAndPicksUp-
+> ExternalWrites`, both halves mutation-tested) — a brand-new API gets a test before it gets trusted.
+> (c) **Never misfile authored art**: write into the declared layer group; an unknown group is a recorded
+> failure, never an append to `<svg>` root (root art is invisible to the layer filter — the exact bug class that
+> blanked the Icon tab). Created pins are annuli so the drill survives, sized off the view's own `viewBox`
+> (pcb ~17 units vs breadboard ~850 — one fixed radius is a dot in one and a blob in the other), and the batch
+> placement is deterministic (two runs ⇒ byte-identical output, or it isn't reproducible). (d) **Verify the
+> feature in the real app, not just headless**: `PE_BENCH_FZP` proved the Links tab is tab 6 of 7, logs
+> `0 unrealized link(s)` for the shipped resistor AND the RJ45 (no crying wolf), and `3 unrealized link(s)` for a
+> fixture with a declared-but-undrawn `connector2pin`; repaint 9–53 ms, no `GAP`/`MODAL`. (e) **I walked into two
+> traps this file already documents**: `pkill -f '<pat>'` killed my own shell **twice** (the pattern appeared later
+> in the same command line — kill by numeric PID instead), and a hand-built scratch `.fzp` blocked the parts-editor
+> open path because my regex splice left it **not well-formed XML** (`svgId="connector2pin"pin"`) and earlier
+> duplicated `moduleId="ResistorModuleID"` — validate a synthetic fixture (`xml.dom.minidom.parse`) before
+> blaming the app, and give it a unique id.
+> **S10 meta-lessons (the per-view LINKER — interactive, click-for-click; and two doc-accuracy corrections):**
+> the S9 Links tab was correct but the user rejected its SHAPE: *"not intuitive to work with… each page that
+> needs to link (breadboard, schematic, PCB) needs access to the linker on their tabs… click for click, similar
+> to the old PE. We can keep the Links tab as a great verification page."* The lesson generalises beyond this
+> feature: **verification and authoring are different jobs.** A whole-part audit table is the right tool for
+> "is this part whole?" and the wrong tool for "tie THIS pin out, here" — especially when the batch action
+> drops new art on a viewBox centre and makes the user drag it in afterwards (two jobs where the old tool
+> asked for one). Built: `PELinkPanel` in a `QDockWidget` (retargeted to the active view tab, so all three
+> views get linking without three copies of state — a **dock, not a tab, because linking happens while looking
+> at the canvas you are clicking on**), `PELinkChip` (one-line per-tab "3 links need placing — click to fix",
+> hidden at zero so it cannot decay into decoration), and `PESvgEditor` **place mode**
+> (`beginPlaceConnector` → next canvas click writes pad + declared anchor at exactly that point). Full
+> contract: `docs/design/pe-engine-rewrite.md` §6d. **Now 76 tests in `test_pesvgeditor`.**
+> (1) **Before accepting a documented "blocked: needs an API that does not exist", GREP for it.** S9 recorded
+> `connectorSelected` as unwired because "PESvgEditor has no select-by-id entry point" — but
+> `setHighlightedConnector`, `connectorActivated` and `setConnectorLabels` were all already implemented and
+> simply unconnected. The note was stale within one session. Both sync directions are live now.
+> (2) **The same doc lied about the bigger picture.** Its stop-block still said "the engine is NOT yet wired
+> into the editor, next: S7" and "the old self-paint stack is frozen" — in fact `peselfpaintitem` /
+> `peitemplan` / `peprimitivegeom` / `petransform` are **deleted** (absent from disk and
+> `pri/partseditor.pri`) and `PESvgEditor` runs on `PEEngine::PEModel`. Corrected in place. A stale TODO at
+> the TOP of the onboarding file is worse than no TODO: a fresh session obeys it.
+> (3) **My own claim "all 17 suites green" was wrong — 16 of 18.** `test_peengine` (76) and `test_pealign`
+> (26) are wired in `auto.pro` and I had never run them. Re-count the suite list from `auto.pro`'s SUBDIRS
+> every time; do not carry a count forward from a previous session's prose.
+> (4) **Put the decision in the pure unit, then let BOTH surfaces render it.** `PELink::actionFor/actionLabel`
+> (what a row offers), `PELink::problemsIn(rows, view)` (per-view count — a pcb chip reporting the
+> schematic's problems sends the user hunting for a pin that is not on the page), and `PELink::pinRadius(doc)`
+> (factored out of `realizeAll` so a click-placed and a batch-placed pin are the same size). If two widgets
+> each re-derive `Cell::state`, they will disagree.
+> (5) **A mode needs an exit before it needs anything else.** Place mode disarms on `Escape`, on
+> `setDocument` (an armed placement belongs to the document it was armed on, or a pending click lands a pin
+> in the wrong svg), and before the hit test in `handlePress` (the user said "put this pin here"; a shape
+> under the cursor must not steal the click). `place_escapeWritesNothing` asserts the cancel is INERT — the
+> next click must not be a belated pin.
+> (6) **Five mutants, each killed by exactly its own test:** drop the `realizeAll(..., onlyView)` filter →
+> `link_realizeOnlyViewLeavesTheOthersAlone` (which byte-compares the untouched views); drop the view filter
+> in `problemsIn` → `link_problemsInCountsOneViewOnly`; never hide the chip → `chip_showsTheCountAndHidesWhenClean`;
+> neuter the place branch → `place_clickWritesPinAndAnchorWherePointed`; skip the anchor write → same test.
+> (7) **GUI verification with a tab-bench harness fights you.** The bench switches tabs ~1/s, so synthetic
+> clicks and "what tab is showing" disagree by the time you capture; and `import -window root` fails on this
+> box's 9840×3840 virtual desktop (ImageMagick 8000px limit) — grab by window id. A "stray text over the
+> canvas" I chased was **the Links page's own content bleeding through** during a WM resize that raced the
+> bench's tab switching (the exact same string + clipped column identified it), i.e. stale backing store, not
+> a layout bug. Identify an artifact by its CONTENT before theorising about its cause.
+> **Still unverified (honest):** the dock's live appearance and the literal dock→canvas place click (the
+> handler `placeConnectorAt` is driven directly by goldens through `handlePress`). Undo still waits on S8:
+> both bulk `realizeAll` and the place click write raw DOM and `reloadFromDocument` resets history, so a user
+> who places 8 pins cannot Ctrl+Z them — say this out loud rather than let a user discover it.
+
+> **S10b meta-lessons (first real user drive of the linker: two reported defects, both fixed, 79 tests):**
+> the user opened the PE, and reported (a) *"I had to toggle linker in view — set those on by default"*, and
+> (b) *on the PCB tab, the linker's right-click "highlight on canvas" — I don't see it highlight the
+> connection/shape it's linked to*. Both were real and both were one-line-class bugs:
+> (1) **The highlight drew literally nothing in the default state of every view.** It was drawn from inside
+> `drawTerminalHandles()`, which opens `if (!m_terminalEditing || !m_scene) return;` — Terminal Mode is OFF by
+> default, so the amber "highlighted" styling it applies was unreachable and `setHighlightedConnector()` had
+> no other drawing path. Fixed by lifting the highlight into its own `drawConnectorHighlight()`, called from
+> `drawTerminalHandles()` BEFORE that early return, and making it ring **the graphic the connector is linked
+> to** (`connectorNpin`, else the `connectorNterminal` locator rect, resolved with
+> `PEScene::sceneHitPath(node).boundingRect()`) instead of a marker dot of the editor's own invention — the
+> user asked to see the linked shape, so the ring must land on the art the fzp names. A connector with no
+> graphic in this view gets NO ring (that is `PinMissing`; the honest answer is the row's "Place pin here").
+> (2) **A second, older bug sat underneath it:** `updateSelectionVisual()` returned early when nothing was
+> selected, before repainting ANY chrome — and `rebuildScene()` ends in that function, so **every** tab load
+> or edit silently dropped the terminal handles as well as the ring. Any "chrome vanishes after I switch
+> tabs / finish an edit" report is this shape: chrome refresh parked behind a selection guard.
+> (3) **Both halves of the new golden are load-bearing, proven by mutants.** Mutant "don't call
+> `drawConnectorHighlight()`" died on the geometry assert; mutant "create the ring but `setVisible(false)`"
+> PASSED the geometry check (Qt's `items()` still lists an invisible item) and was caught **only** by the
+> A/B pixel diff — so keep the ink check even though it looks redundant. Mutant "revert the selection guard"
+> died on `highlight_survivesRebuildAndIgnoresMissingPin`, mutant "flip the dock default" died on
+> `linkerDock_defaultsToShowAndRemembersAHide`. **Now 79 tests in `test_pesvgeditor`.**
+> (4) **A default-on panel needs a hide-guard, or the default silently dies.** `QDockWidget` fires
+> `visibilityChanged(false)` when the MAIN WINDOW is hidden or closed, so persisting that signal wrote
+> `false` into the preference on every normal shutdown and the panel would have come back hidden forever.
+> Guard: persist only `if (isVisible())`. The read lives in one pure place (`PELinkPanel::dockShownByDefault`,
+> key `partsEditorShowConnectorLinker`, default true) so the shell cannot invent a second opinion; the golden
+> pins/restores the key (AGENTS §5 pollution trap).
+> (5) **A feature the user cannot find is a feature that does not exist.** The dock was hidden "so a panel
+> nobody needs doesn't tax every part" — but the thing it taxes is the user's attention on the ONE panel
+> that acts on the canvas in front of them, and the cost of finding it is paid on every part, finished or
+> not. Default-on + remember an explicit hide is the cheaper bargain for any tool panel.
+
+
+
+
 
 > The self-paint / sole-renderer / integration-plan docs below are **historical** — they describe the
 > architecture being replaced. Everything in §1b below is **frozen legacy context** (it documents the
@@ -693,6 +936,13 @@ Top-level:
     self-paint stack with a proper typed-tree + inherited-`LayoutState` + transform-chain `RenderState`
     engine (`src/partseditor/peengine/*`), modeled on lunasvg/ThorVG/nanosvg. **Start any parts-editor
     task here.** The three docs below are the *historical* stack it replaces.
+  - **`docs/design/pe-performance-guardrails.md`** — **binding before touching any parts-editor paint
+    path.** The measured tab-switch freeze (**51 048 ms → 4 ms**) and the rules that keep it fixed: never
+    derive a font size from the zoom (single seam `PESvgEditor::rulerLabelPointSize`), paint chrome in
+    device space, never block on the user inside a load/paint loop, and keep `boundingRect()` covering
+    what `paint()` emits. Carries the app-bench command, the current per-tab repaint baseline, and the
+    measurement traps (`processEvents` timing lies, a modal looks exactly like a hang, detached GUI
+    processes get reaped by the harness).
   - `docs/design/vector-editor.md` — *(historical; superseded by `pe-engine-rewrite.md`)* spec that
     scoped the editor's feature surface (library-at-hand + in-app vector editing + SVG round-trip;
     svgedit/Inkscape as references). Keep its feature list as what-to-build; the *how* is the rewrite.
