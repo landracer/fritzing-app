@@ -24,7 +24,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 namespace PEEngine {
 
 // A container that groups/defines but never paints a selectable leaf of its own.
-static bool isNonSelectableContainer(const QString & tag) {
+bool PEScene::isNonSelectableContainer(const QString & tag) {
     const QString t = tag.toLower();
     return t == QLatin1String("defs") || t == QLatin1String("symbol")
         || t == QLatin1String("marker") || t == QLatin1String("clippath")
@@ -105,7 +105,7 @@ static void collectEditable(PEElement * e, QVector<PEGraphicsElement *> & out) {
     for (auto & c : e->children()) {
         auto * ce = dynamic_cast<PEElement *>(c.get());
         if (ce == nullptr) continue;                 // a text run is not a unit
-        if (isNonSelectableContainer(ce->tagName())) continue;  // boundary: do not descend
+        if (PEScene::isNonSelectableContainer(ce->tagName())) continue;  // boundary: do not descend
         if (PEScene::isEditable(ce))
             out.push_back(static_cast<PEGraphicsElement *>(ce));
         else

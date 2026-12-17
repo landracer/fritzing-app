@@ -67,6 +67,11 @@ public:
     // Is this node a selectable leaf (geometry/text that paints, not a paint-server
     // / defs / marker / clip / mask container, and not hidden / pointer-events:none)?
     static bool isEditable(const PENode * node);
+    // A container that groups/defines but never paints a selectable leaf (defs/symbol/
+    // marker/clipPath/mask/gradient/pattern/stop/filter). Used by callers walking the
+    // tree so the painted set and the selectable set stay identical.
+    static bool isNonSelectableContainer(const QString & tag);
+
 
     // The node's own LOCAL hit geometry: localPath()/localBounds() unioned with the
     // fill path STROKED at stroke-width (so hairlines are clickable) and, for text,

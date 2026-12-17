@@ -27,10 +27,12 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QStringList>
 #include <QPointF>
 #include <QVector>
+#include <QMap>
 #include <QRectF>
 #include <QSettings>
 
 #include "pealign.h"
+#include "peengine/pemodel.h"
 
 class QGraphicsScene;
 class QGraphicsView;
@@ -39,38 +41,100 @@ class QGraphicsLineItem;
 class QGraphicsEllipseItem;
 class QLabel;
 class QVBoxLayout;
-
-// The clean-parts-editor surface (docs/design/pe-selfpaint-renderer.md, endpoint of pe-sole-renderer.md).
-//
-// Sole self-paint renderer + editing surface. The DOM is decomposed by PEItemPlan::plan: a group containing
-// editable id'd primitives is descended so each (pad, hole, track, ...) becomes its own PESelfPaintItem
-// (id under data(0)) that can be hit-tested and moved, while a group of opaque id-less art (breadboard body,
-// deferred path/text) becomes one non-selectable PESelfPaintItem that paints its whole subtree -- never both
-// for the same subtree, so no element is painted twice. Before binding, each planned element's inherited
-// transform is flattened into absolute geometry (PETransform::flatten, idempotent), so each item paints its
-// decoded QPainterPath at the identity transform and its boundingRect agrees with the painted geometry.
-// Editing mutates the element's geometry attributes in the owned QDomDocument (by id) and rebuilds -- so the
-// picture is always exactly what the document says. Selection shows a dashed outline (from
-// PEPrimGeom::localBounds). A body-drag PREVIEWS by offsetting the item's position and on release commits the
-// move to the DOM. A grip-drag PREVIEWS by live-writing the resized box into the DOM (resizeTo) so the shape
-// grows from the grabbed edge rather than sliding, and commits on release. A <path> is edited via its decoded
-// anchors. Undo/redo replays move deltas and resize from/to boxes exactly.
 class PESvgEditorView;   // the QGraphicsView subclass in the .cpp; typed member below needs the name
+
+// The clean-parts-editor surface, now driven by the engine (docs/design/pe-engine-rewrite.md).
+//
+// The raw QDomDocument is the single source of truth. `PEModel` (peengine/pemodel) loads it into a typed
+// tree (PEDocument::load: cascade + transform resolved ONCE per node, per-leaf ids minted by tree order),
+// turns each editable leaf into a SELECTABLE unit (PEScene::hitTest -> the live node HANDLE), applies every
+// edit as a PEEdit primitive on that handle, and replays undo/redo on the SAME handle. Because each typed
+// node is bound to the QDomElement it was loaded from (the S7 DOM-back-pointer keystone), a PEEdit write
+// lands on the raw file too -- so a save round-trips the file faithfully. No transform is ever baked into
+// coordinates; the leaf's local geometry is mapped by composedTransform at BOTH paint and hit-test, so what
+// you select is exactly what you see regardless of authoring.
+//
+// Rendering: rebuildScene() walks the typed tree and creates one PELeafItem per editable leaf, painting its
+// local localPath()/text box mapped through composedTransform (and recoloured to the canonical PCB layer
+// colour it lives in). Editing is attribute-level on the engine primitive (moveBy/resizeTo/editPathAnchor/
+// stroke/property). A body-drag PREVIEWS by offsetting the leaf item and commits the move on release; a
+// grip-drag live-writes the resized box; a <path> is edited node by node via its decoded anchors. Undo is
+// handle-keyed on the engine (PEUndo) -- the legacy findById collision trap is structurally impossible.
+//
+// AUTHORING (create/delete/duplicate/insert/terminal re-anchor) is a DOM structural change. Because it can
+// reorder/re-mint the typed tree, it re-loads the typed tree from the edited DOM and re-resolves selection
+// by id; authoring is the legacy replay-by-id pattern ported onto PEModel (see the .cpp createGraphic/...).
 class PESvgEditor : public QWidget
 {
 	Q_OBJECT
 	friend class PESvgEditorView;   // the view paints the ruler overlay + keeps the M2 dim overlay aligned
+
 
 public:
 	explicit PESvgEditor(QWidget * parent = nullptr);
 	~PESvgEditor() override;
 
 	void setDocument(const QDomDocument & doc, const QString & svgLabel);
+	// Re-read the typed tree from the document this editor already holds, after an OUT-OF-BAND write to it
+	// (the Links dashboard realizing missing pins writes raw QDom through a handle on the same node tree).
+	// Unlike setDocument this marks the document DIRTY (and never clears a flag already set): the write it
+	// is picking up is itself an unsaved edit, and a clean flag here would let the user close the tab and
+	// silently lose the art just drawn -- isDirty() is what gates the Save/Discard prompt. Note the raw
+	// DOM write does NOT touch the model's own dirty flag, so preserving wasDirty is not enough; the
+	// caller is declaring "something changed", which is what markDirty means. Pass false only for a pure
+	// refresh that genuinely wrote nothing.
+	// The undo history is reset -- bulk link authoring writes raw DOM, not engine ops, so it has no
+	// reversible op to record yet (see pe-engine-rewrite.md S8).
+	void reloadFromDocument(bool markDirty = true);
 	void setConnectors(const QStringList & connectorIds);   // the view's connector ids, for terminal-handle authoring (C)
-	void setTerminalEditing(bool on);                       // show the draggable terminal handles (File > Terminal Mode)
+	// Display labels for the handles (connector id -> short text, e.g. "1", "GND"). A canvas of anonymous red
+	// dots is not an affordance on an 8-pin part: the user has to see WHICH handle is which. Unset ids fall
+	// back to their numeric suffix.
+	void setConnectorLabels(const QMap<QString, QString> & labels);
+	void setTerminalEditing(bool on);                       // show the draggable terminal handles (Terminal Mode)
+	// Read back the mode the shell just asked for. A shell that owns a checkbox for this must sync it from
+	// the editor, not keep its own copy -- two truths is how a checkbox ends up ticked with no handles.
+	bool isTerminalEditing() const { return m_terminalEditing; }
 	// The visible handle position for connector @p cid: its stored terminal centre if one exists, else the
 	// centre of its svg pad (the id the FZP references as svgId="connectorNpin"), else false (nothing to show).
 	bool terminalHandlePos(const QString & cid, QPointF * pos) const;
+	// True when this connector has a real terminal rect in THIS view (an anchored link) rather than a handle
+	// merely seeded on its pad. Drives filled-vs-hollow handle styling.
+	bool isTerminalAnchored(const QString & cid) const;
+	// Ring one connector's handle without selecting anything -- the dashboard's "show me connector 5".
+	void setHighlightedConnector(const QString & cid);
+	QString highlightedConnector() const { return m_highlightedConnector; }
+	// Realize a link the fzp declares but this view has not drawn yet (the from-scratch case): create the
+	// connector's pad graphic in this view's layer group at @p scenePoint. False, having written nothing, if
+
+	// the layer group is missing. Emits linkStateChanged() so the shell re-reads PELink::build.
+	bool createPinFor(const QString & cid, QPointF scenePoint, qreal radius);
+	// Drop this connector's terminal locator in this view (the old PE's removeTerminalPoint), returning the
+	// link to AnchorMissing so it can be placed again.
+	bool clearTerminalFor(const QString & cid);
+
+	// ---- interactive link placement (the per-view linker's "click for click") ----------
+	// Arm placement for one connector in THIS view: the next canvas click realizes the link EXACTLY
+	// where the pointer is. This is what the batch realizeAll() could never do -- it drops new pins on a
+	// viewBox centre and asks the user to drag them in afterwards, which is two jobs where the old PE
+	// asked for one. When the fzp declares a terminalId for this view, the same click writes the anchor
+	// too, so one click finishes the link instead of leaving an AnchorMissing behind.
+	void beginPlaceConnector(const QString & cid, const QString & terminalId);
+	void cancelPlaceConnector();
+	QString placingConnector() const { return m_placeCid; }
+	// The armed connector's terminal id, so a shell can re-arm the same row without re-reading the fzp.
+	QString placingTerminalId() const { return m_placeTerminalId; }
+	// Realize the link right now at a scene point (what place mode calls on click, and what a test can
+	// drive directly). False, having written nothing, when this view has no layer group to author into:
+	// art outside a layer group is invisible to the layer filter, so it is refused, never misplaced.
+	bool placeConnectorAt(const QString & cid, const QString & terminalId, QPointF scenePoint);
+
+	// ---- the per-tab status chip ------------------------------------------------
+	// Show (or hide) the "N links need placing" strip over this view's canvas. The count is the shell's
+	// PELink::problemsIn result for THIS view -- the editor has no business deciding what a broken link is.
+	// 0 hides the chip, so a finished part shows nothing rather than decoration to be ignored.
+	void setLinkProblemCount(int n);
+	int linkProblemCount() const { return m_linkProblems; }
 	// The svgLabel setDocument was given is ViewLayer::viewIDXmlName() of the view this editor shows, so
 	// the editor can name its own view without the shell having to say so twice (it is UnknownView for a
 	// bare openSvg() load, which has no part-view semantics at all).
@@ -93,6 +157,13 @@ public:
 	QPointF sceneCentreForZoom() const;
 	// The id currently selected ("" when nothing is), so a shell can enable "Delete"/"Rename" honestly.
 	QString selectedId() const { return m_selectedId; }
+	// The currently selected node (nullptr if none) -- the handle by which the editor edits, no id needed.
+	PEEngine::PEGraphicsElement * selected() const { return m_model.selected(); }
+	QRectF selectionRect() const;
+	// The engine (typed-tree) scene box of the leaf whose id == id (empty if none) -- what the editor selects/renders.
+	QRectF sceneBoundsOf(const QString & id) const;
+	// Scene-space anchors of the currently-selected <path> (empty if not a path) -- node-edit handle.
+	QVector<QPointF> anchorGrips() const;
 
 	// ---- R4: zoom ----------------------------------------------------------------
 	// There used to be no zoom at all: fitToWindow() was the only transform, and it fits the ART. Part
@@ -167,6 +238,14 @@ public:
 	// so it stays a hairline at any zoom. (It was previously a non-cosmetic SCENE-space pen that grew to a
 	// ~10-20px blue "block" at fit-zoom -- the contract this constant + its golden pin.)
 	static constexpr qreal kCursorTickPenPx = 1.0;
+	// The point size a ruler label is drawn at, in DEVICE space. It is deliberately INDEPENDENT of zoom:
+	// the labels are painted with the painter transform reset (see PESvgEditorView::rulerStrip), so the size
+	// the user reads never changes and -- crucially -- can never degenerate. The old code painted labels in
+	// SCENE space with size 7.5/zoom, which at PCB zoom (fit ~21x on a 15-unit viewBox) became 0.36 pt: a
+	// zero-pixel glyph run that Qt rasterises at roughly three seconds PER LABEL. Measured: 47 s inside one
+	// ruler strip with the GUI thread frozen solid, which is what the user saw as "clicking another view tab
+	// hangs for ages". A zoom-independent size makes that class of freeze structurally impossible.
+	static qreal rulerLabelPointSize(qreal zoomScale);
 	// The cached hover point in svg user units, and whether the pointer has hovered at all -- read by the
 	// view's overlay to draw the live cursor coordinate on the rulers.
 	bool hasHover() const { return m_hasHover; }
@@ -333,7 +412,7 @@ public:
 	// de-collision rule is unit-testable without a GUI, and shared by the shell's Save As and Save-as-new.
 	static QString uniquePartFile(const QString & currentPath);
 
-	const QDomDocument & document() const { return m_doc; }
+	const QDomDocument & document() const { return m_model.document(); }
 	QString currentFilepath() const { return m_filepath; }
 	void setFilepath(const QString & path) { m_filepath = path; }
 
@@ -360,6 +439,21 @@ Q_SIGNALS:
 	void selectionResized();
 	void dirtyChanged(bool dirty);
 	void undoRedoChanged();
+	// Terminal Mode: the connector-to-view LINK changed (a terminal was dragged, cleared, or a missing pin was
+	// created). The shell re-reads PELink::build and refreshes the Connectors dashboard / status line.
+	void linkStateChanged();
+	// Two-way sync with the Connectors dashboard: the user grabbed a connector's handle here, so the shell
+	// selects that connector's row (the reverse direction is setHighlightedConnector).
+	void connectorActivated(const QString & connectorId);
+	// A place-mode click landed: the svg is written, and the shell must stamp terminalId onto the fzp <p>
+	// (the editor owns the view svg, the shell owns the fzp). terminalId is empty when this view declares
+	// no anchor, or when writing one failed -- in either case nothing is claimed that did not happen.
+	void connectorPlaced(const QString & connectorId, const QString & terminalId);
+	// Place mode disarmed WITHOUT placing (Escape, a re-arm, or a view switch) so the panel can clear the
+	// armed row instead of leaving a button looking live.
+	void placeModeCancelled();
+	// The per-tab link chip was clicked -- the shell opens the linker dock for this view.
+	void linkChipClicked();
 	void saved(const QString & path);            // emitted after a successful saveToPath
 	// R2: the pointer's scene position in svg user units, alongside the same position pre-formatted for
 	// the current unit. Kept as raw px too so a shell that wants the numbers (a future field editor)
@@ -381,22 +475,16 @@ protected:
 	void resizeEvent(QResizeEvent * event) override;
 
 private:
-	// The view (PESvgEditorView) calls the public handle* with scene-space points.
+	// The view (PESvgEditorView) calls the public handle* with scene-space points; no DOM/id is consulted.
 
-	// Mint a unique id onto every editable id-less leaf primitive in m_doc (called from setDocument before
-	// the first rebuild). Turns legacy id-less art into individually-selectable shapes; see the definition
-	// for the full rationale. Idempotent: an element that already has an id is never touched.
-	void normalizeIds();
-
-	QDomElement selectedElement() const;         // element for m_selectedId (null if none)
-	void updateSelectionVisual();                // (re)draw the dashed outline over the selection
-	void updateDimOverlay();                     // M2: refresh the on-canvas W/H + origin overlay for the selection
+	// M2: refresh the on-canvas W/H + origin overlay for the current selection (empty when nothing selected).
+	void updateDimOverlay();
 
 	// ---- R3 internals -------------------------------------------------------------
-	// The boxes to snap AGAINST: every planned, editable, visible unit's absolute bounds except the
-	// selected element's own. Built off PEItemPlan so the candidate set is exactly "the graphics the user
-	// can see and select" -- an opaque art group is not a thing you align to (it has no honest id'd box),
-	// and the moving element must never snap to itself.
+	// The boxes to snap AGAINST: every editable, visible typed leaf's absolute (scene) bounds except the
+	// selected element's own. Built off the typed tree so the candidate set is exactly "the graphics the
+	// user can see and select" -- an unselectable group is not a thing you align to, and the moving element
+	// must never snap to itself.
 	QVector<PEAlign::SnapTarget> snapTargets() const;
 	// (Re)draw the guide lines for m_snapGuides, clearing them when the list is empty. Cosmetic pen, so a
 	// guide stays one screen pixel wide at any zoom, and it sits above the art and the marquee.
@@ -408,10 +496,10 @@ private:
 	// Clear the snap state + chrome at the end of a drag (called from handleRelease / setDocument).
 	void clearSnapState();
 
-	// Slice D selection chrome: the 8 marquee grips (4 corners + 4 edge midpoints) around the selected
-	// element's bounds, and (for a <path>) its decoded segment anchors as node grips. All in scene coords
-	// (elements are flattened to absolute, so these are directly scene points). handlePress routes a grabbed
-	// grip to resizeTo, a grabbed node to editPathAnchor, and a body press to the smallest-area body select.
+	// Selection chrome: the 8 marquee grips (4 corners + 4 edge midpoints) around the selected element's
+	// scene bounds, and (for a <path>) its decoded segment anchors as node grips (also in scene coords --
+	// the engine maps each local anchor through composedTransform). handlePress routes a grabbed grip to
+	// resizeSelectedTo, a grabbed node to editSelectedAnchor, and a body press to the smallest-area select.
 	enum Grip {
 		GripNone        = -1,
 		GripLeft        = 1 << 0,
@@ -425,19 +513,23 @@ private:
 		DimOrigin       = 1 << 6
 	};
 	// The scene-space handles: a grip is (mask, small square rect); a node grip is (index>=0, point).
-	// Resize grips are drawn only for kinds PEPrimGeom::isResizable accepts (rect/ellipse/line/polyline/
+	// Resize grips are drawn only for kinds PEEdit::isResizable accepts (rect/ellipse/line/polyline/
 	// polygon). A <circle> is round (single r) so it has no honest per-axis box resize and shows no grips --
 	// it is move-only; a <path> is edited node by node via anchorGrips().
 	struct GripHandle { int mask; QRectF rect; };
-	QVector<GripHandle> resizeGrips() const;      // 8 handles over localBounds(selectedElement())
-	QVector<QPointF> anchorGrips() const;         // path anchors of the selection (empty if not a path)
+	QVector<GripHandle> resizeGrips() const;      // 8 handles over the selected leaf's scene box
 	// Which resize-grip mask covers the scene point (GripNone if none).
 	int hitResizeGrip(const QPointF & scenePoint) const;
 	// Which anchor node index is at the scene point within tolerance (user units), -1 if none.
 	int hitAnchorGrip(const QPointF & scenePoint, qreal tolerance) const;
 
-	// The marquee rect (selected element's absolute bounds) in scene coords, or empty if none.
-	QRectF selectionRect() const;
+	// The marquee rect (selected element's scene bounds) in scene coords, or empty if none.
+
+	// (Re)draw the selection marquee + grip/node handles over the current selection (empty when none).
+	void updateSelectionVisual();
+	// Mirror the model's selection id into m_selectedId and notify undo/redo enablement.
+	void syncSelection();
+
 
 	// ---- Terminal authoring (roadmap C) -----------------------------------------
 	// (terminalHandlePos is public -- see above; the shell and tests read the handle position through it.)
@@ -447,50 +539,19 @@ private:
 	QDomElement terminalLayerGroup() const;
 	// (Re)draw the terminal-handle dots from the current connector set + stored terminals. No-op when off.
 	void drawTerminalHandles();
+	// (Re)draw the "highlight on canvas" ring for the connector the linker picked. This is deliberately NOT
+	// part of drawTerminalHandles(): that function returns early when Terminal Mode is off, so routing the
+	// highlight through it drew literally nothing in the default state (reported as "highlight on canvas
+	// does not highlight anything"). The ring goes round the graphic the connector is LINKED to in this
+	// view, so what lights up is the thing the link points at, not a marker of the editor's own invention.
+	void drawConnectorHighlight();
+	// Scene box of the graphic @p cid is linked to in THIS view -- its connectorNpin pad, else its
+	// connectorNterminal locator rect. False when this view has no graphic for it yet (PELink::PinMissing).
+	bool connectorGraphicBox(const QString & cid, QRectF * box) const;
+	QString handleLabelFor(const QString & cid) const;    // label text for a handle (name, else numeric suffix)
 
-	// One undoable edit. The tag picks which fields apply: Move stores a translation delta (undo = -delta);
-	// Resize stores the box before (undo) and after (redo); Anchor stores which segment moved and its anchor
-	// before (undo) and after (redo); Create and Delete store the element itself (see below).
-	// Replay/undo just apply the stored before/after.
-	struct UndoEntry {
-		// Create and Delete are NOT replayable by id lookup, because after a delete the element is not in
-		// the document to find, and after a create an undo has to REMOVE it. So they carry the element
-		// (a shallow clone plus its recorded parent index) and reverse themselves by re-inserting or
-		// removing that clone. Id-based kinds leave `element` null and are unaffected.
-		enum class Kind { Move, Resize, Anchor, Create, Delete, Stroke, MoveToLayer, Property, Terminal };
-		Kind kind = Kind::Move;
-		QString id;
-		QPointF delta;              // Move (applied forward on redo, negated on undo)
-		QPointF termFrom, termTo;   // Terminal: the connector terminal point before (undo) / after (redo)
-		QRectF  from, to;           // Resize (restore `from` on undo, apply `to` on redo)
-		double  strokeFrom = 0.0;   // Stroke (restore on undo)
-		double  strokeTo = 0.0;     // Stroke (apply on redo)
-		// Property: a generic named presentation attribute (font-size, font-family, text content via the
-		// sentinel). Stores the raw before/after strings so undo/redo set the attribute (or text node)
-		// directly and exactly, with no type-specific replay logic.
-		QString attrName;
-		QString attrFrom;
-		QString attrTo;
-		int     segmentIndex = -1;  // Anchor
-		QPointF anchorFrom;         // Anchor (restore on undo)
-		QPointF anchorTo;           // Anchor (apply on redo)
-		QDomElement element;        // Create / Delete: the element being added or taken away
-		int     parentIndex = -1;   // Create / Delete: its position among the parent's element children
-		// The parent the element lived in, tracked weakly. It MUST be the live node: the DOM shares one
-		// node tree across m_doc and the rebuild copy, so a node reached through either handle still
-		// identifies the right group -- whereas re-deriving "the layer group" from the layer map during
-		// undo can only guess, and would happily restore a deleted graphic into a DIFFERENT group,
-		// silently reordering the part.
-		QDomElement parent;
-		// MoveToLayer: the layer group the element moved INTO and its slot there. `parent`/`parentIndex`
-		// already record the FROM group + slot; these add the TO group + slot so both directions replay
-		// exactly (redo = toGroup/toInt, undo = parent/parentIndex). Tracked as live nodes like `parent`.
-		QDomElement toGroup;
-		int         toIndex = -1;
-	};
-
-	// Push an edit onto the undo stack (dropping any redo tail) and signal dirty/undo-redo changed.
-	void pushUndo(const UndoEntry & e);
+	// Find the typed leaf in the model's current tree whose id == id (null if none).
+	PEEngine::PEGraphicsElement * selectedNode() const;
 
 	bool m_needInitialFit = false;
 
@@ -498,24 +559,33 @@ private:
 	// QGraphicsView transform is derived from it.
 	qreal m_zoom = 1.0;
 	// Whether the view is showing the fitted scale. Starts FALSE: "at fit" is a fact that only
-	// fitToWindow() can establish, and a fresh editor has not fitted anything. Defaulting it to true
-	// would let zoomedFromFit() report "you are at fit" for a view that never fitted, and would make the
-	// fit->zoomed transition unassertable (the flag would already be true before the first zoom).
+	// fitToWindow() can establish, and a fresh editor has not fitted anything.
 	int m_fitState = 0;
             // 0 = never fitted, 1 = at fit, -1 = zoomed away from fit
+
+	// The engine model (typed tree + selection + handle-keyed undo). m_selectedId mirrors its selected leaf
+	// id (so signals/readouts read it), and m_dirty mirrors its dirty flag.
+	PEEngine::PEModel m_model;
+	bool m_dirty = false;
+	QString m_selectedId;   // == m_model.selectedId(); "" when nothing is selected.
+
+	// The view's own view id (cached from setDocument's label; ViewLayer::viewIDXmlName reverse).
+	int m_viewId = 0;   // a ViewLayer::ViewID, kept as int to avoid pulling viewlayer.h into this header
 
 	QGraphicsScene * m_scene = nullptr;
 	class PESvgEditorView * m_view = nullptr;   // declared before use; see the class at the top of the .cpp
 	QGraphicsRectItem * m_selection = nullptr;   // dashed marquee
 	QVector<QGraphicsRectItem *> m_handles;        // the visible grip/node squares (zoom-independent)
-	// M2: on-canvas dimension overlay (W/H labels + origin crosshair). Drawn zoom-independent from scene
-	// coords (see PESvgEditorView::paintEvent), so they need no per-zoom rebuild -- they're refreshed on a
-	// selection/commit change. Owned by the editor, not the scene, so rebuildScene()'s m_scene->clear() can
-	// never free them out from under the overlay paint.
+	// M2: on-canvas dimension overlay (W/H labels + origin crosshair). Owned by the editor, not the scene,
+	// so rebuildScene()'s m_scene->clear() can never free them out from under the overlay paint.
 	class PEDimOverlay * m_dimOverlay = nullptr;
+	// The per-tab link status strip. A child of the VIEW (not the scene) so rebuildScene()'s
+	// m_scene->clear() can never delete it -- the same reason m_dimOverlay is not a scene item.
+	class PELinkChip * m_linkChip = nullptr;
+	int m_linkProblems = 0;
+	void relayoutLinkChip();
 	QLabel * m_svgLabel = nullptr;
 	QVBoxLayout * m_layout = nullptr;
-	QDomDocument m_doc;
 	QString m_label;
 	QString m_filepath;
 	QStringList m_visibleLayers;
@@ -529,8 +599,7 @@ private:
 
 	// R3: the alignment state. m_snapEnabled/m_gridPx are the preference-backed toggles; m_snapGuides is
 	// the live drag's outcome (also the source of the drawn chrome); m_snapTargets is cached at press so a
-	// drag is measured against where the neighbours were when it started (they cannot move mid-drag, so
-	// this is both cheaper -- no DOM walk per mouse-move -- and steadier than recomputing every event).
+	// drag is measured against where the neighbours were when it started.
 	bool m_snapEnabled = PEAlign::readSnapPreference();
 	qreal m_gridPx = PEAlign::readGridPreference();
 	QVector<PEAlign::Guide> m_snapGuides;
@@ -538,7 +607,6 @@ private:
 	QVector<QGraphicsLineItem *> m_guideItems;    // the visible guide lines (scene chrome)
 
 	// Selection / drag state.
-	QString m_selectedId;
 	bool m_dragging = false;
 	bool m_dragMoved = false;        // R3: did any move event arrive this drag?
 	QPointF m_dragSceneStart;      // scene pos at press
@@ -548,23 +616,27 @@ private:
 	int   m_dragGrip = GripNone;   // resize mask held, or GripNone
 	bool  m_draggingResize = false;
 	int   m_dragAnchor = -1;       // anchor segment index held, or -1
-	QRectF m_resizeOrigin;         // element bounds (absolute) at resize-drag start
+	QRectF m_resizeOrigin;         // element bounds (scene) at resize-drag start
+	QRectF m_dragResizeLive;       // the live (snapped) resize box previewed mid-drag; committed on release
 	// R3: the un-snapped box a resize-drag started from. L/T/R/B are tracked unsnapped through the drag and
-	// only the FINAL box is snapped, so mid-drag snapping can never feed back into the geometry (which
-	// would make the shape sticky/jittery) -- the DOM always receives a single coherent snapped write.
+	// only the FINAL box is snapped, so mid-drag snapping can never feed back into the geometry.
 	qreal m_resizeOriginL = 0, m_resizeOriginT = 0, m_resizeOriginR = 0, m_resizeOriginB = 0;
-	QVector<UndoEntry> m_undo;     // tagged move/resize/anchor history
-	int m_undoPos = 0;             // number of committed edits that can be undone
-	bool m_dirty = false;
 
 	// Terminal authoring (roadmap C): the connectors this view exposes handles for (supplied by the shell
 	// from the FZP), whether the handles are shown, and the connector whose handle is currently being dragged.
 	QStringList m_connectorIds;
 	bool m_terminalEditing = false;
+	QMap<QString, QString> m_connectorLabels;   // connector id -> handle label text (from the fzp <name>)
+	QString m_highlightedConnector;             // dashboard-driven highlight; "" when none
 	QString m_dragTerminalId;      // connector id whose terminal handle is mid-drag, "" otherwise
-	UndoEntry m_pendingTerminal;   // the in-flight terminal-drag entry (termFrom set at press, termTo at release)
+	// Interactive placement (the per-view linker): the connector armed to receive the next canvas click,
+	// and the terminal id its fzp <p> declares for THIS view ("" when this view declares no anchor).
+	QString m_placeCid;
+	QString m_placeTerminalId;
+	// The in-flight terminal-drag endpoints (termFrom set at press, termTo at release).
+	QPointF m_termFrom, m_termTo;
 	QVector<QGraphicsEllipseItem *> m_terminalItems;   // the visible handles (scene chrome), rebuilt on demand
+	QVector<QGraphicsRectItem *> m_highlightItems;     // the connector highlight ring (scene chrome)
 };
 
 #endif // PESVGEDITOR_H
-

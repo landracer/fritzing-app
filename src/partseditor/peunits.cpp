@@ -132,3 +132,33 @@ QString PEUnits::formatPoint(const QPointF & pxPoint, const QString & unit, doub
         .arg(unit);
 }
 
+// Mirror of TextUtils::convertToInches (self-contained so the units core stays pure QtCore, exactly as
+// the rest of this file does). Parse a CSS length suffix into inches: in->1, cm->/2.54, mm->/25.4,
+// px->/90, mil->/1000, pt->/72, pc->/6; a bare number (no unit) is Qt-internal px, i.e. /90.
+static double lengthAttrToInches(const QString & s)
+{
+    QString string = s;
+    double divisor = 90.0;   // default: bare number is Qt internal units at 90/inch
+    int chop = 0;
+    if (string.endsWith(QStringLiteral("cm"), Qt::CaseInsensitive))      { divisor = 2.54;  chop = 2; }
+    else if (string.endsWith(QStringLiteral("mm"), Qt::CaseInsensitive))  { divisor = 25.4;  chop = 2; }
+    else if (string.endsWith(QStringLiteral("in"), Qt::CaseInsensitive))  { divisor = 1.0;   chop = 2; }
+    else if (string.endsWith(QStringLiteral("px"), Qt::CaseInsensitive))  { divisor = 90.0;  chop = 2; }
+    else if (string.endsWith(QStringLiteral("mil"), Qt::CaseInsensitive)) { divisor = 1000.0; chop = 3; }
+    else if (string.endsWith(QStringLiteral("pt"), Qt::CaseInsensitive))  { divisor = 72.0;  chop = 2; }
+    else if (string.endsWith(QStringLiteral("pc"), Qt::CaseInsensitive))  { divisor = 6.0;   chop = 2; }
+    if (chop) string.chop(chop);
+    bool ok = false;
+    const double v = string.trimmed().toDouble(&ok);
+    return ok ? v / divisor : 0.0;
+}
+
+QSizeF PEUnits::partSizeInUserUnits(const QDomElement & svgRoot, double dpi)
+{
+    if (svgRoot.isNull()) return QSizeF(0.0, 0.0);
+    const double wIn = lengthAttrToInches(svgRoot.attribute(QStringLiteral("width")));
+    const double hIn = lengthAttrToInches(svgRoot.attribute(QStringLiteral("height")));
+    return QSizeF(wIn * dpi, hIn * dpi);
+}
+
+

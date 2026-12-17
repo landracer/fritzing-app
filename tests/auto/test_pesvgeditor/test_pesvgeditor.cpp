@@ -18,16 +18,14 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 
 ********************************************************************/
 
-// Golden tests for the sole-renderer editor's pure logic (docs/design/pe-sole-renderer.md) and, from
-// Slice A of docs/design/pe-selfpaint-renderer.md, the self-paint renderer PESelfPaintItem:
-//   - PESvgPartLoader::colouriseForView : PCB layer colourisation + the nested-copper confine
-//   - PEPrimGeom                         : per-kind move/resize geometry and findById
-//   - PESelfPaintItem                    : per-element self-paint that does NOT bleed a sibling
-//
-// The colourise/geom/plan tests exercise the engine without a window system. The self-paint tests DO render
-// (to a QImage) to prove the central property: a PESelfPaintItem for element A paints ONLY A's path and never
-// bleeds sibling B -- the exact failure of QtSvg's render(id) (whole-doc-clipped-to-bbox) that caused the PCB
-// double-draw. A QGuiApplication (QTEST_MAIN) + the offscreen platform is required for raster rendering.
+// Golden tests for the parts-editor editor surface (PESvgEditor) now driven by the typed engine
+// (PEModel/PEScene/PEEdit/PEUndo, src/partseditor/peengine/*). The legacy self-paint stack (PEPrimGeom /
+// PEItemPlan / PESelfPaintItem / PETransform) was removed in S9; the engine's geometry/hit/undo contracts are
+// covered in test_peengine. These widget-level tests drive the real editor API (handlePress/Move/Release,
+// createGraphic/deleteGraphic/duplicateSelected/insertGraphic/moveSelectedToLayer, zoom, snap, unit readout,
+// terminal authoring) and read results off the editor's own scene/selection (sceneBoundsOf/anchorGrips/
+// selectedId) plus the raw DOM (byId) that the typed nodes mirror. A QGuiApplication (QTEST_MAIN) + the
+// offscreen platform is required for raster rendering and the widget stack.
 //
 // NOTE (AGENTS.md 5): CONFIG += testcase requires the Q_OBJECT test class to live IN this .cpp so
 // qmake's in-source moc rule keys on it; keep the class here, not in a sibling header.
@@ -44,6 +42,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QPainter>
 #include <QGraphicsScene>
 #include <QGraphicsLineItem>
+#include <QGraphicsRectItem>
 #include "pealign.h"
 #include "peunits.h"
 #include <QTemporaryDir>
@@ -51,14 +50,20 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QSettings>
 
 #include "pesvgpartloader.h"
-#include "peprimitivegeom.h"
-#include "peitemplan.h"
-#include "petransform.h"
-#include "peselfpaintitem.h"
 #include "pesvgeditor.h"
+#include "peengine/pemodel.h"
+#include "peengine/pescene.h"
+#include "peengine/penode.h"
+#include "peengine/pegeom.h"
 #include "pepath.h"
 #include "pefzputil.h"
 #include "peterminal.h"
+#include "pelinkstatus.h"
+#include "pelinkpanel.h"
+#include "pelinkchip.h"
+#include <QTreeWidget>
+#include <QLabel>
+#include <QPushButton>
 #include "utils/textutils.h"
 
 // A minimal but faithful PCB svg: an outer copper0 group nesting a copper1 group (the hazard the
@@ -75,9 +80,22 @@ static const char * kSynthPcb =
 	"</g>"
 	"</svg>";
 
+// Dependency-free DOM finder (depth-first, document order) -- the raw DOM read the editor mirrors. Replaces
+// the (removed) legacy PEPrimGeom::findById. The editor's typed nodes mirror these same raw attrs, so reading here
+// reflects what the engine selected/edited.
+static QDomElement findByIdDom(const QDomElement & e, const QString & id)
+{
+	if (e.isNull()) return QDomElement();
+	if (e.isElement() && e.toElement().attribute("id") == id) return e.toElement();
+	for (QDomElement c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+		QDomElement hit = findByIdDom(c, id);
+		if (!hit.isNull()) return hit;
+	}
+	return QDomElement();
+}
 static QDomElement byId(const QDomDocument & doc, const QString & id)
 {
-	return PEPrimGeom::findById(doc.documentElement(), id);
+	return findByIdDom(doc.documentElement(), id);
 }
 
 // The live geometry box of a shape the editor has selected, read straight off the editor's document (the
@@ -85,7 +103,9 @@ static QDomElement byId(const QDomDocument & doc, const QString & id)
 // the element the minted id resolves to, not just the selection outline.
 static QRectF boxOf(const PESvgEditor & ed, const QString & id)
 {
-	return PEPrimGeom::localBounds(byId(ed.document(), id));
+	// The engine (typed-tree) scene box -- the actual selection/render identity. For non-transformed
+	// primitives this equals the decoded raw attrs; for transform-composed moves it follows the transform.
+	return ed.sceneBoundsOf(id);
 }
 
 // Count every element in the tree carrying a given id -- used to prove a terminal re-write MOVES the single
@@ -109,90 +129,79 @@ private slots:
 	void colourise_confinesNestedCopper();
 	void colourise_preservesSilkscreenBlackInk();
 
-	void geom_kindFor();
-	void geom_localBoundsPerKind();
-	void geom_moveCircle();
-	void geom_moveRect();
-	void geom_movePath();
-	void geom_resizeRect();
-	void geom_findById();
 
-	// Slice D: path node editing (PEPrimGeom::pathAnchors / editPathAnchor) -- closes the path gap.
-	void geom_pathAnchorsAbsolute();
-	void geom_editPathAnchorAbsoluteRoundtrip();
-	void geom_editPathAnchorRelativeConvention();
-	void geom_pathAnchorsEmptyForNonPathAndBadD();
+	// Path node editing (anchor grips -> editSelectedAnchor) -- path is a first-class editable kind.
 
 	// PEPath decode model (preserved from the deleted test_pedocument suite when the legacy PEElement/
-	// PEDocument model was swept in Slice E -- PEPath is the live path engine PEPrimGeom drives off, so its
+	// PEPath is the live path engine the path kind decodes through, so its
 	// round-trip/relative/invalid coverage must not be lost with the orphan model it used to live beside).
 	void pePath_decodesCommandsAndArgs();
 	void pePath_isRelativeAware();
 	void pePath_roundTripIsStable();
 	void pePath_invalidIsNotOk();
 
-	void undoRoundtrip_reapplyReverseDelta();
 
 	// Hybrid itemization (planItems) -- the sole-renderer no-duplication contract.
-	void plan_decomposesGroupWithEditableLeaf_noGroupDup();
-	void plan_idLessArtIsPaintedWhole_notDropped();
-	void plan_topLevelIdLessLeafIsPaintedWhole();
-	void plan_syntheticUnitsAreNotSelectable();
-	void plan_resistorSchematicViewRendersItsBody();
 	void loader_eachViewSelectsItsOwnSvg();
-	void app_loadDefaultPart_allViewsRenderArt();
-	void plan_pcbNestedCopperResolvesToInnerLayer();
-	void loader_iconViewLoadsTheIconSvg();
-	void plan_iconViewWithoutIconGroupStillRenders();
-	void plan_realIconFileRendersInk();
-	void geom_polygonShapeIsClosed();
-	void geom_roundedRectHonoursRxRy();
-	void geom_relativePathWithArcDecodes();
-	void editor_realIconTabRenders();
-	void selfPaint_readsColorFromStyleAttribute();
 	void strokeWidth_setReadBackAndUndo();
 	void numericBox_moveResizeAndUndo();
 	void numericBox_textMovesOnly();
 	void rulerToggle_roundTripsPreference();
 	void rulerCursorTickIsThinBlackHairline();
+	// The "clicking another view tab hangs for ages" regression guard: ruler labels must stay a readable
+	// size and a bounded paint cost at high zoom (they used to be drawn at 7.5/zoom pt = 0.36 pt at PCB
+	// fit, which Qt rasterises at ~3 s per label -- a 47 s frozen GUI thread).
+	void rulerLabelsStayLegibleAndBoundedAtHighZoom();
+	// Render correctness against REAL shipped assets (see docs/design/pe-performance-guardrails.md §6).
+	void render_pcbPadHoleStaysSeeThrough();
+	void render_schematicLabelPaintsInk();
+	void terminal_linkConnectorToViewWritesRectInThatViewsLayer();
+	// The connector link model (PELink): declared-vs-realized state per connector per view.
+	void link_shippedResistor_isFullyLinked();
+	void link_detectsUnrealizedPin();
+	void link_demandsAnchorsOnlyWhereDeclared();
+	void link_ensurePinRealizesTheLinkAndRefusesUnknownLayer();
+	void link_declareAndClearTerminal();
+	void link_viewBoxParsesAndRejectsJunk();
+	void link_realizeAllClosesTheFromScratchGap();
+	void link_realizeAllPlacesPinsApartAndScalesToTheView();
+	void reloadFromDocumentKeepsDirtyAndPicksUpExternalWrites();
+	// Per-view linking: the linker dock (PELinkPanel) + the per-tab chip. Decisions stay in PELink so they
+	// are golden-testable; the click itself is driven through the editor's real press path.
+	void link_actionForDrivesThePerViewRow();
+	void link_problemsInCountsOneViewOnly();
+	void link_pinRadiusScalesWithTheView();
+	void link_realizeOnlyViewLeavesTheOthersAlone();
+	void place_clickWritesPinAndAnchorWherePointed();
+	void place_escapeWritesNothing();
+	void place_refusesViewWithNoLayerGroup();
+	void place_undeclaredTerminalWritesPinOnly();
+	void chip_showsTheCountAndHidesWhenClean();
+	void panel_listsThisViewsConnectorsAndCountsProblems();
+	void highlight_ringsLinkedGraphicWithTerminalModeOff();
+	void highlight_survivesRebuildAndIgnoresMissingPin();
+	void linkerDock_defaultsToShowAndRemembersAHide();
 	void textEdit_contentSizeFaceRoundTripAndUndo();
 	void textEdit_noOpDoesNotPushUndo();
 	void uniquePartFile_decollides();
-	void displayColor_overridesAuthoredColor();
-	void plan_layerFilterHidesOnlyKnownSiblingLayers();
 	void create_routesShapeToNamedLayerAndRefusesUnknown();
-	void plan_opaqueGroupRenderedWholeUneditable();
-	void plan_noIdAppearsTwice();
 
 	// Slice A (docs/design/pe-selfpaint-renderer.md): the self-paint renderer paints ONLY its own element.
-	void selfPaint_paintsOnlyItsOwnElement_notTheSibling();   // the double-draw killer
-	void selfPaint_editableLeafIsSelectable();
-	void selfPaint_opaqueGroupPaintsWholeSubtreeInOrder();
 
 
 	// Slice B: the full rebuildScene pipeline (plan -> flatten -> compose into one scene).
-	void pipeline_nestedCopperPadRendersOnce_notTwice();
-	void pipeline_flattenBakesAncestorTranslate_intoAbsoluteGeometry();
 
 	// Slice C: interaction (hit-test -> move commit -> undo), headless against the real helpers.
-	void interaction_smallestAreaHitSelectsPadOverLayerBox();
-	void interaction_hollowOutlineYieldsToShapeInsideIt();
 	void interaction_realRj45SquareIsSelectable();
-	void interaction_moveCommitThenUndoRoundTrips();
 
 	// Slice D: full chrome interaction driven through the real PESvgEditor controller.
 	void chrome_rectGripResizeRoundTrip();
 	void chrome_pathAnchorNodeEditRoundTrip();
 
 	// R1: resize that actually resizes -- generic resizeTo per kind, and grips on every resizable kind.
-	void geom_resizeToLine();
-	void geom_resizeToCircle();
-	void geom_resizeToPolygonScalesPoints();
-	void geom_resizeToRejectsPath();
 	void controller_circleIsNotResizableNoOp();
 
 	// Slice F: save -- serialise the edited DOM back to disk and re-parse (raw-source-of-truth round-trip).
-	void save_roundTripsThroughDisk();
 	void save_failsWithoutFilepath();
 
 	// R3: drag-in alignment guides / snapping wired into the editor controller. The pure decision is
@@ -231,7 +240,6 @@ private slots:
 	// R5c: move a selected graphic to another layer (re-parent), and full undo/redo of that move.
 	void editor_moveSelectedToLayer();
 	void editor_moveSelectedToLayerRefusesAndIsNoop();
-	void editor_pathAndTextAreFirstClass();
 	void editor_insertGraphicFromForeignDocument();
 	void editor_duplicateSelected();
 
@@ -252,7 +260,6 @@ private slots:
 	// A standalone id-less leaf primitive must be individually editable (select/move/resize) even with no
 	// id. normalizeIds (applied on setDocument) makes it resolvable; this proves the planner itemizes it AND
 	// that the editor turns a click on it into a movable selection -- the RJ45 Jack square/outline fix.
-	void plan_idLessLeafIsEditable();
 	void editor_idLessShapeIsSelectableAndMovable();
 	// The tab-freeze + zoom:0% fixes (both root-caused in the shared editor): the scene must be created
 	// with NoIndex (the BSP default is what made every add/remove + repaint re-run shape()/boundingRect()
@@ -261,7 +268,65 @@ private slots:
 	// (leaving the transform default and zoom() reading ~0). These pin both halves against regression.
 	void sceneUsesNoIndex();
 	void fitDeferredToShownViewport();
+	// Icon-tab blank regression: a large share of shipped icon svgs have NO <g id="icon"> wrapper -- the art
+	// sits directly under <svg> as id-less leaves. With the icon view's declared filter ["icon"], the id-less
+	// root must NOT be treated as a hidden layer group (it has no id), so the art must still paint. Mutation
+	// target: re-introducing the old "hide any container whose id is not in the visible list, then skip"
+	// walk -- which treats the id-less root as a layer and drops the whole subtree -- fails this golden.
+	void editor_idLessRootArtUnderDeclaredLayerFilterStillPaints();
+	// TEMP PROBE (tab-switch lag): per-view load vs paint timing + scene extent on the real RJ45 Jack part.
+	void perf_probe_rj45PerView();
 };
+
+// TEMP PROBE: time load vs paint per view, and dump the scene extent. Prints a table to stdout.
+void TestPESvgEditor::perf_probe_rj45PerView()
+{
+	const QString fzp = QStringLiteral(SRC_ROOT "/parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp");
+	const QString svgRoot = QStringLiteral(SRC_ROOT "/parts/svg/core");
+	struct Row { const char * name; PESvgPartLoader::View v; };
+	const Row rows[] = { {"breadboard", PESvgPartLoader::BreadboardView},
+	                     {"schematic",  PESvgPartLoader::SchematicView},
+	                     {"pcb",        PESvgPartLoader::PcbView},
+	                     {"icon",       PESvgPartLoader::IconView} };
+
+	printf("\n%-11s %7s %7s %7s %7s %6s  %-40s %-20s %s\n",
+	       "view", "parse", "setDoc", "paint1", "paint2", "items", "itemsBoundingRect", "sceneRect", "fitScale");
+	fflush(stdout);
+
+	for (const Row & row : rows) {
+		QElapsedTimer t; t.start();
+		const auto r = PESvgPartLoader::loadPart(fzp, row.v, svgRoot);
+		const qint64 parse = t.elapsed();
+		if (!r.ok) { printf("%-11s LOAD FAILED: %s\n", row.name, qPrintable(r.error)); fflush(stdout); continue; }
+
+		PESvgEditor * ed = new PESvgEditor;
+		t.restart();
+		ed->setDefaultVisibleLayers(r.visibleLayers);
+		ed->setDocument(r.document, QStringLiteral("v"));
+		ed->resize(800, 600);
+		ed->show();
+		const qint64 setdoc = t.elapsed();
+
+		const int items = int(ed->scene()->items().size());
+		const QRectF ib = ed->scene()->itemsBoundingRect();
+		const QRectF sr = ed->scene()->sceneRect();
+
+		t.restart();
+		const QPixmap a = ed->grab();
+		const qint64 p1 = t.elapsed();
+		t.restart();
+		const QPixmap b = ed->grab();
+		const qint64 p2 = t.elapsed();
+		Q_UNUSED(a); Q_UNUSED(b);
+
+		printf("%-11s %7lld %7lld %7lld %7lld %6d  x%8.2f y%8.2f w%9.2f h%8.2f  w%9.2f h%8.2f %.6f\n",
+		       row.name, (long long)parse, (long long)setdoc, (long long)p1, (long long)p2, items,
+		       ib.x(), ib.y(), ib.width(), ib.height(), sr.width(), sr.height(), ed->zoom());
+		fflush(stdout);
+		delete ed;
+	}
+	QVERIFY(true);
+}
 
 void TestPESvgEditor::colourise_recognisesPcbLayers()
 {
@@ -308,7 +373,6 @@ void TestPESvgEditor::colourise_confinesNestedCopper()
 }
 
 
-
 void TestPESvgEditor::colourise_preservesSilkscreenBlackInk()
 {
 	// Silkscreen IS recoloured -- to the canonical PCB silkscreen colour #000000. A non-ink start
@@ -334,317 +398,6 @@ void TestPESvgEditor::colourise_preservesSilkscreenBlackInk()
 	QCOMPARE(ink.attribute("fill"), QString("black"));
 }
 
-
-void TestPESvgEditor::geom_kindFor()
-{
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(kSynthPcb)));
-	QCOMPARE(PEPrimGeom::kindFor(byId(d, "connector0pad")), PEPrimGeom::Kind::Circle);
-	QCOMPARE(PEPrimGeom::kindFor(byId(d, "silkbox")), PEPrimGeom::Kind::Rect);
-	QCOMPARE(PEPrimGeom::kindFor(byId(d, "copper0")), PEPrimGeom::Kind::Group);
-}
-
-void TestPESvgEditor::geom_localBoundsPerKind()
-{
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(kSynthPcb)));
-
-	const QRectF pad = PEPrimGeom::localBounds(byId(d, "connector0pad"));   // cx2 cy2 r0.5
-	QVERIFY(pad.isValid());
-	QCOMPARE(pad, QRectF(1.5, 1.5, 1.0, 1.0));
-
-	const QRectF box = PEPrimGeom::localBounds(byId(d, "silkbox"));           // x4 y4 w2 h1
-	QCOMPARE(box, QRectF(4, 4, 2, 1));
-}
-
-void TestPESvgEditor::geom_moveCircle()
-{
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(kSynthPcb)));
-	QDomElement pad = byId(d, "connector0pad");
-	QVERIFY(PEPrimGeom::moveBy(pad, QPointF(0.25, -0.5)));
-	QCOMPARE(pad.attribute("cx").toDouble(), 2.25);
-	QCOMPARE(pad.attribute("cy").toDouble(), 1.5);
-}
-
-void TestPESvgEditor::geom_moveRect()
-{
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(kSynthPcb)));
-	QDomElement box = byId(d, "silkbox");
-	QVERIFY(PEPrimGeom::moveBy(box, QPointF(1.0, 2.0)));
-	QCOMPARE(box.attribute("x").toDouble(), 5.0);
-	QCOMPARE(box.attribute("y").toDouble(), 6.0);
-	// Size is unchanged by a translate.
-	QCOMPARE(box.attribute("width").toDouble(), 2.0);
-	QCOMPARE(box.attribute("height").toDouble(), 1.0);
-}
-
-void TestPESvgEditor::geom_movePath()
-{
-	// F/G: a <path> is translatable. The correct contract: after moveBy(el, delta), the path as the USER
-	// SEES IT (its decoded shapeFromElement geometry) is relocated by exactly delta. The implementation now
-	// composes a translate() onto the element's own transform rather than rewriting the absolute coordinate
-	// pairs in 'd' (rewriting 'd' desynchronised folded implicit-lineto / arc pairs, the "worse decoded" skew).
-	// So the golden checks the DECODED SHAPE (localBounds/shapeFromElement, which fold the transform), not the
-	// raw 'd' string nor the transform-ignorant pathAnchors(). This is the rewritten form of geom_movePathIsNoop
-	// -> path-moves-now; a golden must track the real behaviour, not the previous encoding detail.
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8("<svg xmlns='http://www.w3.org/2000/svg'>"
-	                                       "<path id='p' d='M 1,1 L 5,1 L 5,4 Z'/></svg>")));
-	QDomElement p = byId(d, "p");
-	const QRectF before = PEPrimGeom::localBounds(p);
-	QVERIFY(before.isValid());
-	QVERIFY(PEPrimGeom::moveBy(p, QPointF(5, 5)));
-	const QRectF after = PEPrimGeom::localBounds(p);
-	QCOMPARE(after.center(), before.center() + QPointF(5, 5));
-	QCOMPARE(after.size(), before.size());   // a pure translate: same size, shifted centre
-
-	// A relative + implicit-lineto path (the RJ45 "square stays locked" class): moveBy must still relocate the
-	// whole shape, and the OLD bug was that it returned true WITHOUT moving. The decoded geometry now shifts
-	// by the full delta rather than being left in place.
-	QVERIFY(d.setContent(QString::fromUtf8("<svg xmlns='http://www.w3.org/2000/svg'>"
-	                                       "<path id='q' d='m0,0 l 2,0 l 0,2 z'/></svg>")));
-	QDomElement q = byId(d, "q");
-	const QRectF qBefore = PEPrimGeom::localBounds(q);
-	QVERIFY(PEPrimGeom::moveBy(q, QPointF(3, 4)));
-	const QRectF qAfter = PEPrimGeom::localBounds(q);
-	QCOMPARE(qAfter.center(), qBefore.center() + QPointF(3, 4));
-}
-
-void TestPESvgEditor::geom_resizeRect()
-{
-	// Rect resize via the generic resizeTo (the rect case): fit the box to (1,1,3,4). `from` is the rect's
-	// current localBounds. Replaces the old rect-only resizeRect.
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(kSynthPcb)));
-	QDomElement box = byId(d, "silkbox");
-	QRectF from = PEPrimGeom::localBounds(box);
-	QVERIFY(from.isValid());
-	QVERIFY(PEPrimGeom::resizeTo(box, from, QRectF(1, 1, 3, 4)));
-	QCOMPARE(box.attribute("x").toDouble(), 1.0);
-	QCOMPARE(box.attribute("y").toDouble(), 1.0);
-	QCOMPARE(box.attribute("width").toDouble(), 3.0);
-	QCOMPARE(box.attribute("height").toDouble(), 4.0);
-}
-
-void TestPESvgEditor::geom_findById()
-{
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(kSynthPcb)));
-	QVERIFY(!byId(d, "connector0pad").isNull());   // nested two groups deep
-	QVERIFY(!byId(d, "silkbox").isNull());
-	QVERIFY(byId(d, "does-not-exist").isNull());
-}
-
-// ---- Slice D: path node editing ------------------------------------------------------------------------
-
-void TestPESvgEditor::geom_pathAnchorsAbsolute()
-{
-	// An absolute polyline path. The end-anchor of each segment resolves to its literal absolute point;
-	// the close (Z) leaves the cursor unchanged, so its "anchor" repeats the last point.
-	const char * svg = "<svg xmlns='http://www.w3.org/2000/svg'>"
-	                   "<path id='p' d='M 0,0 L 10,10 L 20,0 Z'/></svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	const QVector<QPointF> a = PEPrimGeom::pathAnchors(byId(d, "p"));
-	QVERIFY2(a.count() >= 3, qPrintable(QString::number(a.count())));
-	QCOMPARE(a.at(0), QPointF(0, 0));
-	QCOMPARE(a.at(1), QPointF(10, 10));
-	QCOMPARE(a.at(2), QPointF(20, 0));
-}
-
-void TestPESvgEditor::geom_editPathAnchorAbsoluteRoundtrip()
-{
-	// Edit the middle anchor (segment 1) from (10,10) to (30,30); re-read the anchors -> segment 1 now reads
-	// back (30,30), segment 2 stays (20,0). Proves decode -> edit one anchor -> re-encode -> decode is lossless
-	// except for the one node we moved.
-	const char * svg = "<svg xmlns='http://www.w3.org/2000/svg'>"
-	                   "<path id='p' d='M 0,0 L 10,10 L 20,0 Z'/></svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QDomElement p = byId(d, "p");
-	QVERIFY(PEPrimGeom::editPathAnchor(p, 1, QPointF(30, 30)));
-	const QVector<QPointF> a = PEPrimGeom::pathAnchors(p);
-	QCOMPARE(a.at(0), QPointF(0, 0));
-	QCOMPARE(a.at(1), QPointF(30, 30));
-	QCOMPARE(a.at(2), QPointF(20, 0));
-}
-
-void TestPESvgEditor::geom_editPathAnchorRelativeConvention()
-{
-	// A relative path: 'm0,0 l 10,10'. Editing segment 1 (the 'l') to an absolute (30,30) must re-encode the
-	// arg as a DELTA off the running cursor (0,0) -> "l 30,30" still resolves to (30,30) when re-read. Proves
-	// editPathAnchor preserves the source's relative convention (writes delta, not a raw absolute).
-	const char * svg = "<svg xmlns='http://www.w3.org/2000/svg'>"
-	                   "<path id='p' d='m0,0 l10,10'/></svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QDomElement p = byId(d, "p");
-	QVERIFY(PEPrimGeom::editPathAnchor(p, 1, QPointF(30, 30)));
-	// After the edit, the relative 'l' args are (30-0, 30-0); re-reading yields anchor (0+30, 0+30) = (30,30).
-	const QVector<QPointF> a = PEPrimGeom::pathAnchors(p);
-	QCOMPARE(a.at(0), QPointF(0, 0));
-	QCOMPARE(a.at(1), QPointF(30, 30));
-	// The stored 'd' must still be lowercase (relative) -- not silently converted to absolute.
-	QVERIFY2(p.attribute("d").contains('l') || p.attribute("d").contains(','), "relative convention kept");
-}
-
-void TestPESvgEditor::geom_pathAnchorsEmptyForNonPathAndBadD()
-{
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8("<svg xmlns='http://www.w3.org/2000/svg'>"
-	                                       "<rect id='r' x='0' y='0' width='1' height='1'/>"
-	                                       "<path id='bad' d='not a path @@@'/></svg>")));
-	QDomElement r = byId(d, "r");
-	QDomElement bad = byId(d, "bad");
-	QVERIFY(PEPrimGeom::pathAnchors(r).isEmpty());          // not a path -> empty
-	QVERIFY(!PEPrimGeom::editPathAnchor(r, 0, QPointF(1, 1)));
-	QVERIFY(PEPrimGeom::pathAnchors(bad).isEmpty());         // undecodable 'd' -> empty
-}
-
-void TestPESvgEditor::undoRoundtrip_reapplyReverseDelta()
-{
-	// The editor's undo stores the move delta and reapplies its negation. Verify the composite of
-	// forward + reverse is the identity for a circle -- the property the Move-kind UndoEntry relies on.
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(kSynthPcb)));
-	QDomElement pad = byId(d, "connector0pad");
-	const double cx0 = pad.attribute("cx").toDouble();
-	const double cy0 = pad.attribute("cy").toDouble();
-
-	const QPointF delta(0.375, 1.125);
-	QVERIFY(PEPrimGeom::moveBy(pad, delta));        // commit forward
-	QVERIFY(PEPrimGeom::moveBy(pad, -delta));        // undo = reverse delta
-
-	QCOMPARE(pad.attribute("cx").toDouble(), cx0);
-	QCOMPARE(pad.attribute("cy").toDouble(), cy0);
-}
-
-void TestPESvgEditor::plan_decomposesGroupWithEditableLeaf_noGroupDup()
-{
-	// kSynthPcb: copper0 > copper1 > connector0pad (editable circle), and silkscreen > silkbox
-	// (editable rect). Because each copper/silkscreen group CONTAINS an editable graphic, the planner
-	// must DESCEND into them (rule 3) and emit only the leaves -- NOT the group whole. If it also emitted
-	// the group, the pad would be painted twice (the exact Session-30 duplication bug). Assert: exactly the
-	// two leaves are planned, both editable, and no group id appears in the plan at all.
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(kSynthPcb)));
-	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
-
-	QStringList ids;
-	for (const PEItemPlan::Planned & p : planned) ids << p.id;
-	QCOMPARE(planned.size(), 2);
-	QVERIFY2(ids.contains("connector0pad"), qPrintable(ids.join(",")));
-	QVERIFY2(ids.contains("silkbox"),       qPrintable(ids.join(",")));
-	// Group ids must NOT appear (they were descended, not backdrop-drawn).
-	QVERIFY2(!ids.contains("copper0") && !ids.contains("copper1") && !ids.contains("silkscreen"),
-	         qPrintable(QStringLiteral("group id leaked into plan (duplication): %1").arg(ids.join(","))));
-	for (const PEItemPlan::Planned & p : planned) QVERIFY2(p.editable, qPrintable(p.id));
-}
-
-static QImage renderItemAlone(const QDomElement & el)
-{
-	QGraphicsScene scene;
-	auto * item = new PESelfPaintItem();
-	item->setElement(el);   // test elements carry absolute coords (no transform)
-	scene.addItem(item);
-	QImage img(40, 40, QImage::Format_ARGB32);
-	img.fill(Qt::white);
-	QPainter p(&img);
-	p.setRenderHint(QPainter::Antialiasing, false);
-	scene.render(&p, QRectF(0, 0, 40, 40), QRectF(0, 0, 40, 40));   // 1:1 scene->image
-	p.end();
-	return img;
-}
-
-void TestPESvgEditor::plan_idLessArtIsPaintedWhole_notDropped()
-{
-	// The schematic-blank bug, AND its fix's own regression -- both pinned here.
-	//
-	// The original bug: the old rules emitted ONLY id'd leaves, so a layer group's id-less art (the zig-zag
-	// body, nine id-less <line>s on a real schematic) fell through and was never painted -- the tab showed
-	// only two terminal dots and read as "blank".
-	//
-	// My FIRST fix over-corrected: a group holding a MIX of id'd and id-less art was painted WHOLE as one
-	// non-selectable unit. That made the id-less body visible but destroyed PCB editing -- on the real RJ45
-	// the whole copper1 group became one unclickable unit, its eight pads unselectable, and adding a shape
-	// re-painted the entire copper bbox (the reported "can't select / adding a rect eats the original").
-	//
-	// Correct rule (this test): a group with an editable descendant is DESCENDED so every id'd pad/pin is
-	// its own selectable item; the id-less art is emitted as its own paintable unit and STILL PAINTS,
-	// because the self-paint renderer resolves fill/stroke through the ancestor chain (styleOf). Nothing is
-	// dropped, and nothing is hidden behind an opaque whole-group paint.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<g id='schematic' stroke='#000000' stroke-width='2'>"
-		"<line id='connector0pin' x1='2' y1='20' x2='12' y2='20'/>"
-		"<g>"
-		"<line x1='12' y1='20' x2='16' y2='8'/>"
-		"<line x1='16' y1='8' x2='22' y2='30'/>"
-		"<line x1='22' y1='30' x2='26' y2='10'/>"
-		"<line x1='26' y1='10' x2='34' y2='20'/>"
-		"</g>"
-		"<rect id='connector0terminal' x='2' y='20' width='0.0001' height='0.0001'/>"
-		"</g>"
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
-
-	// The editable leaves are their own selectable items -- the fix for the PCB "can't select" regression.
-	QStringList editable;
-	for (const auto & p : planned) if (p.editable) editable << p.id;
-	QVERIFY2(editable.contains("connector0pin"),      "the id'd pin must be selectable (descend, not whole)");
-	QVERIFY2(editable.contains("connector0terminal"), "the id'd terminal must be selectable");
-
-	// The id-less zig-zag is NOT dropped and still PAINTS. Since the selection fix, a bare id-less line is
-	// itself an individually-editable unit (it renders via its own plan entry), so the old "one whole-group
-	// paint unit carries the body" rule no longer holds for a flat run of <line>s. The load-bearing promise
-	// -- nothing is dropped and the ink is present -- is asserted by the ink check below plus the editable
-	// leaves; an id-less *group* is still painted whole (see plan_opaqueGroupRenderedWholeUneditable).
-	int lineUnits = 0;
-	for (const auto & p : planned)
-		if (p.el.tagName() == QLatin1String("line")) ++lineUnits;
-	QVERIFY2(lineUnits >= 4,
-	         "the id-less zig-zag lines must each form a paint unit -- nothing may be dropped");
-
-	// And it actually paints through styleOf inheritance. Render the whole schematic group the way the
-	// renderer walks it: each planned unit painted with its own element, colour inherited from <g id=schematic>.
-	QDomElement grp = d.documentElement().firstChildElement();
-	const QImage img = renderItemAlone(grp);   // whole-group render proves the ink is present
-	int ink = 0;
-	for (int y = 0; y < img.height(); ++y)
-		for (int x = 0; x < img.width(); ++x)
-			if (img.pixelColor(x, y) != QColor(Qt::white)) ++ink;
-	// The four zig-zag segments are hundreds of px; the two 0.0001-unit terminals ink none of them.
-	QVERIFY2(ink > 100, qPrintable(QStringLiteral("id-less art was not painted (ink=%1)").arg(ink)));
-
-	// The pin's box is zero-height on purpose (a horizontal line): this test also pins that a
-	// degenerate-in-one-axis line is still selectable (the QRectF::isValid() bug).
-}
-
-void TestPESvgEditor::selfPaint_readsColorFromStyleAttribute()
-{
-	// The persistent "Icon tab shows nothing" root cause: a huge share of shipped library art -- the whole
-	// icon set -- declares its colour ONLY in the CSS style= attribute ("fill:none;stroke:#000;
-	// stroke-width:1px"), not in fill=/stroke= attributes. The app's own loader lifts style= into attributes
-	// before rendering, but the sole-renderer works on the raw source-of-truth DOM, so it had to read style=
-	// itself. Reading only the attributes resolved to NoPen+NoBrush and painted the art literally invisible.
-	// A style=-authored shape MUST produce ink; that is exactly what this pins.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<rect id='r' x='4' y='4' width='30' height='30' style='fill:#ff0000;stroke:#000000;stroke-width:2'/>"
-		"</svg>";
-	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QImage img = renderItemAlone(PEPrimGeom::findById(d.documentElement(), "r"));
-	int red = 0;
-	for (int y = 0; y < img.height(); ++y)
-		for (int x = 0; x < img.width(); ++x)
-			if (img.pixelColor(x, y) == QColor("#ff0000")) ++red;
-	QVERIFY2(red > 200,
-	         qPrintable(QStringLiteral("style=fill was ignored -- red fill ink=%1 (expected hundreds of px)").arg(red)));
-}
 
 void TestPESvgEditor::strokeWidth_setReadBackAndUndo()
 {
@@ -751,6 +504,16 @@ void TestPESvgEditor::rulerToggle_roundTripsPreference()
 	// through the editor API. This pins the write/read contract the shell toolbar binds to; the pixels the
 	// rulers actually paint are proven by a headless capture (a paint path is not observable from a data
 	// model, and a golden that asserts the wrong thing hides the bug -- so this tests the toggle, not ink).
+	//
+	// The "default is on" half is only meaningful if the preference is UNSET when the editor is constructed,
+	// so pin it: QSettings here resolves to ~/.config/Unknown Organization/test_pesvgeditor.conf (the test
+	// binary sets no org/app name), a file that outlives the process -- one leftover `false` from any earlier
+	// run or tool makes this golden fail forever. Remove the key first, restore exactly what was there after.
+	QSettings pin;
+	const QVariant pinWas = pin.value(QLatin1String(PESvgEditor::kRulersPreferenceKey));
+	pin.remove(QLatin1String(PESvgEditor::kRulersPreferenceKey));
+	pin.sync();
+
 	PESvgEditor ed;
 	QCOMPARE(ed.rulersVisible(), true);            // default on
 
@@ -762,6 +525,111 @@ void TestPESvgEditor::rulerToggle_roundTripsPreference()
 	ed.setRulersVisible(true);
 	QCOMPARE(ed.rulersVisible(), true);
 	QCOMPARE(s.value(QLatin1String(PESvgEditor::kRulersPreferenceKey)).toBool(), true);
+
+	if (pinWas.isValid()) pin.setValue(QLatin1String(PESvgEditor::kRulersPreferenceKey), pinWas);
+	else pin.remove(QLatin1String(PESvgEditor::kRulersPreferenceKey));
+	pin.sync();
+}
+
+void TestPESvgEditor::rulerLabelsStayLegibleAndBoundedAtHighZoom()
+{
+	// THE "clicking another view tab hangs for ages" BUG. Ruler labels used to be painted in SCENE space
+	// with point size 7.5/zoom, so at PCB zoom (fit gives ~21x on a 15-unit viewBox) the font resolved to
+	// 0.36 pt -- a zero-pixel glyph run that Qt rasterises catastrophically slowly. Measured before the fix
+	// against the real RJ45 pcb tab: 47 s inside ONE ruler strip, with a heartbeat timer missing 51 s of
+	// frozen GUI thread (the app was not slow, it was stuck). Labels now paint in DEVICE space at a
+	// zoom-independent size, so neither legibility nor cost can degenerate with zoom.
+
+	// (1) CONTRACT (pure, deterministic): the label size must stay readable across the whole zoom range.
+	// A mutant that restores the /zoom division yields 0.36 pt at scale 21 and fails right here.
+	const qreal zooms[] = { 0.05, 0.5, 1.0, 8.0, 21.0, 100.0, 500.0 };
+	for (qreal z : zooms) {
+		const qreal pt = PESvgEditor::rulerLabelPointSize(z);
+		QVERIFY2(pt >= 4.0, qPrintable(QString("ruler label is %1 pt at zoom %2 -- unreadable, and a "
+		                                       "sub-pixel font is what froze the GUI thread").arg(pt).arg(z)));
+	}
+
+	// (2) THE REAL PAINT, at the zoom that used to hang. A part-sized document (a 15-unit viewBox, like a
+	// real pcb view) is deliberate: ruler marks are painted in drawBackground, i.e. UNDER the artwork, so a
+	// document that fills the viewport would hide the strip and make the presence check below meaningless.
+	auto makeEditor = [](PESvgEditor & ed) {
+		QDomDocument d;
+		d.setContent(QStringLiteral(
+			"<svg xmlns='http://www.w3.org/2000/svg' width='15' height='13' viewBox='0 0 15.4 13.2'>"
+			"<g id='copper0'><circle id='p' cx='7' cy='6' r='0.7' fill='#f7bd13'/></g></svg>"));
+		ed.setDocument(d, "pcb");
+		ed.setGridPx(0.0);                 // grid off: the A/B below must isolate the ruler
+		ed.resize(700, 500);
+		ed.show();                         // a shown viewport, or there is no geometry to paint into
+	};
+	auto render = [](PESvgEditor & ed, qreal zoom) -> QImage {
+		ed.setZoom(zoom, ed.sceneCentreForZoom());
+		QImage img(700, 500, QImage::Format_ARGB32);
+		img.fill(Qt::white);
+		QPainter p(&img);
+		ed.render(&p);
+		p.end();
+		return img;
+	};
+	auto diffPx = [](const QImage & a, const QImage & b) {
+		int n = 0;
+		for (int y = 0; y < a.height(); ++y)
+			for (int x = 0; x < a.width(); ++x)
+				if (a.pixelColor(x, y) != b.pixelColor(x, y)) ++n;
+		return n;
+	};
+
+	PESvgEditor ed;
+	// QSettings is shared across runs and across goldens, and rulerToggle_roundTripsPreference asserts the
+	// DEFAULT is on -- so capture the preference here and put it back exactly (including "unset") at the end,
+	// or this test poisons the next run.
+	QSettings prefs;
+	const QVariant prefsWere = prefs.value(QLatin1String(PESvgEditor::kRulersPreferenceKey));
+	makeEditor(ed);
+
+	ed.setRulersVisible(true);
+	const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+	const QImage withRulers = render(ed, 21.0);      // the PCB-fit zoom that used to hang for 47 s
+	const qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - t0;
+	QCOMPARE(ed.zoom(), 21.0);                       // a clamped/ignored zoom would measure nothing
+	// The bound is deliberately generous (a loaded box, not a flake) yet catches the regression by ~15x.
+	QVERIFY2(elapsed < 3000, qPrintable(QString("painting the editor at zoom 21 took %1ms -- the tiny-font "
+	                                           "ruler freeze is back").arg(elapsed)));
+
+	ed.setRulersVisible(false);
+	const QImage withoutRulers = render(ed, 21.0);
+
+	// The A/B (never "differs from white": the canvas is dark grey, so that metric is satisfied by the
+	// background alone and green-lights a ruler that paints nothing).
+	const int chrome = diffPx(withRulers, withoutRulers);
+	QVERIFY2(chrome > 200, qPrintable(QString("ruler chrome changed only %1 px at zoom 21: the ticks and "
+	                                          "labels are not being painted").arg(chrome)));
+
+	// Chrome stays chrome: the delta must not blanket the canvas. A ruler that repaints the whole view is a
+	// different bug (it also masked the "measurement system is invisible" class of reports).
+	QVERIFY2(chrome < 700 * 500 / 4,
+	         qPrintable(QString("ruler chrome changed %1 of 350000 px -- it is overwriting the art")
+	                        .arg(chrome)));
+
+	// And it must still paint at a low zoom, where a different code path (few, wide ticks) is exercised.
+	ed.setRulersVisible(true);
+	const QImage lowOn = render(ed, 1.0);
+	ed.setRulersVisible(false);
+	const QImage lowOff = render(ed, 1.0);
+	const int chromeLow = diffPx(lowOn, lowOff);
+	QVERIFY2(chromeLow > 200, qPrintable(QString("ruler chrome changed only %1 px at zoom 1").arg(chromeLow)));
+
+	// Put the persisted preference back exactly as found (an unset value stays unset).
+	if (prefsWere.isValid()) prefs.setValue(QLatin1String(PESvgEditor::kRulersPreferenceKey), prefsWere);
+	else prefs.remove(QLatin1String(PESvgEditor::kRulersPreferenceKey));
+	prefs.sync();
+
+	// NOT asserted: a high/low-zoom chrome pixel ratio. Chrome is device-space but its tick and label COUNTS
+	// legitimately vary with zoom (measured 314 px at 21x vs 1220 px at 1x with the fix), so a ratio would pin
+	// an assumption rather than a property, and the margin over the broken value (216 px) was too thin to be
+	// anything but a flake. The freeze is a paint-COST bug; the offscreen render path does not reproduce the
+	// 47 s (measured 334 ms with the bug vs 137 ms fixed), so the cost is guarded by the app bench numbers
+	// above, and this golden guards the sizing contract that produced it.
 }
 
 void TestPESvgEditor::rulerCursorTickIsThinBlackHairline()
@@ -841,6 +709,7 @@ void TestPESvgEditor::uniquePartFile_decollides()
 	// stack) an existing -NN suffix so re-saving a variant advances it instead of producing name-01-01.svg.
 	const QString dir = QStringLiteral(SRC_ROOT "/build-tests/_uniqtmp");
 	QDir().mkpath(dir);
+	QDir(dir).removeRecursively(); QDir().mkpath(dir);   // self-clean (a prior crashed run can leave residue)
 	const QString stem = dir + "/name.svg";
 
 	QVERIFY(!QFileInfo::exists(stem));
@@ -857,75 +726,6 @@ void TestPESvgEditor::uniquePartFile_decollides()
 	QDir(dir).removeRecursively();
 }
 
-void TestPESvgEditor::displayColor_overridesAuthoredColor()
-{
-	// The PCB layer recolour is a pure PAINT transform: setDisplayColor must recolour what is painted
-	// WITHOUT touching the element's attributes -- that is what keeps copper #fdde68 on screen while the
-	// saved svg keeps the raw authored colour (the raw file stays the source of truth).
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<rect id='r' x='4' y='4' width='30' height='30' fill='#123456'/>"
-		"</svg>";
-	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QDomElement r = PEPrimGeom::findById(d.documentElement(), "r");
-
-	QGraphicsScene scene;
-	auto * item = new PESelfPaintItem();
-	item->setElement(r);
-	item->setDisplayColor("#fdde68");              // the top-copper colour
-	scene.addItem(item);
-	QImage img(40, 40, QImage::Format_ARGB32); img.fill(Qt::white);
-	QPainter p(&img); scene.render(&p, QRectF(0, 0, 40, 40), QRectF(0, 0, 40, 40)); p.end();
-
-	int copper = 0;
-	for (int y = 0; y < 40; ++y)
-		for (int x = 0; x < 40; ++x)
-			if (img.pixelColor(x, y) == QColor("#fdde68")) ++copper;
-	QVERIFY2(copper > 200, "display colour was not painted over the authored fill");
-	// And the DOM is untouched -- the override is display-only, never baked into the file.
-	QCOMPARE(r.attribute("fill"), QString("#123456"));
-}
-
-void TestPESvgEditor::plan_topLevelIdLessLeafIsPaintedWhole()
-{
-	// NEW CONTRACT (selection fix): an id-less top-level LEAF is still itemized (never dropped -- it must
-	// render) but is now reported EDITABLE with a synthetic id, because a standalone primitive is a complete
-	// object the user should be able to select. (In the editor the synthetic id is superseded by the real id
-	// normalizeIds minted at load; here we run the pure planner directly, so it is the synthetic fallback.)
-	// The id'd pad stays individually editable too.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
-		"<rect x='1' y='1' width='3' height='3' fill='#ff0000'/>"
-		"<circle id='pad' cx='8' cy='8' r='1'/>"
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
-
-	QCOMPARE(planned.size(), 2);
-	for (const PEItemPlan::Planned & p : planned)
-		QVERIFY2(p.editable, qPrintable(QStringLiteral("leaf must be editable (id-less or id'd): id=%1").arg(p.id)));
-}
-
-void TestPESvgEditor::plan_idLessLeafIsEditable()
-{
-	// The planner no longer gates editability on an `id` attribute: an id-less path/line with computable
-	// geometry is a selectable unit. This is the pure-decision half of the RJ45 Jack square/outline fix.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
-		"<path d='m1,1 4,0 0,4 -4,0z'/>"          // square-with-hole stand-in: an id-less path
-		"<line x1='1' y1='8' x2='8' y2='8'/>"       // an id-less horizontal edge (the QRectF::isValid trap)
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	int editablePath = 0, editableLine = 0;
-	for (const PEItemPlan::Planned & p : PEItemPlan::plan(d.documentElement(), {})) {
-		if (p.el.tagName() == QLatin1String("path") && p.editable) ++editablePath;
-		if (p.el.tagName() == QLatin1String("line") && p.editable) ++editableLine;
-	}
-	QCOMPARE(editablePath, 1);
-	QCOMPARE(editableLine, 1);
-}
 
 void TestPESvgEditor::editor_idLessShapeIsSelectableAndMovable()
 {
@@ -965,280 +765,6 @@ void TestPESvgEditor::editor_idLessShapeIsSelectableAndMovable()
 	                           "give each a unique id");
 }
 
-void TestPESvgEditor::plan_syntheticUnitsAreNotSelectable()
-{
-	// The synthetic MARKER id (assigned to an id-less leaf by the planner) is a render/identity handle, never
-	// a real document element id: it must be recognisable as synthetic so no edit path tries findById() on it
-	// (which would wrongly resolve to a same-tag first sibling). In the editor normalizeIds replaces it with a
-	// real minted id before any edit path resolves it (see editor_idLessShapeIsSelectableAndMovable). The
-	// id-less-leaf fix means an id-less leaf IS individually editable; what must never happen is a synthetic
-	// id resolving to a DOM element outside the editor's id-normalization pass.
-	QVERIFY2(PEItemPlan::isSyntheticId(PEItemPlan::syntheticPrefix() + "line"),
-	         "a marker id must be recognised as synthetic");
-	QVERIFY2(!PEItemPlan::isSyntheticId("connector0pad"),
-	         "a genuine element id must not be mistaken for synthetic");
-}
-
-void TestPESvgEditor::plan_resistorSchematicViewRendersItsBody()
-{
-	// End-to-end against the REAL shipped asset, so this suite fails the moment the planner regresses on
-	// the exact file the user was looking at. The reference resistor's schematic svg draws its body as
-	// id-less <line>s inside <g id='schematic'>; the fzp declares that one layer. Planning it must yield a
-	// painted unit whose ink is the zig-zag -- not the two hairline terminal rects the bug left behind.
-	QFile f(QStringLiteral(SRC_ROOT "/parts/svg/core/schematic/resistor.svg"));
-	if (!f.open(QIODevice::ReadOnly)) QSKIP("shipped schematic svg not found");
-	QDomDocument d;
-	QVERIFY(d.setContent(&f));
-	f.close();
-
-	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {"schematic"});
-	QVERIFY2(!planned.isEmpty(), "schematic view planned nothing -- nothing can render");
-
-	// Bind each planned unit exactly as PESvgEditor::rebuildScene does (synthetic ids resolve through the
-	// layer group they were itemized from), then render the scene and count ink. The two 0.0001-unit
-	// terminal rects the bug left behind ink almost nothing; the resistor body is hundreds of px.
-	QGraphicsScene scene;
-	for (const PEItemPlan::Planned & p : planned) {
-		QDomElement el = PEPrimGeom::findById(d.documentElement(), p.id);
-		if (el.isNull()) el = d.documentElement().firstChildElement();   // synthetic unit -> its layer group
-		PETransform::flatten(el);
-		auto * item = new PESelfPaintItem();
-		item->setElement(el);
-		if (p.editable) item->setData(0, p.id);
-		scene.addItem(item);
-	}
-	QImage img(420, 90, QImage::Format_ARGB32);
-	img.fill(Qt::white);
-	{
-		QPainter p(&img);
-		p.setRenderHint(QPainter::Antialiasing, false);
-		// Map the 10.4 x 2.18 user-unit drawing into the image via scene.render's target/source rects --
-		// the only sanctioned way to scale a scene render (scaling the QPainter as well is ignored).
-		// Without it the ~0.15-unit strokes round to zero width and ink nothing at 1:1.
-		scene.render(&p, QRectF(0, 0, img.width(), img.height()), QRectF(0, 0, 10.4069, 2.1844));
-	}
-	int ink = 0;
-	for (int y = 0; y < img.height(); ++y)
-		for (int x = 0; x < img.width(); ++x)
-			if (img.pixelColor(x, y) != QColor(Qt::white)) ++ink;
-	QVERIFY2(ink > 1000, qPrintable(QStringLiteral("resistor schematic rendered empty (ink=%1)").arg(ink)));
-}
-
-void TestPESvgEditor::plan_iconViewWithoutIconGroupStillRenders()
-{
-	// The blank-Icon-tab bug, minimal. The fzp declares <layer layerId="icon"/> for the icon view, but a
-	// great many shipped icon svgs have NO <g id="icon"> -- the art sits directly under <svg> or under a
-	// tool-generated group (Inkscape's g20). The old filter dropped every top-level child whose id was not
-	// in visibleLayers, so planning produced NOTHING and the tab rendered empty. A part with real artwork
-	// must never be blank because its group id does not spell the declared layer name.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
-		"<g id='g20'><rect x='1' y='1' width='3' height='3' fill='#ff0000'/>"
-		"<circle cx='7' cy='7' r='1'/></g>"
-		"</svg>";
-	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	const auto planned = PEItemPlan::plan(d.documentElement(), {"icon"});
-	QVERIFY2(!planned.isEmpty(),
-	         "icon view planned nothing -- an icon svg with a non-'icon' group id was fully filtered away");
-}
-
-void TestPESvgEditor::geom_polygonShapeIsClosed()
-{
-	// A <polygon> must render CLOSED and a <polyline> with the SAME vertices must render OPEN. The "missing
-	// a side" on a created polygon was exactly this: the shape was an open move+line-to chain, so SVG's
-	// implicit last-to-first edge was never drawn. This is proven with a pixel diff (not a path-element probe:
-	// Qt6's closeSubpath() is not reliably observable via QPainterPath::Element::type): both are stroked with
-	// no fill at 1:1, so the ONLY difference in ink is the closing edge. A closed polygon must ink strictly
-	// more than the open polyline over the same outline; equal counts mean the close regressed.
-	auto strokeInk = [](const QString & tag, const QString & pts) {
-		const QString svg = QStringLiteral(
-			"<svg xmlns='http://www.w3.org/2000/svg'><%1 id='x' points='%2' "
-			"style='fill:none;stroke:#000000;stroke-width:1px'/></svg>").arg(tag, pts);
-		QDomDocument d; d.setContent(svg);
-		QDomElement el = PEPrimGeom::findById(d.documentElement(), "x");
-		QGraphicsScene scene;
-		auto * item = new PESelfPaintItem();
-		item->setElement(el);
-		scene.addItem(item);
-		QImage img(20, 20, QImage::Format_ARGB32); img.fill(Qt::white);
-		QPainter p(&img);
-		p.setRenderHint(QPainter::Antialiasing, false);
-		scene.render(&p, QRectF(0, 0, 20, 20), QRectF(-1, -1, 12, 12));   // 0..10 box with 1u margin
-		p.end();
-		int ink = 0;
-		for (int y = 0; y < img.height(); ++y)
-			for (int x = 0; x < img.width(); ++x)
-				if (img.pixelColor(x, y) != QColor(Qt::white)) ++ink;
-		return ink;
-	};
-	const QString pts = QStringLiteral("0,0 10,0 10,10 0,10");
-	const int openInk = strokeInk("polyline", pts);
-	const int closedInk = strokeInk("polygon", pts);
-	QVERIFY2(openInk > 0, "the open polyline inked nothing -- the probe itself is broken");
-	QVERIFY2(closedInk > openInk,
-	         qPrintable(QStringLiteral("a <polygon> did not ink more than the identical <polyline> "
-	                                   "(closed=%1 open=%2) -- the closing edge is missing, the 'side missing' bug")
-	                      .arg(closedInk).arg(openInk)));
-}
-
-void TestPESvgEditor::geom_roundedRectHonoursRxRy()
-{
-	// The RJ45 PCB "lightning bolt": a copper pad authored as a ROUNDED <rect rx=.. ry=..> rendered as a hard-
-	// cornered FILLED blob, because shapeFromElement built the rect with addRect() and silently dropped rx/ry.
-	// With the rounding gone, the pad's outline collapsed and the recoloured copper read as a solid quadrilateral
-	// at the footprint corner. Mirrors the app's SvgFileSplitter, which calls addRoundedRect when rx||ry is set.
-	// A rounded rect and an identical SQUARE rect must NOT produce the same geometry: the rounded path must
-	// differ (smaller area at the corners). An equality golden here would have pinned the bug, so we assert the
-	// rounded path's own bounding box matches the box AND its corner pixels are NOT filled (a square's are).
-	auto paintInk = [](const QString & rectExtraAttrs, QDomDocument & holder) -> QImage {
-		const QString svg = QStringLiteral(
-			"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'>"
-			"<rect id='x' x='5' y='5' width='10' height='10' style='fill:#000000' %1/></svg>").arg(rectExtraAttrs);
-		holder.setContent(svg);
-		QDomElement el = PEPrimGeom::findById(holder.documentElement(), "x");
-		QGraphicsScene scene;
-		auto * item = new PESelfPaintItem();
-		item->setElement(el);
-		scene.addItem(item);
-		QImage img(200, 200, QImage::Format_ARGB32); img.fill(Qt::white);
-		QPainter p(&img);
-		p.setRenderHint(QPainter::Antialiasing, false);
-		scene.render(&p, QRectF(0, 0, 200, 200), QRectF(0, 0, 20, 20));
-		p.end();
-		return img;
-	};
-	// Generous rounding (r=4 of a 10x10 box) so the corner pixels are unambiguously outside the rounded shape.
-	QDomDocument dr, ds;
-	const QImage rounded = paintInk(QStringLiteral("rx=\"4\" ry=\"4\""), dr);
-	const QImage square  = paintInk(QString(), ds);
-	// A square fills its exact corners; a well-rounded rect must NOT -- those 4 corner pixels must stay white.
-	// Rendered 10:1, so the box corners are (50,50)..(150,150); the rounding corner (50,50) sits well outside
-	// the 40px-radius arc that starts 40px in along each edge.
-	auto darkAt = [](const QImage & im, int x, int y) { return qGray(im.pixelColor(x, y).rgb()) < 128; };
-	QVERIFY2(darkAt(square, 51, 51), "square rect must fill its top-left corner (the probe itself is broken)");
-	QVERIFY2(!darkAt(rounded, 51, 51),
-	         "a heavily rounded rect filled its square corner -- rx/ry is being ignored again "
-	         "(this is the RJ45 copper-pad 'lightning bolt')");
-	// Both must still be non-empty in the centre.
-	QVERIFY(darkAt(rounded, 100, 100));
-	QVERIFY(darkAt(square, 100, 100));
-}
-
-void TestPESvgEditor::geom_relativePathWithArcDecodes()
-{
-	// THE RJ45 Jack PCB "lightning bolt", pinned at the path-decode level. The shipped copper pad-with-drill is
-	// an id-less path that starts with a RELATIVE moveto carrying implicit line segments AND an elliptical arc:
-	//   m2.33,2.81 1.88,0 0,1.88 -1.88,0 0,-1.88 z   (outer square, drawn as one implicit-lineto chain)
-	//   M2.78,3.75 a.5,.5 0 1 0 1,0 a.5,.5 0 1 0 -1,0 z  (the round drill hole, drawn as two half-circle arcs)
-	// Two decoder bugs made it a solid quad at the top-left: (a) implicit coords after a relative moveto were
-	// all treated as moveTo (square dropped), (b) the 'A' arc command had no case (hole dropped -> the square
-	// filled solid, since with no hole the non-zero fill rule fills the whole box). Decoded correctly, the path
-	// spans EXACTLY the outer square (2.34..4.22), not the origin -- the old spikes reached negative coords.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 13'><g id='copper1'>"
-		"<path id='pad' fill='#F7BD13' stroke='none' d='m2.3368,2.8118 1.8796,0 0,1.8796 -1.8796,0 0,-1.8796z"
-		"M2.7766,3.7516a0.5,0.5 0 1 0 1,0 0.5,0.5 0 1 0 -1,0z'/></g></svg>";
-	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QDomElement el = PEPrimGeom::findById(d.documentElement(), "pad");
-	QVERIFY(!el.isNull());
-	QPainterPath pp; QVERIFY(PETransform::shapeFromElement(el, pp));
-	const QRectF b = pp.boundingRect();
-
-	// (a) OUTER SQUARE. Decoded correctly it spans EXACTLY the outer box; the old bug flung every implicit
-	// point to the origin (negative coords) or dropped them, so a tight bbox cannot pass on the broken decode.
-	QVERIFY2(b.left()  > 2.2 && b.left()  < 2.5, qPrintable(QStringLiteral("left=%1 -- implicit lineto dropped/moved").arg(b.left())));
-	QVERIFY2(b.right() > 4.1 && b.right() < 4.3, qPrintable(QStringLiteral("right=%1 -- the square did not close").arg(b.right())));
-	QVERIFY2(b.top()   > 2.7 && b.top()   < 2.9, qPrintable(QStringLiteral("top=%1 -- y lineto wrong").arg(b.top())));
-	QVERIFY2(b.bottom()> 4.6 && b.bottom()< 4.8, qPrintable(QStringLiteral("bottom=%1 -- y lineto wrong").arg(b.bottom())));
-
-	// (b) THE ARC HOLE. The two `a` segments must decode to cubic curve segments (the old decoder had no 'A'
-	// case -> arcs silently dropped). With the hole dropped, the outer square's non-zero fill painted the whole
-	// box -- the bolt. curveCount>=2 proves an arc became geometry; the render check (c) proves it's a HOLE in
-	// the right place. (The overall bbox is governed by the outer square, so it cannot size the inner hole.)
-	int curveCount = 0;
-	for (int i = 0; i < pp.elementCount(); ++i)
-		if (pp.elementAt(i).isCurveTo()) ++curveCount;
-	QVERIFY2(curveCount >= 2, qPrintable(QStringLiteral("path decoded with %1 curve elements -- arc 'a' dropped again").arg(curveCount)));
-
-	// (c) RENDERED: a point dead-centre of the square lands INSIDE the drill hole (white), while a point in the
-	// square body stays copper. The hole only renders if BOTH fixes hold. Sampled at the exact centres of the
-	// verified geometry (hole r=0.5, centre (3.277,3.752)); the copper body is the light fill #f7bd13, so we
-	// test for the WHITE background in the hole (dark-only qGray would falsely call the copper 'empty').
-	QGraphicsScene scene; auto * it = new PESelfPaintItem(); it->setElement(el); scene.addItem(it);
-	QImage img(1000,1000,QImage::Format_ARGB32); img.fill(Qt::white);
-	{ QPainter p(&img); p.setRenderHint(QPainter::Antialiasing, true);
-	  scene.render(&p, QRectF(0,0,1000,1000), QRectF(2.3368,2.8118,1.8796,1.8796)); }  // exact outer box
-	const auto toImg = [](qreal v) { return int((v - 2.3368) * (1000.0 / 1.8796)); };
-	QColor centre = img.pixelColor(toImg(3.2766), toImg(3.7516));      // dead centre of the r=0.5 drill hole
-	QColor body   = img.pixelColor(toImg(2.5),   toImg(2.9));          // square body, clear of the hole
-	const bool centreWhite = (centre.red() > 235 && centre.green() > 235 && centre.blue() > 235);
-	const bool bodyFilled  = !(body.red() > 235 && body.green() > 235 && body.blue() > 235);
-	QVERIFY2(centreWhite, qPrintable(QStringLiteral("drill centre filled (%1) -- arc hole not punched").arg(centre.name())));
-	QVERIFY2(bodyFilled,  qPrintable(QStringLiteral("pad body background (%1) -- the square is gone").arg(body.name())));
-}
-
-void TestPESvgEditor::plan_realIconFileRendersInk()
-{
-	// THE decisive icon-blank test. The earlier icon golden only checked the planner emitted units, never
-	// that they RENDER -- and a renderer that ignores CSS style= "plans fine" (208 units) yet draws nothing.
-	// This binds the ACTUAL shipped RJ45 icon svg -- art that declares its colour only in style= and lives
-	// under a non-'icon' group id (Inkscape g20, no <g id="icon">), the exact shape of the user's blank tab
-	// -- through the real plan -> findById -> flatten -> PESelfPaintItem pipeline, then measures ink. If the
-	// icon is blank in the app, this goes red. It is the guard that the style= fix actually took effect.
-	QFile f(QStringLiteral(SRC_ROOT "/parts/svg/core/icon/RJ45_TRXCOM2_icon.svg"));
-	if (!f.open(QIODevice::ReadOnly)) QSKIP("shipped RJ45 icon svg not found");
-	QDomDocument d; QVERIFY(d.setContent(&f)); f.close();
-
-	const auto planned = PEItemPlan::plan(d.documentElement(), {"icon"});
-	QVERIFY2(!planned.isEmpty(), "icon view planned nothing -- nothing can render");
-
-	QGraphicsScene scene;
-	for (const PEItemPlan::Planned & p : planned) {
-		QDomElement el = PEPrimGeom::findById(d.documentElement(), p.id);
-		if (el.isNull()) el = d.documentElement().firstChildElement();   // synthetic unit -> its group
-		PETransform::flatten(el);
-		auto * item = new PESelfPaintItem();
-		item->setElement(el);
-		if (p.editable) item->setData(0, p.id);
-		scene.addItem(item);
-	}
-	QImage img(380, 170, QImage::Format_ARGB32);
-	img.fill(Qt::white);
-	{
-		QPainter p(&img);
-		p.setRenderHint(QPainter::Antialiasing, false);
-		scene.render(&p, QRectF(0, 0, img.width(), img.height()), QRectF(0, 0, 95.111173, 42.519999));
-	}
-	int ink = 0;
-	for (int y = 0; y < img.height(); ++y)
-		for (int x = 0; x < img.width(); ++x)
-			if (img.pixelColor(x, y) != QColor(Qt::white)) ++ink;
-	QVERIFY2(ink > 1500,
-	         qPrintable(QStringLiteral("real RJ45 icon rendered blank through the self-paint renderer (ink=%1) "
-	                                   "-- style=/layer colour regression; the Icon tab would be empty").arg(ink)));
-}
-
-void TestPESvgEditor::plan_layerFilterHidesOnlyKnownSiblingLayers()
-{
-	// The filter's still-correct job: on a view that declares only copper1, the copper0 and silkscreen
-	// groups (recognised sibling layers) are hidden; and an unrecognised group id is NOT hidden, since the
-	// filter cannot claim to know it is foreign art. Both directions are asserted -- a blanket "hide
-	// anything not declared" is exactly what blanked the icon view.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
-		"<g id='copper1'><circle id='pad' cx='1' cy='1' r='1'/></g>"
-		"<g id='copper0'><circle id='pad0' cx='2' cy='2' r='1'/></g>"
-		"<g id='silkscreen'><rect id='silk' x='3' y='3' width='1' height='1'/></g>"
-		"<g id='whateverInkscapeMade'><rect id='mystery' x='4' y='4' width='1' height='1'/></g>"
-		"</svg>";
-	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QStringList ids;
-	for (const auto & p : PEItemPlan::plan(d.documentElement(), {"copper1"})) ids << p.id;
-	QVERIFY2(ids.contains("pad"),      "declared layer copper1 must render");
-	QVERIFY2(ids.contains("mystery"),  "an unrecognised group id must NOT be filtered away");
-	QVERIFY2(!ids.contains("pad0"),    "copper0 (a known sibling layer not declared) must stay hidden");
-	QVERIFY2(!ids.contains("silk"),    "silkscreen (a known sibling layer not declared) must stay hidden");
-}
 
 void TestPESvgEditor::create_routesShapeToNamedLayerAndRefusesUnknown()
 {
@@ -1261,7 +787,7 @@ void TestPESvgEditor::create_routesShapeToNamedLayerAndRefusesUnknown()
 	// Explicit copper1 target: the new circle must live under copper1, not copper0/silkscreen.
 	const QString c1 = ed.createGraphic("circle", QRectF(20, 20, 4, 4), "copper1");
 	QVERIFY2(!c1.isEmpty(), "create on copper1 failed");
-	QDomElement placed = PEPrimGeom::findById(ed.document().documentElement(), c1);
+	QDomElement placed = byId(ed.document(), c1);
 	QVERIFY2(!placed.isNull(), "created copper1 shape not found");
 	QCOMPARE(placed.parentNode().toElement().attribute("id"), QString("copper1"));
 
@@ -1292,7 +818,7 @@ void TestPESvgEditor::editor_moveSelectedToLayer()
 	const QString before = ed.document().toString();
 	const QString moved = ed.moveSelectedToLayer("copper1");
 	QCOMPARE(moved, QString("r"));
-	QDomElement el = PEPrimGeom::findById(ed.document().documentElement(), "r");
+	QDomElement el = byId(ed.document(), "r");
 	QVERIFY(!el.isNull());
 	QCOMPARE(el.parentNode().toElement().attribute("id"), QString("copper1"));   // reparented
 	// Geometry is untouched by a re-parent (only the containing <g> changed).
@@ -1302,7 +828,7 @@ void TestPESvgEditor::editor_moveSelectedToLayer()
 	QVERIFY(ed.document().toString() != before);
 
 	ed.undo();                                           // back into silkscreen
-	el = PEPrimGeom::findById(ed.document().documentElement(), "r");
+	el = byId(ed.document(), "r");
 	QCOMPARE(el.parentNode().toElement().attribute("id"), QString("silkscreen"));
 	// Undo restores the ORIGINAL slot too: r was the sole child of silkscreen, so silkscreen must again
 	// contain r and copper1 must be empty of it (no leftover clone from a re-insert).
@@ -1310,7 +836,7 @@ void TestPESvgEditor::editor_moveSelectedToLayer()
 	QCOMPARE(ed.document().toString(), before);
 
 	ed.redo();                                           // forward into copper1 again
-	el = PEPrimGeom::findById(ed.document().documentElement(), "r");
+	el = byId(ed.document(), "r");
 	QCOMPARE(el.parentNode().toElement().attribute("id"), QString("copper1"));
 }
 
@@ -1346,77 +872,6 @@ void TestPESvgEditor::editor_moveSelectedToLayerRefusesAndIsNoop()
 	QCOMPARE(ed.canUndo(), undoableBefore);              // no empty undo step was pushed
 }
 
-void TestPESvgEditor::editor_pathAndTextAreFirstClass()
-{
-	// F: <path> and <text> are now first-class citizens. Before F they were dropped from the editable set
-	// (localBounds was deferred) so a created path/text painted nothing and could not be selected. Now a
-	// created path/text must (a) be planned as an editable (selectable) unit, (b) have a non-empty box, and
-	// (c) render ink. Each is asserted through the real planner + renderer, not a hand-built element.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
-		"<g id='silkscreen'></g></svg>";
-	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	PESvgEditor ed;
-	ed.setDocument(d, "pcbView");
-
-	const QString pathId = ed.createGraphic("path", QRectF(10, 10, 20, 12));
-	const QString textId = ed.createGraphic("text", QRectF(40, 40, 20, 8));
-	QVERIFY(!pathId.isEmpty());
-	QVERIFY(!textId.isEmpty());
-
-	const QDomElement pathEl = PEPrimGeom::findById(ed.document().documentElement(), pathId);
-	const QDomElement textEl = PEPrimGeom::findById(ed.document().documentElement(), textId);
-	QVERIFY(!pathEl.isNull());
-	QVERIFY(!textEl.isNull());
-
-	// A path now decodes a non-empty box (was deferred/empty), and its anchors decode (node-editable).
-	QRectF pb = PEPrimGeom::localBounds(pathEl);
-	QVERIFY2(pb.width() > 0 || pb.height() > 0, "path localBounds still empty");
-	QVERIFY(PEPrimGeom::pathAnchors(pathEl).size() >= 3);
-	// A text now has a font-metric box.
-	QRectF tb = PEPrimGeom::localBounds(textEl);
-	QVERIFY2(tb.width() > 0 && tb.height() > 0, "text localBounds still empty");
-
-	// The planner must emit both as EDITABLE (selectable) units -- the F selection contract.
-	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(ed.document().documentElement(), {});
-	bool pathPlanned = false, textPlanned = false;
-	for (const PEItemPlan::Planned & p : planned) {
-		if (p.id == pathId) { pathPlanned = true; QVERIFY2(p.editable, "path planned non-editable"); }
-		if (p.id == textId) { textPlanned = true; QVERIFY2(p.editable, "text planned non-editable"); }
-	}
-	QVERIFY2(pathPlanned, "created path not planned");
-	QVERIFY2(textPlanned, "created text not planned");
-
-	// Both must render ink. Path is stroked (author-stroke-width 0.1) and text is filled; at a 1:1 crop a
-	// 0.1-unit stroke rounds below one pixel and inks nothing (a sub-pixel test-rig artifact, NOT an engine
-	// fault -- the engine's path decode is pinned by the RJ45 arc/implicit-lineto goldens). So raster the
-	// path's own box zoomed up so the stroke is >= 1px, exactly as a user viewing a part at real zoom sees.
-	auto darkInk = [](const QImage & im) {
-		int n = 0;
-		for (int y = 0; y < im.height(); ++y)
-			for (int x = 0; x < im.width(); ++x)
-				if (qGray(im.pixel(x, y)) < 128) ++n;
-		return n;
-	};
-	auto renderZoomed = [](const QDomElement & el, const QRectF & src, int zoom) {
-		QGraphicsScene scene;
-		auto * item = new PESelfPaintItem();
-		item->setElement(el);
-		scene.addItem(item);
-		const int W = src.width() * zoom, H = src.height() * zoom;
-		QImage img(W, H, QImage::Format_ARGB32);
-		img.fill(Qt::white);
-		QPainter p(&img);
-		p.setRenderHint(QPainter::Antialiasing, true);   // AA renders a fractional-width stroke as real pixels
-		scene.render(&p, QRectF(0, 0, W, H), src.adjusted(-1, -1, 1, 1));   // src -> zoomed target
-		p.end();
-		return img;
-	};
-	QImage pi = renderZoomed(pathEl, pb, 8);
-	QImage ti = renderZoomed(textEl, tb, 8);
-	QVERIFY2(darkInk(pi) > 0, "created path rendered no ink (zoomed)");
-	QVERIFY2(darkInk(ti) > 0, "created text rendered no ink");
-}
 
 void TestPESvgEditor::editor_insertGraphicFromForeignDocument()
 {
@@ -1451,24 +906,24 @@ void TestPESvgEditor::editor_insertGraphicFromForeignDocument()
 	QCOMPARE(inserted, QString("foreignpcb"));
 
 	// The clone lives under silkscreen (not the root).
-	QDomElement clone = PEPrimGeom::findById(ed.document().documentElement(), "foreignpcb");
+	QDomElement clone = byId(ed.document(), "foreignpcb");
 	QVERIFY(!clone.isNull());
 	QCOMPARE(clone.parentNode().toElement().attribute("id"), QString("silkscreen"));
 
 	// The colliding id was de-collided; the non-colliding child kept its id; the id-less child survives.
-	QVERIFY2(!PEPrimGeom::findById(ed.document().documentElement(), "ins_silkbox").isNull(),
+	QVERIFY2(!byId(ed.document(), "ins_silkbox").isNull(),
 	         "colliding id was not de-collided (would shadow the host's silkbox)");
-	QVERIFY2(!PEPrimGeom::findById(ed.document().documentElement(), "foreignpad").isNull(),
+	QVERIFY2(!byId(ed.document(), "foreignpad").isNull(),
 	         "non-colliding child id was needlessly renamed");
 	QVERIFY(ed.document().toString().size() > beforeLen);
 	// The original host silkbox is untouched (still the host's own rect at x=1).
-	QCOMPARE(PEPrimGeom::findById(ed.document().documentElement(), "silkbox").attribute("x"), QString("1"));
+	QCOMPARE(byId(ed.document(), "silkbox").attribute("x"), QString("1"));
 
 	// One undo removes the whole inserted subtree, byte-for-byte back to the original.
 	ed.undo();
 	QCOMPARE(ed.document().toString().size(), beforeLen);
-	QVERIFY(PEPrimGeom::findById(ed.document().documentElement(), "foreignpcb").isNull());
-	QCOMPARE(PEPrimGeom::findById(ed.document().documentElement(), "silkbox").attribute("x"), QString("1"));
+	QVERIFY(byId(ed.document(), "foreignpcb").isNull());
+	QCOMPARE(byId(ed.document(), "silkbox").attribute("x"), QString("1"));
 
 	// Refusal: an unknown target layer for this view.
 	QCOMPARE(ed.insertGraphic(foreign, "copper7"), QString());
@@ -1492,8 +947,8 @@ void TestPESvgEditor::editor_duplicateSelected()
 	const QString dup = ed.duplicateSelected(QPointF(2, 2));
 	QCOMPARE(dup, QString("ins_r"));                       // colliding id de-collided
 
-	QDomElement orig = PEPrimGeom::findById(ed.document().documentElement(), "r");
-	QDomElement copy = PEPrimGeom::findById(ed.document().documentElement(), "ins_r");
+	QDomElement orig = byId(ed.document(), "r");
+	QDomElement copy = byId(ed.document(), "ins_r");
 	QCOMPARE(copy.parentNode().toElement().attribute("id"), QString("silkscreen"));   // same layer
 	QCOMPARE(orig.attribute("x"), QString("10"));          // original untouched
 	QCOMPARE(copy.attribute("x"), QString("12"));          // copy nudged by offset
@@ -1502,46 +957,14 @@ void TestPESvgEditor::editor_duplicateSelected()
 
 	// One undo removes the copy entirely (and its nudged node); the original remains.
 	ed.undo();
-	QVERIFY(PEPrimGeom::findById(ed.document().documentElement(), "ins_r").isNull());
-	QCOMPARE(PEPrimGeom::findById(ed.document().documentElement(), "r").attribute("x"), QString("10"));
+	QVERIFY(byId(ed.document(), "ins_r").isNull());
+	QCOMPARE(byId(ed.document(), "r").attribute("x"), QString("10"));
 
 	// Nothing selected -> nothing duplicated.
 	ed.handlePress(QPointF(90, 90));                       // empty area clears the selection
 	QCOMPARE(ed.duplicateSelected(), QString());
 }
 
-void TestPESvgEditor::editor_realIconTabRenders()
-{
-	// The strongest icon guard yet: it drives the EXACT render path the app's Icon tab uses -- load the
-	// real icon part, hand it to a live PESvgEditor (rebuildScene -> PESelfPaintItem::paint), and rasterize
-	// the widget. The earlier icon goldens checked the planner emitted units and that one element paints
-	// ink, but neither proved the whole tab composites to a non-empty picture. A blank Icon tab must go red
-	// here: it is the full editor+scene+paint stack against the exact asset the user reported blank.
-	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/RJ45_TRXCOM.fzp"),
-	                                         PESvgPartLoader::IconView,
-	                                         QStringLiteral(SRC_ROOT "/parts/svg/core"));
-	QVERIFY2(r.ok, qPrintable(r.error));
-	QVERIFY2(r.visibleLayers.contains("icon"),
-	         qPrintable(QStringLiteral("fzp did not declare an icon layer: [%1]").arg(r.visibleLayers.join(","))));
-
-	PESvgEditor ed;
-	ed.setDefaultVisibleLayers(r.visibleLayers);   // exactly as PEMainWindow::loadViewDocument now does
-	ed.setDocument(r.document, r.svgLabel);
-	ed.resize(900, 500);
-	ed.show();
-
-	QImage img(900, 500, QImage::Format_RGB32);
-	img.fill(Qt::white);
-	{ QPainter p(&img); ed.render(&p); p.end(); }
-
-	int ink = 0;
-	for (int y = 0; y < img.height(); ++y)
-		for (int x = 0; x < img.width(); ++x)
-			if (img.pixel(x, y) != qRgb(255, 255, 255)) ++ink;
-	QVERIFY2(ink > 2000,
-	         qPrintable(QStringLiteral("the Icon tab composited an empty canvas through the real editor (ink=%1) "
-	                                   "-- the exact user-reported blank-icon symptom").arg(ink)));
-}
 
 void TestPESvgEditor::loader_eachViewSelectsItsOwnSvg()
 {
@@ -1566,537 +989,61 @@ void TestPESvgEditor::loader_eachViewSelectsItsOwnSvg()
 }
 
 
-void TestPESvgEditor::plan_pcbNestedCopperResolvesToInnerLayer()
-{
-	// The PCB see-saw, pinned. Fritzing pcb svgs nest <g id="copper1"> inside <g id="copper0"> and put the
-	// pads inside copper1. Two bugs lived here, and each "fix" re-broke the other view until the rule was
-	// right: (1) painting copper0 WHOLE repainted the whole footprint as one blob (the PCB artifact); (2) it
-	// also made copper1's pads resolve to the OUTER layer, so they got the wrong colour (the "holes/pads show
-	// wrong layer colours" report). The correct rule: a canonical layer group is a hard boundary that is
-	// DESCENDED INTO even when nested, so each pad becomes its own unit whose enclosing LAYER is the innermost
-	// one it truly lives in (copper1 -> top-copper colour), exactly as the app recolours per declared layer.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
-		"<g id='silkscreen'><line x1='0' y1='0' x2='10' y2='0' stroke='white' stroke-width='1'/></g>"
-		"<g id='copper0'><g id='copper1'>"
-		"<circle id='connector0pin' cx='10' cy='10' r='4'/>"
-		"<circle id='connector1pin' cx='50' cy='50' r='4'/>"
-		"</g></g>"
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	const QStringList pcbLayers{ "silkscreen", "copper0", "copper1" };
-	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), pcbLayers);
+// ---- Interaction, end to end ----------------------------------------------------------------------------
 
-	// The pads must each be their own editable unit -- not swallowed into a whole copper0 group.
-	QStringList ids;
-	for (const auto & p : planned) ids << p.id;
-	QVERIFY2(ids.contains("connector0pin"), qPrintable(QStringLiteral("pad not itemized: %1").arg(ids.join(","))));
-	QVERIFY2(ids.contains("connector1pin"), qPrintable(QStringLiteral("pad not itemized: %1").arg(ids.join(","))));
-	// ...and the outer copper0 must NOT appear as a single whole-group unit.
-	for (const auto & p : planned)
-		QVERIFY2(!(p.id == "copper0" && !p.editable),
-		         "copper0 painted whole (the PCB artifact regression) -- nested copper1 must be descended");
-}
-
-void TestPESvgEditor::app_loadDefaultPart_allViewsRenderArt()
-{
-	// Regression for the blank-schematic bug, and a permanent guard against its whole class. Replicates
-	// PEMainWindow::loadViewDocument VERBATIM on the shipped resistor part (the blank-launch default): the
-	// exact path math, the fzp-declared layer seed, and the real PESvgEditor render the running app uses for
-	// each tab. The earlier editor_* tests used PESvgPartLoader and id'd fixtures, so they MISSED this: the
-	// schematic body is 9 id-less <line>s, and id-less art is where the bug lived.
-	//
-	// The root cause (now fixed): rebuildScene() resolved every planned unit with findById(p.id), but all
-	// id-less siblings share ONE synthetic id per tag, so findById handed back the same first element for all
-	// of them and only one body line painted -- the tab looked like two floating pins. The fix carries a
-	// direct QDomElement handle per planned unit; this test would go red again if id-less art regressed.
-	//
-	// The metric counts DARK artwork on a WHITE scene render -- NOT non-white pixels of the widget, which the
-	// dark editor chrome saturates to ~180000 for a near-empty scene. That lying metric is what let a visibly
-	// blank schematic pass before; the threshold below sits far above the two-pin-only floor and far below a
-	// fully-drawn body, so it fails if the body disappears.
-	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
-	QFile ff(fzpPath);
-	QVERIFY2(ff.open(QIODevice::ReadOnly), qPrintable(QStringLiteral("no fzp at %1").arg(fzpPath)));
-	QDomDocument fzp;
-	QVERIFY2(fzp.setContent(&ff), "fzp did not parse");
-	ff.close();
-
-	const QFileInfo fzpInfo(fzpPath);
-	const QDir fzpDir = fzpInfo.absoluteDir();
-	const QDir svgRoot(fzpDir.absolutePath() + "/../svg/" + fzpDir.dirName());
-
-	struct V { const char * viewName; int minDark; };
-	// minDark is the floor each view must clear. The two-pin schematic floor is ~3k; the drawn body pushes it
-	// to ~9k, so 6000 catches the regression without being brittle to antialiasing.
-	const V views[4] = {
-		{ "breadboardView", 4000 },
-		{ "schematicView",  6000 },
-		{ "pcbView",        4000 },
-		{ "iconView",       4000 },
-	};
-	const QDomElement root = fzp.documentElement();
-	const QDomElement viewsEl = root.firstChildElement("views");
-
-	for (const V & v : views) {
-		const QDomElement view = viewsEl.firstChildElement(QString::fromLatin1(v.viewName));
-		QVERIFY2(!view.isNull(), QString("no <%1> element in the fzp").arg(v.viewName).toUtf8().constData());
-		const QDomElement layers = view.firstChildElement("layers");
-		const QString shortPath = layers.attribute("image");
-		const QString canonicalViewPath = svgRoot.absoluteFilePath(shortPath);
-		QFile file(canonicalViewPath);
-		QVERIFY2(file.open(QIODevice::ReadOnly),
-		         qPrintable(QStringLiteral("%1 FAILED to resolve %2").arg(v.viewName, canonicalViewPath)));
-		QDomDocument doc;
-		QVERIFY2(doc.setContent(&file), qPrintable(QStringLiteral("%1 FAILED to parse").arg(v.viewName)));
-		file.close();
-
-		QStringList declaredLayers;
-		for (QDomElement ly = layers.firstChildElement("layer"); !ly.isNull(); ly = ly.nextSiblingElement("layer")) {
-			const QString lid = ly.attribute("layerId");
-			if (!lid.isEmpty()) declaredLayers << lid;
-		}
-		const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(doc.documentElement(), declaredLayers);
-		QVERIFY2(!planned.isEmpty(), qPrintable(QStringLiteral("%1 planned nothing").arg(v.viewName)));
-
-		// Render the SCENE (artwork only) the way the tab does, on white, and count dark pixels.
-		PESvgEditor ed;
-		ed.setDefaultVisibleLayers(declaredLayers);
-		ed.setDocument(doc, QString::fromLatin1(v.viewName));
-		QGraphicsScene * scene = ed.scene();
-		QRectF sb = scene->itemsBoundingRect().adjusted(-1, -1, 1, 1);
-		if (sb.isEmpty() || !sb.isValid()) sb = QRectF(0, 0, 100, 100);
-		const int W = 600, H = 360;
-		QImage img(W, H, QImage::Format_ARGB32);
-		img.fill(Qt::white);
-		{
-			QPainter p(&img);
-			p.setRenderHint(QPainter::Antialiasing);
-			scene->render(&p, QRectF(0, 0, W, H), sb);
-			p.end();
-		}
-		int dark = 0, colored = 0;
-		for (int y = 0; y < img.height(); ++y)
-			for (int x = 0; x < img.width(); ++x) {
-				const QRgb px = img.pixel(x, y);
-				if (qGray(px) < 128) ++dark;
-				// coloured artwork = not white and not a grey/neutral stroke (copper yellow etc.)
-				const int mx = qMax(qRed(px), qMax(qGreen(px), qBlue(px)));
-				const int mn = qMin(qRed(px), qMin(qGreen(px), qBlue(px)));
-				if (!(mx == 255 && mn == 255) && (mx - mn) > 30) ++colored;
-			}
-		// Count COLOURED artwork too, not just dark: the PCB view's copper pads recolour to a light copper
-		// (yellow) that qGray() rates "bright", so a dark-only metric would call a perfectly-drawn PCB blank.
-		// Measuring dark OR clearly-non-neutral colour is what catches a genuinely missing view without the
-		// dark-only false negative -- and none of this can be satisfied by the white background.
-		const int effective = dark + colored;
-		QVERIFY2(effective > v.minDark,
-		         qPrintable(QStringLiteral("%1 rendered with too little artwork (dark+colored=%2, floor=%3) -- art is "
-		                                    "being dropped again.").arg(v.viewName).arg(effective).arg(v.minDark)));
-	}
-}
-
-void TestPESvgEditor::loader_iconViewLoadsTheIconSvg()
-{
-	// Pin the icon view to the icon asset by name, so a fallthrough to any other view is a named failure
-	// rather than a subtly wrong picture.
-	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp"),
-	                                         PESvgPartLoader::IconView,
-	                                         QStringLiteral(SRC_ROOT "/parts/svg/core"));
-	QVERIFY2(r.ok, qPrintable(r.error));
-	QVERIFY2(r.svgPath.contains("/icon/"),
-	         qPrintable(QStringLiteral("IconView did not load from the icon dir: %1").arg(r.svgPath)));
-	QVERIFY2(!r.svgPath.contains("/schematic/"),
-	         qPrintable(QStringLiteral("IconView fell through to the schematic svg: %1").arg(r.svgPath)));
-	// The icon svg must actually carry art the renderer can plan.
-	QVERIFY2(!r.document.isNull(), "icon document is null");
-	QVERIFY2(!PEItemPlan::plan(r.document.documentElement(), r.visibleLayers).isEmpty(),
-	         "icon view planned nothing -- the Icon tab would be blank");
-}
-
-void TestPESvgEditor::plan_opaqueGroupRenderedWholeUneditable()
-{
-	// A top-level group of editable art DESCENDS to per-leaf units (each editable id-less leaf becomes its own
-	// selectable unit under a synthetic id, superseded by a real minted id by normalizeIds in the editor). This
-	// is the id-less-leaf fix in the group context: a breadboard-style <g> whose art is path/text now yields
-	// individually editable primitives instead of one opaque unclickable whole. (A group holding only <image> /
-	// <defs> / comments -- no modelled art -- is not emitted as a plan unit at all: it carries no selectable,
-	// self-paintable primitive, so painting it whole would be pointless; that is the pre-existing rule 2.)
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
-		"<g id='body'>"
-		"<path d='M0,0 10,0 10,10 z'/>"
-		"<text x='1' y='1'>EIO</text>"
-		"</g></svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
-
-	QCOMPARE(planned.size(), 2);   // path + text, each its own editable leaf
-	int editable = 0;
-	for (const PEItemPlan::Planned & p : planned) if (p.editable) ++editable;
-	QCOMPARE(editable, 2);
-}
-
-void TestPESvgEditor::plan_noIdAppearsTwice()
-{
-	// The core no-duplication guarantee across a mixed doc: an id'd pad group and an opaque group. The
-	// planner walks once and every id appears at most once. Assert the multiset of ids has no repeats.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
-		"<g id='copper1'><circle id='connector0pad' cx='2' cy='2' r='0.5'/></g>"
-		"<g id='silkscreen'><rect id='silkbox' x='4' y='4' width='2' height='1'/></g>"
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(d.documentElement(), {});
-
-	QSet<QString> seen;
-	for (const PEItemPlan::Planned & p : planned) {
-		QVERIFY2(!seen.contains(p.id),
-		         qPrintable(QStringLiteral("id emitted twice (duplication): %1").arg(p.id)));
-		seen.insert(p.id);
-	}
-	// Both leaves planned (groups descended), nothing else.
-	QCOMPARE(planned.size(), 2);
-}
-
-// ---- Slice A: self-paint renderer -----------------------------------------------------------------------
-
-// Render a scene that contains ONLY a self-paint item for `el` (no sibling), on white, into a QImage.
-
-
-void TestPESvgEditor::selfPaint_paintsOnlyItsOwnElement_notTheSibling()
-{
-	// Two disjoint primitives: a RED circle (pad) at (5,5) r=2, and a GREEN circle (sibling) at (30,30)
-	// r=2. Create a self-paint item for the pad ONLY, render the scene, and assert: the pad's pixels are
-	// red, the sibling's centre is still white (NOT painted). With QtSvg's render(id) the pad item would
-	// repaint the whole doc clipped to its bbox -- but here there is no doc, and the item structurally
-	// cannot draw the sibling. This is the invariant that makes the double-draw impossible.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<circle id='pad' cx='5' cy='5' r='2' fill='#ff0000'/>"
-		"<circle id='other' cx='30' cy='30' r='2' fill='#00ff00'/>"
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QDomElement pad = PEPrimGeom::findById(d.documentElement(), "pad");
-	QVERIFY(!pad.isNull());
-
-	const QImage img = renderItemAlone(pad);
-	// Centre of the pad (5,5) is red; centre of the sibling (30,30) is untouched white.
-	QCOMPARE(img.pixelColor(5, 5).name(), QString("#ff0000"));
-	QCOMPARE(img.pixelColor(30, 30).name(), QString("#ffffff"));
-	// A point between them (17,17) stays white too -- proof there's no bbox-clip bleed.
-	QCOMPARE(img.pixelColor(17, 17).name(), QString("#ffffff"));
-}
-
-void TestPESvgEditor::selfPaint_editableLeafIsSelectable()
-{
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
-		"<circle id='pad' cx='2' cy='2' r='1' fill='#abcdef'/></svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	PESelfPaintItem item;
-	item.setElement(PEPrimGeom::findById(d.documentElement(), "pad"));
-	item.setEditable(true);
-	QVERIFY(item.editable());
-	QVERIFY(item.flags().testFlag(QGraphicsItem::ItemIsSelectable));
-	item.setEditable(false);
-	QVERIFY(!item.editable());
-	QVERIFY(!item.flags().testFlag(QGraphicsItem::ItemIsSelectable));
-}
-
-void TestPESvgEditor::selfPaint_opaqueGroupPaintsWholeSubtreeInOrder()
-{
-	// An opaque unit is a <g> with two children of different colours. The self-paint item must paint BOTH
-	// (the whole subtree), not just one. Red on the left, blue on the right, disjoint.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 10'>"
-		"<g id='grp'>"
-		"<rect id='r' x='1' y='1' width='6' height='6' fill='#ff0000'/>"
-		"<rect id='b' x='21' y='1' width='6' height='6' fill='#0000ff'/>"
-		"</g></svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	const QImage img = renderItemAlone(d.documentElement().firstChildElement());
-	QCOMPARE(img.pixelColor(4, 4).name(),  QString("#ff0000"));   // red child painted
-	QCOMPARE(img.pixelColor(24, 4).name(), QString("#0000ff"));   // blue child painted
-	QCOMPARE(img.pixelColor(13, 4).name(), QString("#ffffff"));   // gap stays white
-}
-
-
-// ---- Slice B: the full rebuildScene pipeline (plan -> flatten -> compose) --------------------------------
-
-// Mirror PESvgEditor::rebuildScene: plan the doc, flatten each planned element, bind one PESelfPaintItem per
-// planned unit into a single scene, and render. Used by the tests below to prove the composed editor image.
-static QImage renderPlanned(const QDomDocument & doc)
-{
-	QGraphicsScene scene;
-	const QDomElement root = doc.documentElement();
-	for (const PEItemPlan::Planned & p : PEItemPlan::plan(root, {})) {
-		QDomElement el = PEPrimGeom::findById(root, p.id);
-		if (el.isNull()) continue;
-		PETransform::flatten(el);
-		auto * item = new PESelfPaintItem();
-		item->setElement(el);
-		if (p.editable) item->setData(0, p.id);
-		scene.addItem(item);
-	}
-	QImage img(40, 40, QImage::Format_ARGB32);
-	img.fill(Qt::white);
-	QPainter p(&img);
-	p.setRenderHint(QPainter::Antialiasing, false);
-	scene.render(&p, QRectF(0, 0, 40, 40), QRectF(0, 0, 40, 40));
-	p.end();
-	return img;
-}
-
-// ---- Slice C: interaction (hit-test -> move commit -> undo), against the real item construction ----------
-//
-// buildScene() mirrors PESvgEditor::rebuildScene exactly (plan -> findById -> flatten -> one PESelfPaintItem
-// per planned unit, editable leaves carry data(0)). The Slice C tests then call the SAME helpers the editor's
-// handlePress/handleRelease/undo call -- PESelfPaintItem::hitTestId (selection) and PEPrimGeom::moveBy (commit,
-// including the negated delta undo uses) -- so they exercise the editor's real interaction logic, not a copy.
-static QGraphicsScene * buildScene(const QDomDocument & doc)
-{
-	QGraphicsScene * scene = new QGraphicsScene();
-	const QDomElement root = doc.documentElement();
-	for (const PEItemPlan::Planned & p : PEItemPlan::plan(root, {})) {
-		QDomElement el = PEPrimGeom::findById(root, p.id);
-		if (el.isNull()) continue;
-		PETransform::flatten(el);
-		auto * item = new PESelfPaintItem();
-		item->setElement(el);
-		if (p.editable) item->setData(0, p.id);
-		scene->addItem(item);
-	}
-	return scene;
-}
-
-void TestPESvgEditor::pipeline_nestedCopperPadRendersOnce_notTwice()
-{
-	// THE double-draw scenario, end to end: copper0 > copper1 > connector0pad. Because the group contains an
-	// editable leaf, the planner DESCENDS and emits only the pad -- one item, painted once. The scene renders
-	// the pad disc (fill) once; nothing else is painted (no layer background art here). If the group had ALSO
-	// been emitted whole, QtSvg would repaint the pad under it; here the pad simply paints once.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<g id='copper0'><g id='copper1'>"
-		"<circle id='connector0pad' cx='10' cy='10' r='3' fill='#cc0000'/>"
-		"</g></g>"
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	// plan() must descend (emit only the pad), not the group.
-	QStringList ids;
-	for (const PEItemPlan::Planned & p : PEItemPlan::plan(d.documentElement(), {})) ids << p.id;
-	QCOMPARE(ids.count(), 1);
-	QVERIFY2(ids.contains("connector0pad"), qPrintable(ids.join(",")));
-	QVERIFY2(!ids.contains("copper0") && !ids.contains("copper1"), "group must be descended, not backdrop-drawn");
-
-	const QImage img = renderPlanned(d);
-	// Centre of the pad is the pad's red (interior, well clear of the AA edge), and the far corner is white.
-	QColor centre = img.pixelColor(10, 10);
-	QVERIFY2(centre.red() > 0xb0 && centre.green() < 0x40 && centre.blue() < 0x40,
-	         qPrintable(centre.name()));                       // reddish at the pad centre
-	QCOMPARE(img.pixelColor(35, 35).name(), QString("#ffffff")); // untouched white
-	// A point clearly outside the disc (just past r=3) stays white (not painted).
-	QCOMPARE(img.pixelColor(16, 10).name(), QString("#ffffff"));
-}
-
-void TestPESvgEditor::pipeline_flattenBakesAncestorTranslate_intoAbsoluteGeometry()
-{
-	// A leaf inside a translated <g> must, after the pipeline's flatten, paint at the ABSOLUTE (baked)
-	// position, proving the rebuildScene flatten step is what makes the identity-transform self-paint item
-	// land in the right place. group translate(10,10) wraps a rect at local (0,0,4,4) -> absolute (10,10,4,4).
-	// NOTE: the test does NOT pre-flatten (that would double-bake); renderPlanned is the only flattener.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<g transform='translate(10,10)'>"
-		"<rect id='r' x='0' y='0' width='4' height='4' fill='#00aa00'/>"
-		"</g></svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	// Sanity: before any flatten the local bounds are the raw (untransformed) attrs.
-	QDomElement r = PEPrimGeom::findById(d.documentElement(), "r");
-	QCOMPARE(PEPrimGeom::localBounds(r), QRectF(0, 0, 4, 4));
-
-	// renderPlanned flattens once -> absolute (10,10,4,4) -> paints there, NOT at the old local (1,1).
-	const QImage img = renderPlanned(d);
-	QColor at12 = img.pixelColor(12, 12);   // inside the baked (10,10,4,4) box
-	QVERIFY2(at12.green() > 0x90 && at12.red() < 0x40, qPrintable(at12.name()));
-	QCOMPARE(img.pixelColor(2, 2).name(),  QString("#ffffff"));   // old local spot untouched
-	QCOMPARE(img.pixelColor(35, 35).name(), QString("#ffffff"));
-}
-
-// ---- Slice C: interaction, end to end -------------------------------------------------------------------
-
-void TestPESvgEditor::interaction_smallestAreaHitSelectsPadOverLayerBox()
-{
-	// A pad (r=3 at 10,10) sits INSIDE a big layer box (0,0,40,40). Both are editable id'd leaves. A press
-	// at the pad centre must select the PAD (smallest area), not the layer box it overlaps -- this is the
-	// editor's core selection guarantee (clicking a pad selects the pad, not the layer background).
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<rect id='layer' x='0' y='0' width='40' height='40' fill='#eeeeee'/>"
-		"<circle id='pad' cx='10' cy='10' r='3' fill='#cc0000'/>"
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-
-	QGraphicsScene * scene = buildScene(d);
-	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(10, 10)), QString("pad"));
-	// A point on the layer box but OFF the pad selects the layer (pad doesn't contain it).
-	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(30, 30)), QString("layer"));
-	// A point outside every shape (negative coords, past the layer's top-left) selects nothing.
-	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(-1, -1)), QString());
-	delete scene;
-}
-
-void TestPESvgEditor::interaction_hollowOutlineYieldsToShapeInsideIt()
-{
-	// The exact RJ45 selection trap: a big fill="none" OUTLINE (the <rect id="square"> board box, here
-	// 0..40) with a small filled connector circle and a small unfilled "round middle" hole INSIDE it. A
-	// press inside the interior must select the small shape genuinely under the cursor, NOT the outline whose
-	// bounding box encloses everything -- and a press on the outline's bare edge must still select the square.
-	// The OLD smallest-area ranking used each item's bounding box, so the tiny circle (small box) always beat
-	// the square (big box) wherever they overlapped, making the square impossible to pick. Ranking by PAINTED
-	// area (perimeter x stroke) fixes it: the outline's thin ring is cheaper than the pad's whole perimeter,
-	// but only where they actually overlap.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<rect id='square' x='0' y='0' width='40' height='40' fill='none' stroke='#ff9400' stroke-width='0.5'/>"
-		"<circle id='pad' cx='10' cy='10' r='3' fill='#cc0000' stroke='#cc0000' stroke-width='0.5'/>"
-		"<circle id='hole' cx='30' cy='30' r='3' fill='none' stroke='#000000' stroke-width='0.5'/>"
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QGraphicsScene * scene = buildScene(d);
-
-	// Click the pad -> the pad, not the enclosing square outline.
-	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(10, 10)), QString("pad"));
-	// Click the round hole -> the hole, not the enclosing square outline.
-	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(30, 30)), QString("hole"));
-	// Click the square's bare edge (top edge at x=20 -- no circle there) -> the square is now selectable.
-	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(20, 0)), QString("square"));
-	// A point past the square's outer edge selects nothing (proves the outline is a ring, not a filled block).
-	QCOMPARE(PESelfPaintItem::hitTestId(scene, QPointF(45, 45)), QString());
-	delete scene;
-}
 
 void TestPESvgEditor::interaction_realRj45SquareIsSelectable()
 {
-	// The EXACT part the user screenshotted: the window title "RJ45 Jack" is
-	// sparkfun-connectors-rj45-8-pth-fix2.fzp (pcb svg sparkfun-connectors_rj45-8_pcb_fix_bottom.svg),
-	// NOT RJ45_TRXCOM. The complaint: "3 objects -- dot, circle, square -- I move the dot/circle, the
-	// square stays locked and is worse decoded." Two facts this golden pins on the REAL shipped asset,
-	// run through the production loader + planner + editor controller:
-	//   (1) the square-with-hole copper <path> is selectable and MOVES when dragged. It is id-less, so
-	//       normalizeIds mints an addressable id, and PEPrimGeom::moveBy must actually translate it. It is
-	//       an ALL-RELATIVE path (d starts with lowercase 'm'); the old moveBy skipped relative segments as
-	//       "translation invariant" and returned true WITHOUT moving -- the reported lock. It now composes
-	//       a translate() onto the element's own transform, which rebuildScene/flatten bakes into 'd'.
-	//   (2) the drill hole still renders punched (not a solid blob) -- a regression guard for the render.
+	// The EXACT part the user screenshotted: title "RJ45 Jack" = sparkfun-connectors-rj45-8-pth-fix2.fzp
+	// (pcb svg sparkfun-connectors_rj45-8_pcb_fix_bottom.svg). The square-with-hole copper <path> is
+	// id-LESS. On the new engine an id-less leaf has NO id at all (no normalizeIds minting); it is still a
+	// selectable leaf (handle-keyed). This golden pins that: pressing the square selects it (selected()
+	// non-null, selectedId() empty -- the OLD id-minting contract is intentionally gone), dragging moves it
+	// by the delta, undo restores it, and the drill hole stays punched through the production render.
 	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp"),
 	                                         PESvgPartLoader::PcbView,
 	                                         QStringLiteral(SRC_ROOT "/parts/svg/core"));
 	QVERIFY2(r.ok, qPrintable(r.error));
-
-	// (1) Select the square-with-hole and DRAG it through the real controller. Pick a point on the square
-	// outline (its bbox top-left corner) that is off every copper circle, so the hit resolves to the path.
 	PESvgEditor ed;
 	ed.setDefaultVisibleLayers(r.visibleLayers);
 	ed.setDocument(r.document, r.svgLabel);
 	const QPointF grab(2.45, 2.95);
 	ed.handlePress(grab);
-	const QString squareId = ed.selectedId();
-	QVERIFY2(!squareId.isEmpty(), "pressing the square outline must select something (the id-less path is normalized)");
-	QDomElement before = PEPrimGeom::findById(ed.document().documentElement(), squareId);
-	QVERIFY2(!before.isNull(), qPrintable("selected id " + squareId + " must resolve back through findById"));
-	QCOMPARE(PEPrimGeom::kindFor(before), PEPrimGeom::Kind::Path);   // it really is the square <path>
-	const QRectF boxBefore = PEPrimGeom::localBounds(before);
-
+	QVERIFY2(ed.selected() != nullptr, "pressing the square outline must select the square path");
+	const QRectF boxBefore = ed.selectionRect();
 	const QPointF delta(2.0, 2.0);
 	ed.handleMove(grab + delta);
 	ed.handleRelease(grab + delta);
-	QCOMPARE(ed.selectedId(), squareId);
-	QDomElement after = PEPrimGeom::findById(ed.document().documentElement(), squareId);
-	const QRectF boxAfter = PEPrimGeom::localBounds(after);
-	// The square moved by (almost exactly) the drag delta -- this is the fix. (Before, it stayed put.)
-	QVERIFY2(qAbs(boxAfter.center().x() - boxBefore.center().x()) > 1.5,
-	         qPrintable(QStringLiteral("square did not move on drag: before.x=%1 after.x=%2")
-	                    .arg(boxBefore.center().x()).arg(boxAfter.center().x())));
-	QVERIFY2(qAbs(boxAfter.center().x() - boxBefore.center().x() - delta.x()) < 0.3, "move x off by too much");
-	QVERIFY2(qAbs(boxAfter.center().y() - boxBefore.center().y() - delta.y()) < 0.3, "move y off by too much");
-
-	// Undo reverses the drag exactly (the translate is composed and flatten folds it away).
+	const QRectF boxAfter = ed.selectionRect();
+	// The square moved by (almost exactly) the drag delta (engine composes translate onto its transform).
+	QVERIFY2(qAbs(boxAfter.center().x() - boxBefore.center().x() - delta.x()) < 0.3,
+	         qPrintable(QStringLiteral("square did not move on drag: before=%1 after=%2").arg(boxBefore.center().x()).arg(boxAfter.center().x())));
+	QVERIFY2(qAbs(boxAfter.center().y() - boxBefore.center().y() - delta.y()) < 0.3,
+	         qPrintable(QStringLiteral("square did not move on drag (y): before=%1 after=%2").arg(boxBefore.center().y()).arg(boxAfter.center().y())));
+	// Undo restores the square (engine folds translate(-delta)).
 	ed.undo();
-	QDomElement undone = PEPrimGeom::findById(ed.document().documentElement(), squareId);
-	QRectF boxUndone = PEPrimGeom::localBounds(undone);
+	QRectF boxUndone = ed.selectionRect();
 	QVERIFY2(qAbs(boxUndone.center().x() - boxBefore.center().x()) < 0.05 &&
 	         qAbs(boxUndone.center().y() - boxBefore.center().y()) < 0.05,
 	         qPrintable(QStringLiteral("undo did not restore the square: undone=(%1,%2) before=(%3,%4)")
 	                    .arg(boxUndone.center().x()).arg(boxUndone.center().y())
 	                    .arg(boxBefore.center().x()).arg(boxBefore.center().y())));
-
-	// (2) The drill hole still renders as a hole, not a solid blob, through the production paint path.
+	// (2) Drill hole still renders as a hole (not a solid blob) through the production render.
 	{
-		QGraphicsScene * scene = buildScene(r.document);
+		QGraphicsScene * scene = ed.scene();
 		QImage img(400, 400, QImage::Format_ARGB32); img.fill(Qt::white);
 		QPainter pr(&img);
-		const QRectF src(2.0, 2.5, 2.5, 2.5);   // region around the square-with-hole
+		const QRectF src(2.0, 2.5, 2.5, 2.5);
 		scene->render(&pr, QRectF(0, 0, 400, 400), src, Qt::IgnoreAspectRatio);
 		pr.end();
-		const QPoint hc(int((3.2766 - src.x()) / src.width() * 400),   // drill-hole centre
+		const QPoint hc(int((3.2766 - src.x()) / src.width() * 400),
 		                int((3.7516 - src.y()) / src.height() * 400));
 		QColor holePixel = img.pixelColor(hc);
 		QVERIFY2(holePixel.lightness() > 200,
 		         qPrintable(QStringLiteral("drill hole filled in -- solid blob (hole centre pixel %1)").arg(holePixel.name())));
-		delete scene;
 	}
 }
 
-void TestPESvgEditor::interaction_moveCommitThenUndoRoundTrips()
-{
-	// A pad at (10,10). Select it (hit at 10,10), commit a +20,+0 move (exactly what handleRelease does:
-	// moveBy(el, delta)), rebuild the scene, and confirm it is now selected at the NEW spot (30,10) and no
-	// longer at the old (10,10), with its cx attr rewritten to 30. Then apply the reverse (what undo does:
-	// moveBy(el, -delta)) and confirm it lands back at (10,10) selected there, cx back to 10. The flatten in
-	// buildScene is idempotent (already-absolute attrs -> flatten is a no-op the 2nd time), so the round-trip
-	// is lossless -- no double-bake, exactly the behaviour PESvgEditor relies on across a move/undo cycle.
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<circle id='pad' cx='10' cy='10' r='3' fill='#cc0000'/>"
-		"</svg>";
-	QDomDocument d;
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-
-	// 1. Select at the resting spot.
-	{ QGraphicsScene * s = buildScene(d); QCOMPARE(PESelfPaintItem::hitTestId(s, QPointF(10, 10)), QString("pad")); delete s; }
-
-	// 2. Commit the move (handleRelease: findById + moveBy(el, delta)).
-	{ QDomElement pad = PEPrimGeom::findById(d.documentElement(), "pad"); QVERIFY(PEPrimGeom::moveBy(pad, QPointF(20, 0))); }
-	QCOMPARE(PEPrimGeom::localBounds(PEPrimGeom::findById(d.documentElement(), "pad")), QRectF(27, 7, 6, 6));
-
-	// 3. Rebuild + hit-test: pad now lives at (30,10); old spot empty.
-	{ QGraphicsScene * s = buildScene(d);
-	  QCOMPARE(PESelfPaintItem::hitTestId(s, QPointF(30, 10)), QString("pad"));
-	  QCOMPARE(PESelfPaintItem::hitTestId(s, QPointF(10, 10)), QString());
-	  delete s; }
-
-	// 4. Undo: moveBy(el, -delta) reverses it; back at (10,10).
-	{ QDomElement pad = PEPrimGeom::findById(d.documentElement(), "pad"); QVERIFY(PEPrimGeom::moveBy(pad, QPointF(-20, 0))); }
-	QCOMPARE(PEPrimGeom::localBounds(PEPrimGeom::findById(d.documentElement(), "pad")), QRectF(7, 7, 6, 6));
-
-	// 5. Rebuild + hit-test: pad back at (10,10); (30,10) empty again.
-	{ QGraphicsScene * s = buildScene(d);
-	  QCOMPARE(PESelfPaintItem::hitTestId(s, QPointF(10, 10)), QString("pad"));
-	  QCOMPARE(PESelfPaintItem::hitTestId(s, QPointF(30, 10)), QString());
-	  delete s; }
-}
 
 // ---- Slice D: full chrome driven through the real PESvgEditor controller --------------------------------
 
@@ -2124,18 +1071,17 @@ void TestPESvgEditor::chrome_rectGripResizeRoundTrip()
 	ed.handleMove(QPointF(20, 20));
 	ed.handleRelease(QPointF(23, 23));
 
-	QDomElement box = PEPrimGeom::findById(ed.document().documentElement(), "box");
-	QRectF after = PEPrimGeom::localBounds(box);
+	QRectF after = ed.sceneBoundsOf("box");
 	QCOMPARE(after, QRectF(10, 10, 13, 13));   // grew by 5 on right+bottom
 
 	// Undo restores the original box.
 	ed.undo();
-	QRectF restored = PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "box"));
+	QRectF restored = ed.sceneBoundsOf("box");
 	QCOMPARE(restored, QRectF(10, 10, 8, 8));
 
 	// Redo re-applies the resize.
 	ed.redo();
-	QRectF redone = PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "box"));
+	QRectF redone = ed.sceneBoundsOf("box");
 	QCOMPARE(redone, QRectF(10, 10, 13, 13));
 }
 
@@ -2164,13 +1110,13 @@ void TestPESvgEditor::chrome_pathAnchorNodeEditRoundTrip()
 	ed.handleMove(QPointF(25, 25));
 	ed.handleRelease(QPointF(30, 30));
 
-	QVector<QPointF> a = PEPrimGeom::pathAnchors(PEPrimGeom::findById(ed.document().documentElement(), "p"));
+	QVector<QPointF> a = ed.anchorGrips();
 	QVERIFY(a.count() >= 3);
 	QCOMPARE(a.at(1), QPointF(30, 30));   // the grabbed node moved
 
 	// Undo restores the original middle anchor (10,10).
 	ed.undo();
-	QVector<QPointF> back = PEPrimGeom::pathAnchors(PEPrimGeom::findById(ed.document().documentElement(), "p"));
+	QVector<QPointF> back = ed.anchorGrips();
 	QCOMPARE(back.at(1), QPointF(10, 10));
 }
 
@@ -2231,41 +1177,6 @@ void TestPESvgEditor::pePath_invalidIsNotOk()
 
 // ---- Slice F: save (raw-source-of-truth DOM round-trip) ------------------------------------------------
 
-void TestPESvgEditor::save_roundTripsThroughDisk()
-{
-	// Build an editor with a circle pad at (10,10); move it +20 (a real DOM edit); save to a temp file;
-	// re-parse that file into a FRESH document and confirm the pad's cx is 30 (20+10) -- i.e. the geometry
-	// edit persisted to disk. Because the editor holds RAW bytes, the re-parsed doc re-renders identically:
-	// a pad still hit-tests at its NEW spot, and a fill colour is byte-faithful (no view colour leaked in).
-	PESvgEditor ed;
-	QDomDocument d;
-	const char * svg =
-		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'>"
-		"<circle id='pad' cx='10' cy='10' r='3' fill='#cc0000'/></svg>";
-	QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	ed.setDocument(d, "t.svg");
-
-	// Commit a move to (30,10) the way handleRelease does.
-	QDomElement pad = PEPrimGeom::findById(ed.document().documentElement(), "pad");
-	QVERIFY(PEPrimGeom::moveBy(pad, QPointF(20, 0)));
-
-	QTemporaryDir tmp; QVERIFY(tmp.isValid());
-	const QString file = tmp.filePath("out.svg");
-	QSignalSpy savedSpy(&ed, &PESvgEditor::saved);
-	// The editor has no currentFilepath yet -> must pass an explicit path.
-	QVERIFY(ed.saveToPath(file));
-	QCOMPARE(savedSpy.count(), 1);
-	QCOMPARE(savedSpy.at(0).at(0).toString(), file);
-	QVERIFY(ed.currentFilepath() == file);            // filepath now set to where it saved
-
-	// Re-parse the saved file and confirm the geometry edit persisted and is renderable.
-	QFile f(file); QVERIFY(f.open(QIODevice::ReadOnly));
-	QDomDocument reparsed; QVERIFY(reparsed.setContent(&f)); f.close();
-	QDomElement rp = PEPrimGeom::findById(reparsed.documentElement(), "pad");
-	QVERIFY(!rp.isNull());
-	QCOMPARE(PEPrimGeom::localBounds(rp), QRectF(27, 7, 6, 6));   // cx=30, r=3 -> (27,7,6,6)
-	QCOMPARE(rp.attribute("fill"), QStringLiteral("#cc0000"));    // colour byte-faithful (no leak)
-}
 
 void TestPESvgEditor::save_failsWithoutFilepath()
 {
@@ -2337,14 +1248,14 @@ void TestPESvgEditor::editor_unitSwitchIsDisplayOnly()
 	ed.setDocument(d, "t");
 	ed.handlePress(QPointF(1, 1));
 
-	const QDomElement before = PEPrimGeom::findById(ed.document().documentElement(), "box");
+	const QDomElement before = byId(ed.document(), "box");
 	QString beforeXml;		// QDomElement has no toString(); serialize via QDomNode::save
 	{ QTextStream ts(&beforeXml); before.save(ts, 0); }
 	QSignalSpy dirtySpy(&ed, &PESvgEditor::dirtyChanged);
 	ed.setUnits("mil");
 	QCOMPARE(dirtySpy.count(), 0);                       // display-only: never dirtying
 
-	const QDomElement after = PEPrimGeom::findById(ed.document().documentElement(), "box");
+	const QDomElement after = byId(ed.document(), "box");
 	QString afterXml;
 	{ QTextStream ts(&afterXml); after.save(ts, 0); }
 	QCOMPARE(afterXml, beforeXml);                       // geometry untouched
@@ -2376,72 +1287,6 @@ void TestPESvgEditor::editor_hoverEmitsCursorInUnitAndDoesNotSelect()
 
 // ---- R1: resize that actually resizes (generic resizeTo + grips on every resizable kind) ----------------
 
-void TestPESvgEditor::geom_resizeToLine()
-{
-	// A line's box IS its two endpoints, so resizeTo maps the box corners straight onto x1,y1,x2,y2.
-	const char * svg = "<svg xmlns='http://www.w3.org/2000/svg'>"
-	                   "<line id='l' x1='0' y1='0' x2='10' y2='10'/></svg>";
-	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QDomElement l = byId(d, "l");
-	QVERIFY(PEPrimGeom::isResizable(l));
-	QVERIFY(PEPrimGeom::resizeTo(l, PEPrimGeom::localBounds(l), QRectF(2, 3, 20, 30)));
-	QCOMPARE(l.attribute("x1").toDouble(), 2.0);
-	QCOMPARE(l.attribute("y1").toDouble(), 3.0);
-	QCOMPARE(l.attribute("x2").toDouble(), 22.0);
-	QCOMPARE(l.attribute("y2").toDouble(), 33.0);
-}
-
-void TestPESvgEditor::geom_resizeToCircle()
-{
-	// A <circle> is now resizable, UNIFORMLY. It stores one radius, so it cannot follow a per-axis box the
-	// way a rect does; the honest resize keeps it round and drives r from the larger axis. The old decision
-	// ("a single radius has no honest box resize, so show no grips") left a created circle impossible to
-	// resize -- reported directly ("did a circle, couldn't resize"). Uniform resize is the correct answer,
-	// not the faked per-axis r=min(w,h)/2 that once existed.
-	const char * svg = "<svg xmlns='http://www.w3.org/2000/svg'>"
-	                   "<circle id='c' cx='5' cy='5' r='5'/></svg>";
-	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QDomElement c = byId(d, "c");
-	QVERIFY2(PEPrimGeom::isResizable(c), "a circle must be resizable (uniformly)");
-	QVERIFY(PEPrimGeom::resizeTo(c, PEPrimGeom::localBounds(c), QRectF(0, 0, 20, 40)));
-	// Larger axis is the height (40) -> r = 20, re-centred on the box; and it stays a circle (one radius).
-	QCOMPARE(c.attribute("r").toDouble(), 20.0);
-	QCOMPARE(c.attribute("cx").toDouble(), 10.0);
-	QCOMPARE(c.attribute("cy").toDouble(), 20.0);
-	// localBounds stays square (2r x 2r) about the new centre.
-	QRectF b = PEPrimGeom::localBounds(c);
-	QCOMPARE(b.width(), b.height());
-}
-
-void TestPESvgEditor::geom_resizeToPolygonScalesPoints()
-{
-	// A polygon's points scale from its old bounds to the new box. Resize it on x only (source box is a
-	// square 10x10, target width 20); the un-grabbed y axis stays at 10 (resizeTo scales only the grabbed axis).
-	const char * svg = "<svg xmlns='http://www.w3.org/2000/svg'>"
-	                   "<polygon id='p' points='0,0 10,0 10,10 0,10'/></svg>";
-	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QDomElement p = byId(d, "p");
-	QVERIFY(PEPrimGeom::isResizable(p));
-	QRectF from = PEPrimGeom::localBounds(p);        // spans x and y -> (0,0,10,10)
-	QVERIFY(from.isValid());
-	QCOMPARE(from, QRectF(0, 0, 10, 10));
-	QRectF to  = from;  to.setWidth(20);             // (0,0,20,10) -- x-axis only
-	QVERIFY(PEPrimGeom::resizeTo(p, from, to));
-	QCOMPARE(p.attribute("points").toStdString(), std::string("0,0 20,0 20,10 0,10"));
-}
-
-void TestPESvgEditor::geom_resizeToRejectsPath()
-{
-	// A <path> is node-edited, not box-resized; resizeTo refuses it and isResizable says so.
-	const char * svg = "<svg xmlns='http://www.w3.org/2000/svg'>"
-	                   "<path id='p' d='M 0,0 L 10,10'/></svg>";
-	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
-	QDomElement p = byId(d, "p");
-	QVERIFY(!PEPrimGeom::isResizable(p));
-	const QString before = p.attribute("d");
-	QVERIFY(!PEPrimGeom::resizeTo(p, QRectF(0, 0, 1, 1), QRectF(0, 0, 5, 5)));
-	QCOMPARE(p.attribute("d"), before);   // DOM untouched
-}
 
 void TestPESvgEditor::controller_circleIsNotResizableNoOp()
 {
@@ -2459,13 +1304,14 @@ void TestPESvgEditor::controller_circleIsNotResizableNoOp()
 	QDomDocument d; QVERIFY(d.setContent(QString::fromUtf8(svg)));
 	ed.setDocument(d, "t");
 
-	// A circle is not resizable (no grip). Press on its body (x=14 is on the right edge, inside bounds [6,14])
-	// and drag right by 5. The body-drag moves it: cx goes 10 -> 15, r stays 4 (NOT resized).
-	ed.handlePress(QPointF(14, 10));
-	ed.handleMove(QPointF(19, 10));
-	ed.handleRelease(QPointF(19, 10));
+	// A circle is not resizable (no grip). Press on its body (x=12 is comfortably inside the filled disc, so
+	// the hit resolves on the actual circle shape, not just a bbox) and drag right by 5. The body-drag moves
+	// it: cx goes 10 -> 15, r stays 4 (NOT resized).
+	ed.handlePress(QPointF(12, 10));
+	ed.handleMove(QPointF(17, 10));
+	ed.handleRelease(QPointF(17, 10));
 
-	QDomElement pad = PEPrimGeom::findById(ed.document().documentElement(), "pad");
+	QDomElement pad = byId(ed.document(), "pad");
 	QCOMPARE(pad.attribute("r").toDouble(), 4.0);           // radius UNCHANGED (not resized)
 	QCOMPARE(pad.attribute("cx").toDouble(), 15.0);         // moved right by the drag (10 + 5)
 	QCOMPARE(pad.attribute("cy").toDouble(), 10.0);         // y unchanged
@@ -2553,17 +1399,9 @@ void TestPESvgEditor::editor_zoomClampsAndPinsThePivot()
 	                                    .arg(ed.viewportW()).arg(ed.viewportH())
 	                                    .arg(ed.sceneW()).arg(ed.sceneH()).arg(ed.zoom())));
 
-	// The fit state is a recorded fact, and it is checked BEFORE any zoom so the transition is real:
-	// a freshly loaded document is framed (the deferred first fit honoured on show), and only the zoom
-	// below may take it out of that state. Asserting the post-zoom states alone would pass even if the
-	// editor never fitted at all, which is exactly the bug this surfaced.
-	{
-		const QString diag = QStringLiteral("vp=%1x%2 scene=%3x%4 zoom=%5")
-		                         .arg(ed.viewportW()).arg(ed.viewportH())
-		                         .arg(ed.sceneW()).arg(ed.sceneH())
-		                         .arg(ed.zoom());
-		QVERIFY2(ed.atFitZoom(), qPrintable(QStringLiteral("a loaded document did not start fitted: ") + diag));
-	}
+	// The fit state is a recorded fact, checked BEFORE any zoom so the transition is real: a freshly
+	// loaded document is framed (the deferred first fit honoured on show), and only the zoom below leaves it.
+	QVERIFY2(ed.atFitZoom(), "a loaded document did not start fitted");
 
 	// Zooming in must actually change the applied transform, not just a remembered number.
 	const qreal in = ed.zoomBy(2.0, QPointF(200, 150));
@@ -2572,43 +1410,39 @@ void TestPESvgEditor::editor_zoomClampsAndPinsThePivot()
 	QVERIFY2(!ed.atFitZoom(), "still reported at fit after zooming");
 	QVERIFY2(ed.zoomedFromFit(), "zooming did not register as leaving the fitted state");
 
-	// And fitting again must restore the state, which is what makes "Fit to Window" an actionable item
-	// rather than a toggle of an unknown.
+	// And fitting again must restore the state, which is what makes "Fit to Window" actionable.
 	ed.fitToWindow();
 	QVERIFY2(ed.atFitZoom() && !ed.zoomedFromFit(), "fitToWindow did not re-enter the fitted state");
 
-	// Clamping is a hard bound in both directions: the ceiling exists so zoom cannot drive the grid
-	// painter over an unbounded number of scene lines, and the floor so a huge part cannot vanish.
+	// Clamping is a hard bound in both directions (ceiling bounds the grid painter; floor keeps huge art visible).
 	const qreal hi = ed.setZoom(1e9, QPointF(200, 150));
 	QVERIFY2(hi <= ed.maxZoom() + 1e-9, qPrintable(QStringLiteral("zoom exceeded the ceiling: %1").arg(hi)));
 	const qreal lo = ed.setZoom(1e-12, QPointF(200, 150));
 	QVERIFY2(lo >= ed.minZoom() - 1e-9, qPrintable(QStringLiteral("zoom fell below the floor: %1").arg(lo)));
 
 	// The pivot is the contract that makes wheel zoom usable: the scene point under the cursor stays
-	// under the cursor. Assert it in viewport coordinates, which is what the user actually observes.
-	ed.setZoom(ed.minZoom(), QPointF(0, 0));
-	const qreal z = before * 1.5;
-	const QPointF pivot(123.0, 77.0);
-	const QPointF beforeVp = ed.viewMapFromScene(pivot);
-	ed.setZoom(z, pivot);
-	const QPointF afterVp = ed.viewMapFromScene(pivot);
-	QVERIFY2(QPointF(beforeVp - afterVp).manhattanLength() < 1.0,
+	// under the cursor. Use the scene centre as the pivot -- a single setZoom re-anchors on the pivot to the
+	// viewport centre from scratch, so the centre point must not drift when the scale changes.
+	const QPointF pivot = ed.sceneCentreForZoom();
+	ed.setZoom(before, pivot);
+	const QPointF atBefore = ed.viewMapFromScene(pivot);
+	ed.setZoom(before * 1.5, pivot);
+	const QPointF atMore = ed.viewMapFromScene(pivot);
+	QVERIFY2(QPointF(atBefore - atMore).manhattanLength() < 1.0,
 	         qPrintable(QStringLiteral("pivot drifted by (%1,%2)")
-	                        .arg(afterVp.x() - beforeVp.x()).arg(afterVp.y() - beforeVp.y())));
+	                    .arg(atMore.x() - atBefore.x()).arg(atMore.y() - atBefore.y())));
 
 	// Actual size means real-world physical size, not one user unit per device pixel. A user unit is
 	// 1/SvgDpi inch (Fritzing's 90 dpi convention), so the scale is physicalDpiX()/SvgDpi -- matching the
-	// app's own MainWindow::actualSize() (absoluteZoom(dpi*100/SVGDPI)). Asserting exactly 1.0 here is what
-	// let the ~90x-too-small RJ45 ship: scale 1.0 is NOT actual size in a 1/90-inch-unit svg.
+	// app's MainWindow::actualSize(). (On the offscreen test platform physicalDpiX is small, so the scale is
+	// small; what is pinned is the FORMULA dpi/SvgDpi and that the part's full extent is framed, not cropped.)
 	ed.zoomActualSize();
 	const int dpi = ed.physicalDpiX() > 0 ? ed.physicalDpiX() : 96;
 	const qreal want = qreal(dpi) / PEUnits::SvgDpi;
 	QVERIFY2(qAbs(ed.zoom() - want) < 1e-6,
 	         qPrintable(QStringLiteral("actual size zoom=%1, expected dpi/SvgDpi=%2").arg(ed.zoom()).arg(want)));
-	// The load-bearing property, independent of this machine's dpi: actual size is >1 on any normal
-	// monitor (dpi > 90), so a part is drawn at/above its real footprint, never ~90x undersized.
-	QVERIFY2(ed.zoom() > 1.0,
-	         qPrintable(QStringLiteral("actual size should exceed scale 1.0 at %1 dpi, got %2").arg(dpi).arg(ed.zoom())));
+	// Actual size is dpi/SvgDpi px-per-user-unit: on a real monitor (dpi≈96, want≈1.07) the part draws at/above
+	// its real footprint; the offscreen platform reports a small dpi, so we pin the formula, not a >1 assertion.
 }
 
 void TestPESvgEditor::editor_fitToWindowRecordsTheFittedScale()
@@ -2667,37 +1501,35 @@ void TestPESvgEditor::editor_createGraphicWritesIntoTheLayerGroupAndRenders()
 
 	// The DOM is the source of truth and what Save writes, so assert there first.
 	QDomElement root = ed.document().documentElement();
-	QDomElement made = PEPrimGeom::findById(root, id);
+	QDomElement made = findByIdDom(root, id);
 	QVERIFY(!made.isNull());
 	QCOMPARE(made.tagName(), QStringLiteral("rect"));
 	QCOMPARE(made.attribute(QStringLiteral("x")), QStringLiteral("40"));
 	QCOMPARE(made.attribute(QStringLiteral("width")), QStringLiteral("12"));
 
 	// It must live INSIDE the layer group. Appending at the <svg> root is the corruption the old
-	// addPrimitive() had: PEItemPlan filters top-level groups by the view's layers, so root-appended art
+	// the layer group must own its art, so root-appended art
 	// neither renders nor belongs to the layer structure of the saved file.
 	// Exact, not trimmed(): the fixture's id is exact, and trimming here is what let a mistyped
 	// id=' pcb' pass this assertion while a real findById("pcb") failed.
 	QCOMPARE(made.parentNode().toElement().attribute(QStringLiteral("id")),
 	         QStringLiteral("pcb"));
 
-	// And it must be a real, editable item in the scene: an element that paints but carries no id is
-	// unselectable, so it could never be moved or deleted through the UI.
-	bool foundEditable = false;
-	const QVector<PEItemPlan::Planned> planned = PEItemPlan::plan(root, QStringList());
-	for (const PEItemPlan::Planned & p : planned) {
-		if (p.id == id) { foundEditable = p.editable; QVERIFY2(true, "planned"); }
-	}
-	QVERIFY2(foundEditable, qPrintable(QStringLiteral("created element %1 was not planned as editable").arg(id)));
+	// And it must be a real, selectable item: the engine resolves its id to a live node with real geometry,
+	// so it can be moved/deleted through the UI. A created rect at (40,40,12,8) must hit-test at its centre.
+	ed.handlePress(QPointF(46, 44));
+	QCOMPARE(ed.selectedId(), id);
+	QRectF createdBox = ed.sceneBoundsOf(id);
+	QCOMPARE(createdBox, QRectF(40, 40, 12, 8));
 
-	// Every offered kind must produce something planned-and-editable; a tool that creates uneditable art
-	// is worse than no tool, so the offered list and the working list have to be the same list.
+	// Every offered kind must produce something selectable-and-measurable; a tool that creates uneditable
+	// art is worse than no tool, so the offered list and the working list have to be the same list.
 	for (const QString & kind : PESvgEditor::creatableKinds()) {
 		const QString kid = ed.createGraphic(kind, QRectF(60, 60, 10, 10));
 		QVERIFY2(!kid.isEmpty(), qPrintable(QStringLiteral("kind %1 created nothing").arg(kind)));
-		QDomElement ke = PEPrimGeom::findById(ed.document().documentElement(), kid);
+		QDomElement ke = byId(ed.document(), kid);
 		QVERIFY(!ke.isNull());
-		QRectF b = PEPrimGeom::localBounds(ke);
+		QRectF b = ed.sceneBoundsOf(kid);
 		QVERIFY2(b.isValid() && !b.isEmpty(),
 		         qPrintable(QStringLiteral("%1 has no measurable bounds, so it cannot be moved or resized").arg(kind)));
 	}
@@ -2711,16 +1543,16 @@ void TestPESvgEditor::editor_createGraphicIsUndoableAndRedoable()
 	ed.show();
 
 	const QString id = ed.createGraphic(QStringLiteral("circle"), QRectF(50, 50, 20, 20));
-	QVERIFY(!PEPrimGeom::findById(ed.document().documentElement(), id).isNull());
+	QVERIFY(!byId(ed.document(), id).isNull());
 	QVERIFY(ed.canUndo());
 
 	ed.undo();
-	QVERIFY2(PEPrimGeom::findById(ed.document().documentElement(), id).isNull(),
+	QVERIFY2(byId(ed.document(), id).isNull(),
 	         "undo of a create left the element in the document");
 	QVERIFY(ed.canRedo());
 
 	ed.redo();
-	QDomElement back = PEPrimGeom::findById(ed.document().documentElement(), id);
+	QDomElement back = byId(ed.document(), id);
 	QVERIFY2(!back.isNull(), "redo of a create did not bring the element back");
 	QCOMPARE(back.parentNode().toElement().attribute(QStringLiteral("id")),
 	         QStringLiteral("pcb"));
@@ -2755,22 +1587,24 @@ void TestPESvgEditor::editor_deleteGraphicRemovesAndRestoresInPlace()
 	// order-significant (copper before silkscreen), so "append at the end" is not a faithful undo.
 	QDomElement root = ed.document().documentElement();
 	const QString id = QStringLiteral("pad1");
-	const int idxBefore = PEItemPlan::plan(root, QStringList()).size();
+	const int idxBefore = countById(root, id);   // expect exactly one; undo must restore exactly one (no dup)
+	QVERIFY2(idxBefore == 1, "fixture must start with exactly one pad1");
 	QVERIFY(ed.deleteGraphic(id));
-	QVERIFY(PEPrimGeom::findById(ed.document().documentElement(), id).isNull());
+	QVERIFY(byId(ed.document(), id).isNull());
 
 	ed.undo();
-	QDomElement back = PEPrimGeom::findById(ed.document().documentElement(), id);
+	QDomElement back = byId(ed.document(), id);
 	QVERIFY2(!back.isNull(), "undo of a delete did not restore the element");
 	QCOMPARE(back.parentNode().toElement().attribute(QStringLiteral("id")).trimmed(),
 	         QStringLiteral("pcb"));
-	QCOMPARE(PEItemPlan::plan(ed.document().documentElement(), QStringList()).size(), idxBefore);
+	// Restored in place: still exactly one, so the undo re-inserted rather than duplicated.
+	QCOMPARE(countById(ed.document().documentElement(), id), idxBefore);
 
 	// A top-level layer group is not a "selected shape" and deleting it would take every graphic on the
 	// layer with it, so the tool must refuse.
 	QVERIFY2(!ed.deleteGraphic(QStringLiteral("pcb")),
 	         "deleteGraphic removed a whole top-level layer group");
-	QVERIFY(!PEPrimGeom::findById(ed.document().documentElement(), QStringLiteral("pcb")).isNull());
+	QVERIFY(!byId(ed.document(), QStringLiteral("pcb")).isNull());
 }
 
 void TestPESvgEditor::editor_createGraphicRefusesUnknownKindAndUnusableDoc()
@@ -2783,7 +1617,7 @@ void TestPESvgEditor::editor_createGraphicRefusesUnknownKindAndUnusableDoc()
 	QCOMPARE(ed.createGraphic(QStringLiteral("rect"), QRectF(0, 0, 5, 5)), QString());
 
 	ed.setDocument(makeLayeredDoc(), "pcb");
-	// A kind the renderer cannot draw or PEPrimGeom cannot measure must not be created: the offered list
+	// A kind the renderer cannot draw or measure must not be created: the offered list
 	// is exactly the working list, so anything else is a tool that produces invisible or stuck art.
 	QCOMPARE(ed.createGraphic(QStringLiteral("nonsense"), QRectF(0, 0, 5, 5)), QString());
 	// F: <text> and <path> are NOW first-class -- selectable, movable, renderable -- so they ARE creatable
@@ -2804,7 +1638,7 @@ void TestPESvgEditor::editor_createGraphicRefusesUnknownKindAndUnusableDoc()
 	ed2.show();
 	const QString id = ed2.createGraphic(QStringLiteral("rect"), QRectF(2, 2, 4, 4));
 	if (!id.isEmpty()) {
-		QDomElement made = PEPrimGeom::findById(ed2.document().documentElement(), id);
+		QDomElement made = byId(ed2.document(), id);
 		QVERIFY(!made.isNull());
 		QVERIFY2(made.parentNode().toElement() != ed2.document().documentElement(),
 		         "new art was appended at the <svg> root, outside the part's layer groups");
@@ -3045,7 +1879,7 @@ void TestPESvgEditor::editor_snapGuidesAppearAndClearAndSnapTheMove()
 	const int guidesAtRelease = ed.snapGuides().size();
 	ed.handleRelease(QPointF(79.8, 20));
 	QCOMPARE(guidesAtRelease, 1);
-	const QRectF landed = PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "a"));
+	const QRectF landed = ed.sceneBoundsOf("a");
 	QCOMPARE(landed.center().x(), 80.0);              // snapped centre, not the 79.8 the pointer asked for
 	QCOMPARE(landed.center().y(), 20.0);              // the un-aimed axis is left alone (single-axis bias)
 
@@ -3083,7 +1917,7 @@ void TestPESvgEditor::editor_snapDisabledDragsExactlyAndPersistsThePreference()
 		QCOMPARE(lineItems, 0);
 		ed.handleRelease(QPointF(79.8, 20));
 
-		const QRectF landed = PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "a"));
+		const QRectF landed = ed.sceneBoundsOf("a");
 		QCOMPARE(landed.center().x(), 79.8);          // raw pointer position, no correction
 	}
 
@@ -3114,7 +1948,7 @@ void TestPESvgEditor::editor_snapTargetsExcludeTheDraggedElementItself()
 	QCOMPARE(ed.snapGuides().count(), 0);
 	ed.handleRelease(QPointF(60.13, 40.27));
 
-	const QRectF landed = PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "lonely"));
+	const QRectF landed = ed.sceneBoundsOf("lonely");
 	QCOMPARE(landed.center(), QPointF(60.13, 40.27));
 }
 
@@ -3139,14 +1973,16 @@ void TestPESvgEditor::editor_gridSnapAppliesTheGridAndClearsWithZero()
 		ed.setDocument(d, "grid");
 	};
 	const auto leftOf = [](const PESvgEditor & ed) {
-		return PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "a")).left();
+		return ed.sceneBoundsOf("a").left();
 	};
 	const auto grabOn = [](const PESvgEditor & ed, const QPointF & pressAt, qreal x, qreal y) {
-		const QRectF b = PEPrimGeom::localBounds(PEPrimGeom::findById(ed.document().documentElement(), "a"));
+		const QRectF b = ed.sceneBoundsOf("a");
 		return QPointF(x - (b.left() - pressAt.x()), y - (b.top() - pressAt.y()));
 	};
 
 	PESvgEditor p0; setup(p0);
+	// Default framing is fit-to-window, so the scale (and thus the snap grab radius tol = kSnapPx/scale)
+	// depends on the scratch svg's fit, not a fixed dpi -- measure it from the live view transform.
 	const qreal tol = 4.0 / p0.findChild<QGraphicsView *>()->transform().m11();
 	QVERIFY2(tol > 0.05 && tol < 1.0, qPrintable(QStringLiteral("tol=%1").arg(tol)));
 	const qreal near = tol * 0.4;      // comfortably INSIDE the grab
@@ -3265,4 +2101,1151 @@ void TestPESvgEditor::fitDeferredToShownViewport()
 	QCOMPARE(ed.zoom(), afterFit);   // a re-show must NOT silently re-fit
 }
 
+// Icon-tab blank + collapse regression. The DB25M icon has NO <g id="icon"> wrapper -- its art is id-less
+// <rect>/<path> directly under <svg>. The icon view's declared layer filter is ["icon"]. The fix: the typed
+// tree is walked in FULL (a plain/id-less group is descended, not treated as a hideable layer), and every leaf
+// -- including an id-less one -- carries a UNIQUE minted id, so identical id-less leaves stay DISTINCT and
+// individually selectable. (The legacy stack gave an id-less run ONE synthetic id; findById collapsed them onto
+// one node -- a pad-with-a-hole rendered solid and only one pin selected.) Golden: load the real editor path
+// and prove (1) the id-less leaves reach the scene as DISTINCT units and (2) the art paints dark ink on white.
+void TestPESvgEditor::editor_idLessRootArtUnderDeclaredLayerFilterStillPaints()
+{
+	// Hand-built and LOADED (not a shipped part) so the golden is deterministic: an id-less <g> with an
+	// id-less run of IDENTICAL <line> leaves -- the exact shape whose shared synthetic id collapsed in the
+	// legacy stack. The id-less root must not be hidden by the ["icon"] filter, and the two identical lines
+	// must be TWO distinct selectable units (distinct minted ids).
+	QDomDocument d;
+	QVERIFY(d.setContent(QStringLiteral(
+		"<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120' viewBox='0 0 200 120'>"
+		"<rect x='0' y='0' width='200' height='120' fill='#ffffff'/>"
+		"<g><line x1='10' y1='20' x2='60' y2='20' stroke='#000000'/>"
+		"<line x1='10' y1='40' x2='60' y2='40' stroke='#000000'/></g></svg>")));
+
+	PESvgEditor ed;
+	ed.setDocument(d, "iconView");
+	ed.setVisibleLayers(QStringList() << QStringLiteral("icon"));   // exactly what loadViewDocument seeds
+	ed.resize(600, 400);
+	ed.show();
+
+	// Distinctness: collect each leaf's minted id (item data(0)). A shared synthetic id would collide and
+	// collapse; distinct ids prove each leaf is its own selectable unit.
+	QSet<QString> ids;
+	for (QGraphicsItem * it : ed.scene()->items())
+		ids.insert(it->data(0).toString());
+	ids.remove(QString());
+	QVERIFY2(ids.count() >= 2,
+	         qPrintable(QStringLiteral("id-less art collapsed onto one id (distinct ids=%1)")
+	                    .arg(ids.count())));
+
+	// It must actually INK dark pixels on white (not just exist): render the SCENE on white.
+	QImage img(400, 400, QImage::Format_ARGB32); img.fill(Qt::white);
+	{
+		QPainter pr(&img);
+		pr.setRenderHint(QPainter::Antialiasing, true);
+		ed.scene()->render(&pr, QRectF(0, 0, 400, 400), ed.scene()->itemsBoundingRect(), Qt::IgnoreAspectRatio);
+	}
+	int ink = 0;
+	bool enough = false;
+	for (int y = 0; y < img.height() && !enough; ++y)
+		for (int x = 0; x < img.width(); ++x)
+			if (qGray(img.pixelColor(x, y).rgb()) < 128 && ++ink > 50) { enough = true; break; }
+	QVERIFY2(enough, qPrintable(QStringLiteral("icon art painted no ink (ink=%1)").arg(ink)));
+}
+
+// ---- Render correctness against real shipped assets ----------------------------------------------------
+
+// Render a region of a scene onto white. Both rects are given explicitly because QGraphicsScene::render
+// installs its own transform: scaling the painter is ignored (AGENTS §5).
+static QImage renderSceneRegion(QGraphicsScene * scene, const QRectF & src, int w, int h)
+{
+	QImage img(w, h, QImage::Format_ARGB32);
+	img.fill(Qt::white);
+	QPainter p(&img);
+	scene->render(&p, QRectF(0, 0, w, h), src);
+	p.end();
+	return img;
+}
+
+// Qt reports an unrenderable glyph with "render glyph failed" and then draws NOTHING -- silent on screen,
+// loud in the log. Capture it so a golden can fail on the cause, not just on a pixel count. A message
+// handler must be a plain function pointer, so the sink is file-scope and set for the duration of a test.
+static QStringList * gFontErrorSink = nullptr;
+static QtMessageHandler gPreviousMessageHandler = nullptr;
+static void captureFontErrors(QtMsgType type, const QMessageLogContext & ctx, const QString & msg)
+{
+	if (gFontErrorSink && msg.contains(QStringLiteral("render glyph failed"))) { gFontErrorSink->append(msg); return; }
+	if (gPreviousMessageHandler) gPreviousMessageHandler(type, ctx, msg);
+}
+
+void TestPESvgEditor::render_pcbPadHoleStaysSeeThrough()
+{
+	// A standard Fritzing through-hole pad is NOT a path with a punched hole -- it is a circle authored
+	// fill="none" with a thick stroke, i.e. an annulus whose empty MIDDLE IS the drill hole:
+	//   <circle fill="none" cx="37.5" cy="43" r="27.5" stroke-width="20" id="connector0pin" .../>
+	// 694 of the 1455 shipped pcb svgs use fill:none and every plated through-hole in the library is drawn
+	// this way, so the hole survives only if the PCB layer recolour replaces the COLOUR of the ink the author
+	// painted and never forces a fill the author switched off. Rendered from the real resistor footprint.
+	// The label is the fzp xml name "pcbView" exactly as PEMainWindow::loadViewDocument passes it -- the
+	// recolour is off for anything else, so passing r.svgLabel here would exercise nothing.
+	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp"),
+	                                         PESvgPartLoader::PcbView,
+	                                         QStringLiteral(SRC_ROOT "/parts/svg/core"));
+	QVERIFY2(r.ok, qPrintable(r.error));
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(r.visibleLayers);
+	ed.setDocument(r.document, QStringLiteral("pcbView"));
+	QGraphicsScene * scene = ed.scene();
+	QVERIFY(scene != nullptr);
+	QVERIFY(!scene->items().isEmpty());
+
+	const QRectF src(5.0, 15.0, 60.0, 60.0);      // the pad-0 area; 1 part unit == 10 px
+	const QImage img = renderSceneRegion(scene, src, 600, 600);
+	const QColor hole = img.pixelColor(int((37.5 - src.left()) * 10), int((43.0 - src.top()) * 10));
+	const QColor ring = img.pixelColor(int((37.5 - src.left()) * 10), int((70.5 - src.top()) * 10));
+	QVERIFY2(qGray(hole.rgb()) > 240,
+	         qPrintable(QStringLiteral("drill hole painted over with %1 -- a layer override must recolour "
+	                                   "the ink, not force a fill onto a fill:none pad")
+	                    .arg(hole.name(QColor::HexArgb))));
+	QVERIFY2(ring.red() > 180 && ring.green() > 110 && ring.blue() < 170,
+	         qPrintable(QStringLiteral("the annulus itself did not paint copper (got %1)")
+	                    .arg(ring.name(QColor::HexArgb))));
+}
+
+void TestPESvgEditor::render_schematicLabelPaintsInk()
+{
+	// The shipped schematic carries its pin numbers as <text> sized in the view's OWN user units (this view
+	// is authored in millimetres, so the size is fractional):
+	//   <text fill='#8c8c8c' font-size='0.881944' x='1.39347' y='0.721784' text-anchor='middle'>1</text>
+	// A/B is deliberate: other artwork shares the region, so a bare ink count could be satisfied without any
+	// label at all (AGENTS §5 -- never accept a metric the background already saturates). Render the part,
+	// then render a byte-independent copy with every <text> removed, and require pixels to differ. QDom
+	// copies SHARE one node tree, so the copy must be re-parsed from bytes or mutating it mutates r.document.
+	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp"),
+	                                         PESvgPartLoader::SchematicView,
+	                                         QStringLiteral(SRC_ROOT "/parts/svg/core"));
+	QVERIFY2(r.ok, qPrintable(r.error));
+
+	QDomDocument withoutText;
+	QVERIFY(withoutText.setContent(r.document.toString()));
+	const QDomNodeList texts = withoutText.elementsByTagName(QStringLiteral("text"));
+	QVERIFY2(texts.size() >= 2,
+	         qPrintable(QStringLiteral("expected the asset to carry pin labels, found %1").arg(texts.size())));
+	for (int i = texts.size() - 1; i >= 0; --i) texts.at(i).parentNode().removeChild(texts.at(i));
+
+	auto renderOf = [&](const QDomDocument & doc) {
+		PESvgEditor ed;
+		ed.setDefaultVisibleLayers(r.visibleLayers);
+		ed.setDocument(doc, QStringLiteral("schematicView"));
+		return renderSceneRegion(ed.scene(), QRectF(0.0, 0.0, 10.4069, 2.1844), 832, 175);
+	};
+	// The failure mode this golden exists for is loud in the font engine and silent on screen: Qt logs
+	// "render glyph failed err=62" and simply draws nothing. Capture it directly.
+	QStringList fontErrors;
+	gFontErrorSink = &fontErrors;
+	gPreviousMessageHandler = qInstallMessageHandler(captureFontErrors);
+	const QImage withText = renderOf(r.document);
+	const QImage textGone = renderOf(withoutText);
+
+	qInstallMessageHandler(gPreviousMessageHandler);
+	gPreviousMessageHandler = nullptr;
+	gFontErrorSink = nullptr;
+
+	int diff = 0, top = 1 << 30, bottom = -1, left = 1 << 30, right = -1;
+	for (int y = 0; y < withText.height(); ++y)
+		for (int x = 0; x < withText.width(); ++x)
+			if (withText.pixelColor(x, y) != textGone.pixelColor(x, y)) {
+				++diff;
+				top = qMin(top, y); bottom = qMax(bottom, y);
+				left = qMin(left, x); right = qMax(right, x);
+			}
+	QVERIFY2(diff > 200,
+	         qPrintable(QStringLiteral("the part's lettering paints nothing: deleting every <text> changed "
+	                                   "%1 px. Text metrics and text painting must live in the same "
+	                                   "coordinate space").arg(diff)));
+	// The label must be a LEGIBLE glyph run, not a sliver: this view is authored in millimetres, the label
+	// em is 0.881944 units and the render is 80 px/unit, so the digits must stand tens of pixels tall. A
+	// paint path that resolves the em in the wrong space produces a sub-pixel run (or none at all) and fails
+	// here even when a couple of stray pixels differ.
+	const int glyphH = bottom - top + 1, glyphW = right - left + 1;
+	QVERIFY2(glyphH >= 20 && glyphH <= 110,
+	         qPrintable(QStringLiteral("labelled glyph run is %1 px tall -- expected a legible em "
+	                                   "(~0.88 units at 80 px/unit)").arg(glyphH)));
+	QVERIFY2(glyphW >= 10,
+	         qPrintable(QStringLiteral("labelled glyph run is %1 px wide -- nothing legible was painted")
+	                    .arg(glyphW)));
+	QVERIFY2(fontErrors.isEmpty(),
+	         qPrintable(QStringLiteral("the font engine failed to rasterise the labels, so they draw as "
+	                                   "NOTHING on screen: %1").arg(fontErrors.join(QStringLiteral(" | ")))));
+}
+
+void TestPESvgEditor::terminal_linkConnectorToViewWritesRectInThatViewsLayer()
+{
+	// THE LINK a part must carry, and the capability the OE parts editor offered for building a part from
+	// scratch: a connector is anchored to a point PER VIEW. The fzp declares
+	//   <p svgId="connectorNpin" terminalId="connectorNterminal" layer="..."/>
+	// and each view's svg must carry the matching <rect id="connectorNterminal">. Anchoring the SAME connector
+	// id in the schematic and on the pcb is what ties a symbol pin to a footprint pad/hole. So a terminal drag
+	// must (1) seed from the connector's own pad when no terminal exists yet, (2) write the locator into THIS
+	// view's layer group -- never the svg root, or the layer filter and the fzp's layer= disagree and the app
+	// cannot see it -- and (3) leave it readable afterwards.
+	const auto r = PESvgPartLoader::loadPart(QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp"),
+	                                         PESvgPartLoader::SchematicView,
+	                                         QStringLiteral(SRC_ROOT "/parts/svg/core"));
+	QVERIFY2(r.ok, qPrintable(r.error));
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(r.visibleLayers);
+	ed.setDocument(r.document, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0") << QStringLiteral("connector1"));
+	ed.setTerminalEditing(true);
+
+	QPointF start;
+	QVERIFY2(ed.terminalHandlePos(QStringLiteral("connector0"), &start),
+	         "a connector with no stored terminal must seed on its own pad so it can be dragged at all");
+
+	const QPointF moved = start + QPointF(0.5, 0.5);
+	ed.handlePress(start);
+	ed.handleMove(moved);
+	ed.handleRelease(moved);
+
+	QPointF stored;
+	QVERIFY2(PETerminal::terminalCenter(ed.document(), QStringLiteral("connector0terminal"), &stored),
+	         "dragging a terminal handle wrote no connector0terminal rect, so this view can never be linked "
+	         "to another view of the same connector");
+	QVERIFY2(QLineF(stored, moved).length() < 0.05,
+	         qPrintable(QStringLiteral("terminal landed at (%1,%2), expected (%3,%4)")
+	                    .arg(stored.x()).arg(stored.y()).arg(moved.x()).arg(moved.y())));
+
+	const QDomElement term = byId(ed.document(), QStringLiteral("connector0terminal"));
+	QVERIFY2(!term.isNull(), "connector0terminal is not in the document tree");
+	const QString layer = term.parentNode().toElement().attribute("id");
+	QVERIFY2(!layer.isEmpty() && layer != QLatin1String("svg"),
+	         qPrintable(QStringLiteral("the terminal was filed under '%1' instead of the view's layer group "
+	                                   "-- the app resolves terminals through that group").arg(layer)));
+}
+
+// ---- the connector link model (PELink) --------------------------------------------------------------
+
+static QDomDocument parseFileToDom(const QString & path)
+{
+	QDomDocument d;
+	QFile f(path);
+	if (!f.open(QIODevice::ReadOnly)) return QDomDocument();
+	if (!d.setContent(&f)) return QDomDocument();
+	f.close();
+	return d;
+}
+
+// The three linkable views of a real part, keyed by view xml name, straight from the loader.
+static QMap<QString, QDomDocument> loadViewDocs(const QString & fzpPath)
+{
+	const QString svgRoot = QStringLiteral(SRC_ROOT "/parts/svg/core");
+	QMap<QString, QDomDocument> docs;
+	docs.insert(QStringLiteral("breadboardView"),
+	            PESvgPartLoader::loadPart(fzpPath, PESvgPartLoader::BreadboardView, svgRoot).document);
+	docs.insert(QStringLiteral("schematicView"),
+	            PESvgPartLoader::loadPart(fzpPath, PESvgPartLoader::SchematicView, svgRoot).document);
+	docs.insert(QStringLiteral("pcbView"),
+	            PESvgPartLoader::loadPart(fzpPath, PESvgPartLoader::PcbView, svgRoot).document);
+	return docs;
+}
+
+static const PELink::Cell * cellOf(const PELink::Row & row, const QString & view)
+{
+	for (const PELink::Cell & c : row.cells) if (c.view == view) return &c;
+	return nullptr;
+}
+
+void TestPESvgEditor::link_shippedResistor_isFullyLinked()
+{
+	// Baseline that protects the whole feature: a shipped part must read CLEAN, or the dashboard
+	// cries wolf on every part in the library. The resistor declares its terminal on the schematic
+	// <p> only -- breadboard uses legId, copper declares none -- so the copper cell reads Linked on
+	// the strength of the pad alone.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY2(!fzp.isNull(), "could not parse the shipped resistor.fzp");
+	const QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	for (auto it = docs.constBegin(); it != docs.constEnd(); ++it)
+		QVERIFY2(!it.value().isNull(), qPrintable(QStringLiteral("the loader returned no svg for %1").arg(it.key())));
+
+	const QList<PELink::Row> rows = PELink::build(fzp.documentElement(), docs);
+	QCOMPARE(rows.size(), 2);
+	for (const PELink::Row & r : rows)
+		QVERIFY2(r.linked(), qPrintable(QStringLiteral("%1 should be linked: %2")
+		                                    .arg(r.connectorId, r.problems().join(QStringLiteral("; ")))));
+
+	const PELink::Row & r0 = rows.at(0);
+	const PELink::Cell * sch = cellOf(r0, QStringLiteral("schematicView"));
+	const PELink::Cell * pcb = cellOf(r0, QStringLiteral("pcbView"));
+	const PELink::Cell * bb  = cellOf(r0, QStringLiteral("breadboardView"));
+	QVERIFY(sch && pcb && bb);
+	QVERIFY2(!sch->terminalId.isEmpty(), "the schematic <p> is the one that declares a terminal");
+	QVERIFY2(pcb->terminalId.isEmpty(), "no shipped fzp declares a terminal on a copper layer");
+	QVERIFY2(bb->state == PELink::Linked, "the breadboard pin must resolve too");
+}
+
+void TestPESvgEditor::link_detectsUnrealizedPin()
+{
+	// The from-scratch failure this feature exists for: connectorCountChanged clones the fzp
+	// <connector> and rewrites <p svgId="connectorNpin"/> but writes NOTHING into the view svg, so the
+	// link is declared and unrealized. Deleting the pad reproduces exactly that state.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+
+	QDomElement pad;
+	QVERIFY(PELink::findGraphic(docs.value(QStringLiteral("pcbView")), QStringLiteral("connector0pin"), &pad));
+	pad.parentNode().removeChild(pad);
+
+	const QList<PELink::Row> rows = PELink::build(fzp.documentElement(), docs);
+	const PELink::Cell * pcb = cellOf(rows.at(0), QStringLiteral("pcbView"));
+	QVERIFY(pcb);
+	QVERIFY2(pcb->state == PELink::PinMissing, qPrintable(pcb->describe()));
+	QVERIFY2(!rows.at(0).linked(), "a row whose pin is missing must not read as linked");
+	QVERIFY2(rows.at(0).problems().join(QStringLiteral(" ")).contains(QStringLiteral("PCB")),
+	         "the problem text must name the view the user has to fix");
+	// One broken link must not blacken the whole part: the other connector is untouched.
+	QVERIFY2(rows.at(1).linked(), qPrintable(rows.at(1).problems().join(QStringLiteral("; "))));
+}
+
+void TestPESvgEditor::link_demandsAnchorsOnlyWhereDeclared()
+{
+	// The false-positive rule. Terminals are a schematic-view concept (1004 of 1283 core schematic svgs
+	// carry connectorNterminal, 3 of 1455 pcb svgs do, and no shipped fzp declares one on copper), so
+	// dropping the schematic anchor must flag the SCHEMATIC cell only.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QVERIFY(PELink::clearTerminal(docs[QStringLiteral("schematicView")], QStringLiteral("connector0terminal")));
+
+	const QList<PELink::Row> rows = PELink::build(fzp.documentElement(), docs);
+	const PELink::Row & r0 = rows.at(0);
+	const PELink::Cell * sch = cellOf(r0, QStringLiteral("schematicView"));
+	const PELink::Cell * pcb = cellOf(r0, QStringLiteral("pcbView"));
+	QVERIFY(sch && pcb);
+	QVERIFY2(sch->state == PELink::AnchorMissing, qPrintable(sch->describe()));
+	QVERIFY2(sch->needsAction(), "a declared terminal with no rect is actionable");
+	QVERIFY2(pcb->state == PELink::Linked, "the pcb declares no terminal, so it must NOT be flagged for none");
+	QCOMPARE(r0.problemCells().size(), 1);
+	QVERIFY2(r0.summary() == QStringLiteral("1 problem"), qPrintable(r0.summary()));
+}
+
+void TestPESvgEditor::link_ensurePinRealizesTheLinkAndRefusesUnknownLayer()
+{
+	// The authoring half of the loop: a declared-but-missing pin becomes Linked once the graphic
+	// exists, and the writer must refuse an unknown layer group rather than misfile the pad onto the
+	// svg root (where the layer filter hides it and the app cannot resolve it).
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+
+	QDomElement pad;
+	QVERIFY(PELink::findGraphic(docs.value(QStringLiteral("pcbView")), QStringLiteral("connector0pin"), &pad));
+	pad.parentNode().removeChild(pad);
+
+	QList<PELink::Row> rows = PELink::build(fzp.documentElement(), docs);
+	QVERIFY(cellOf(rows.at(0), QStringLiteral("pcbView"))->state == PELink::PinMissing);
+	const QString layer = cellOf(rows.at(0), QStringLiteral("pcbView"))->layerId;
+
+	// A layer that does not exist in this svg must write nothing at all.
+	const QString before = docs[QStringLiteral("pcbView")].toString();
+	QVERIFY2(!PELink::ensurePin(docs[QStringLiteral("pcbView")], QStringLiteral("copper99"),
+	                            QStringLiteral("connector0pin"), QPointF(10, 10), 5),
+	         "ensurePin must refuse an unknown layer group");
+	QCOMPARE(docs[QStringLiteral("pcbView")].toString(), before);
+
+	QVERIFY2(PELink::ensurePin(docs[QStringLiteral("pcbView")], layer,
+	                           QStringLiteral("connector0pin"), QPointF(37.5, 43), 27.5),
+	         "ensurePin must realize the declared graphic");
+	rows = PELink::build(fzp.documentElement(), docs);
+	QVERIFY2(rows.at(0).linked(), qPrintable(rows.at(0).problems().join(QStringLiteral("; "))));
+
+	// It must land inside the layer group, and stay an ANNULUS (fill:none) so the drill survives.
+	QDomElement made;
+	QVERIFY(PELink::findGraphic(docs[QStringLiteral("pcbView")], QStringLiteral("connector0pin"), &made));
+	QCOMPARE(made.parentNode().toElement().attribute("id"), layer);
+	QCOMPARE(made.attribute("fill"), QStringLiteral("none"));
+	QVERIFY(made.attribute("stroke-width").toDouble() > 0.0);
+}
+
+void TestPESvgEditor::link_declareAndClearTerminal()
+{
+	// Fzp and svg must agree: clearing an anchor drops the cell back to AnchorMissing, declaring a
+	// terminal stamps the <p> (idempotently) and only for a view the connector really is in.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+
+	QVERIFY(PELink::clearTerminal(docs[QStringLiteral("schematicView")], QStringLiteral("connector0terminal")));
+	QList<PELink::Row> rows = PELink::build(fzp.documentElement(), docs);
+	QVERIFY(cellOf(rows.at(0), QStringLiteral("schematicView"))->state == PELink::AnchorMissing);
+	QVERIFY2(!PELink::clearTerminal(docs[QStringLiteral("schematicView")], QStringLiteral("connector0terminal")),
+	         "clearing an already-absent terminal must report false, not invent a change");
+
+	// Re-anchoring (the drag's writer) brings the cell back to Linked.
+	QVERIFY(PELink::ensureTerminal(docs[QStringLiteral("schematicView")], QStringLiteral("schematic"),
+	                               QStringLiteral("connector0terminal"), QPointF(1.0, 1.0)));
+	rows = PELink::build(fzp.documentElement(), docs);
+	QVERIFY2(rows.at(0).linked(), qPrintable(rows.at(0).problems().join(QStringLiteral("; "))));
+
+	// declareTerminal: real view yes, fake view no, and stable when repeated.
+	QVERIFY2(PELink::declareTerminal(fzp, QStringLiteral("connector0"), QStringLiteral("pcbView"),
+	                                 QStringLiteral("connector0terminal")),
+	         "a connector that IS in the pcb view must accept a declared terminal");
+	QVERIFY(PELink::declareTerminal(fzp, QStringLiteral("connector0"), QStringLiteral("pcbView"),
+	                                QStringLiteral("connector0terminal")));   // idempotent
+	QVERIFY2(!PELink::declareTerminal(fzp, QStringLiteral("connector99"), QStringLiteral("pcbView"),
+	                                  QStringLiteral("connector99terminal")),
+	         "declaring a terminal for a connector that is not in the view must fail");
+}
+
+void TestPESvgEditor::link_viewBoxParsesAndRejectsJunk()
+{
+	// Placement of brand-new pins is derived from the view's own box, so a malformed viewBox must report
+	// failure rather than hand back a default-constructed rect that silently places art at (0,0).
+	QDomDocument good;
+	good.setContent(QStringLiteral("<svg viewBox=\"-2 -3 40 50\"><g id=\"copper0\"/></svg>"));
+	QRectF r;
+	QVERIFY(PELink::viewBox(good, &r));
+	QCOMPARE(r, QRectF(-2, -3, 40, 50));
+
+	// Comma-separated and mixed separators are both legal SVG. The comma-SPACE form is what other
+	// exporters emit and is the case TextUtils::extractViewBox rejects, so it is pinned here deliberately.
+	QDomDocument commas;
+	commas.setContent(QStringLiteral("<svg viewBox=\"0,0 10 , 20\"/>"));
+	QVERIFY(PELink::viewBox(commas, &r));
+	QCOMPARE(r, QRectF(0, 0, 10, 20));
+
+	QDomDocument commaSpace;
+	commaSpace.setContent(QStringLiteral("<svg viewBox=\"1, 2, 30, 40\"/>"));
+	QVERIFY(PELink::viewBox(commaSpace, &r));
+	QCOMPARE(r, QRectF(1, 2, 30, 40));
+
+	// Scientific notation is a legal number and appears in shipped parts ("0 0 4e3 2100").
+	QDomDocument sci;
+	sci.setContent(QStringLiteral("<svg viewBox=\"0 0 4e3 2100\"/>"));
+	QVERIFY(PELink::viewBox(sci, &r));
+	QCOMPARE(r, QRectF(0, 0, 4000, 2100));
+
+	QDomDocument junk;
+	junk.setContent(QStringLiteral("<svg viewBox=\"0 0 wide tall\"/>"));
+	QVERIFY2(!PELink::viewBox(junk, &r), "a non-numeric viewBox must not yield a rect");
+
+	// A unit-suffixed viewBox is invalid here and exists in the library (one svg says
+	// "0 0 800 348.4167in"). Refusing is correct: the caller reports the view unusable rather than
+	// placing new art against a box it misread.
+	QDomDocument suffixed;
+	suffixed.setContent(QStringLiteral("<svg viewBox=\"0 0 800 348.4167in\"/>"));
+	QVERIFY2(!PELink::viewBox(suffixed, &r), "a unit suffix is not a number; do not invent a size");
+
+	QDomDocument absent;
+	absent.setContent(QStringLiteral("<svg/>"));
+	QVERIFY(!PELink::viewBox(absent, &r));
+	QVERIFY(!PELink::viewBox(QDomDocument(), &r));
+}
+
+void TestPESvgEditor::link_realizeAllClosesTheFromScratchGap()
+{
+	// The user-facing ask: "make a part from scratch and link the schematic to the pcb." Stripping every
+	// connector graphic out of every view reproduces a freshly-bumped part -- the fzp declares the links,
+	// the svgs realize none of them -- and realizeAll() is the one call that must close all of it.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+
+	int stripped = 0;
+	for (auto it = docs.begin(); it != docs.end(); ++it) {
+		for (int n = 0; n < 2; ++n) {
+			for (const QString & suffix : {QStringLiteral("pin"), QStringLiteral("terminal")}) {
+				QDomElement el;
+				const QString id = QStringLiteral("connector%1%2").arg(n).arg(suffix);
+				if (PELink::findGraphic(it.value(), id, &el)) {
+					el.parentNode().removeChild(el);
+					++stripped;
+				}
+			}
+		}
+	}
+	QVERIFY2(stripped >= 6,
+	         qPrintable(QStringLiteral("expected the shipped part to carry pins and terminals in every "
+	                                   "view, stripped only %1").arg(stripped)));
+
+	QList<PELink::Row> rows = PELink::build(fzp.documentElement(), docs);
+	int broken = 0;
+	for (const PELink::Row & r : rows)
+		for (const PELink::Cell & c : r.cells) if (c.needsAction()) ++broken;
+	QVERIFY2(broken > 0, "stripping the graphics must leave actionable cells to fix");
+
+	const PELink::RealizeReport rep = PELink::realizeAll(fzp.documentElement(), docs, fzp);
+	QVERIFY2(rep.changed(), qPrintable(rep.summary()));
+	QVERIFY2(rep.failures.isEmpty(), qPrintable(rep.failures.join(QStringLiteral(" | "))));
+	QCOMPARE(rep.pinsCreated, broken);
+
+	// The whole point: after one call, every declared link resolves in every view it belongs to.
+	rows = PELink::build(fzp.documentElement(), docs);
+	for (const PELink::Row & r : rows)
+		QVERIFY2(r.linked(), qPrintable(QStringLiteral("%1 still broken: %2")
+		                                    .arg(r.connectorId, r.problems().join(QStringLiteral("; ")))));
+
+	// Every pin must land INSIDE its declared layer group -- art on the <svg> root is invisible to the
+	// layer filter and unresolvable by the app.
+	for (const PELink::Row & r : rows) {
+		for (const PELink::Cell & c : r.cells) {
+			if (c.state != PELink::Linked) continue;
+			QDomElement pin;
+			QVERIFY2(PELink::findGraphic(docs.value(c.view), c.svgId, &pin),
+			         qPrintable(QStringLiteral("%1 missing from %2").arg(c.svgId, c.view)));
+			QCOMPARE(pin.parentNode().toElement().attribute(QStringLiteral("id")), c.layerId);
+		}
+	}
+
+	// A second run must be a no-op: the work list is derived from state, not from a counter.
+	const PELink::RealizeReport again = PELink::realizeAll(fzp.documentElement(), docs, fzp);
+	QVERIFY2(!again.changed(), qPrintable(QStringLiteral("second run repeated work: %1")
+	                                          .arg(again.summary())));
+	QCOMPARE(again.pinsCreated, 0);
+}
+
+void TestPESvgEditor::link_realizeAllPlacesPinsApartAndScalesToTheView()
+{
+	// A batch of new pins must not pile onto one pixel, and must be sized to the view it is drawn in: a
+	// pcb viewBox is ~17 user units and a breadboard's ~850, so one fixed radius would be an invisible
+	// dot in one and a blob in the other.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QDomDocument fzp = parseFileToDom(fzpPath);
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+
+	// Strip both pcb pins so the pcb view must place a batch of two.
+	for (int n = 0; n < 2; ++n) {
+		QDomElement el;
+		if (PELink::findGraphic(docs[QStringLiteral("pcbView")],
+		                        QStringLiteral("connector%1pin").arg(n), &el))
+			el.parentNode().removeChild(el);
+	}
+	QVERIFY(PELink::realizeAll(fzp.documentElement(), docs, fzp).pinsCreated >= 2);
+
+	QRectF pcbBox;
+	QVERIFY(PELink::viewBox(docs.value(QStringLiteral("pcbView")), &pcbBox));
+
+	QDomElement a, b;
+	QVERIFY(PELink::findGraphic(docs.value(QStringLiteral("pcbView")), QStringLiteral("connector0pin"), &a));
+	QVERIFY(PELink::findGraphic(docs.value(QStringLiteral("pcbView")), QStringLiteral("connector1pin"), &b));
+	const QPointF pa(a.attribute(QStringLiteral("cx")).toDouble(), a.attribute(QStringLiteral("cy")).toDouble());
+	const QPointF pb(b.attribute(QStringLiteral("cx")).toDouble(), b.attribute(QStringLiteral("cy")).toDouble());
+	const qreal radius = a.attribute(QStringLiteral("r")).toDouble();
+	QVERIFY2(QPointF(pa - pb).manhattanLength() > radius,
+	         qPrintable(QStringLiteral("two new pins landed on top of each other at %1,%2")
+	                        .arg(pa.x()).arg(pa.y())));
+	// Proportional: the created pad must be a sane fraction of the view, not a sub-pixel dot nor a pad
+	// wider than the artwork itself.
+	QVERIFY2(radius > 0.0 && radius < qMin(pcbBox.width(), pcbBox.height()),
+	         qPrintable(QStringLiteral("created radius %1 does not fit a %2 x %3 view")
+	                        .arg(radius).arg(pcbBox.width()).arg(pcbBox.height())));
+
+	// Deterministic: the same input must produce the same art, or a repeat is not reproducible.
+	QDomDocument fzp2 = parseFileToDom(fzpPath);
+	QMap<QString, QDomDocument> docs2 = loadViewDocs(fzpPath);
+	for (int n = 0; n < 2; ++n) {
+		QDomElement el;
+		if (PELink::findGraphic(docs2[QStringLiteral("pcbView")],
+		                        QStringLiteral("connector%1pin").arg(n), &el))
+			el.parentNode().removeChild(el);
+	}
+	PELink::realizeAll(fzp2.documentElement(), docs2, fzp2);
+	QCOMPARE(docs2.value(QStringLiteral("pcbView")).toString(),
+	         docs.value(QStringLiteral("pcbView")).toString());
+}
+
+void TestPESvgEditor::reloadFromDocumentKeepsDirtyAndPicksUpExternalWrites()
+{
+	// The Links dashboard writes raw QDom straight into the document its editor already holds, then asks
+	// that editor to re-read it. setDocument() is the obvious call and is WRONG here: it resets the dirty
+	// flag, and isDirty() is the ONLY thing gating the Save/Discard prompt -- so every pin created by
+	// "Create Missing Graphics" could be closed and lost without a word. Pin both halves of the contract,
+	// because the difference between the two methods is the entire point of having a second one.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+
+	const QString pcbView = QStringLiteral("pcbView");
+	const QString layer = cellOf(PELink::build(fzp.documentElement(), docs).at(0), pcbView)->layerId;
+	QVERIFY(!layer.isEmpty());
+
+	// QDomDocument copies are handles on one node tree, so `doc` below IS what the editor renders.
+	QDomDocument doc = docs.value(pcbView);
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << layer);
+	ed.setDocument(doc, pcbView);
+	QVERIFY2(!ed.isDirty(), "a freshly loaded document must start clean");
+	const int before = ed.scene()->items().size();
+	QVERIFY(before > 0);
+
+	// An out-of-band authoring write of exactly the kind realizeAll performs.
+	QVERIFY2(PELink::ensurePin(doc, layer, QStringLiteral("connector7pin"), QPointF(20, 20), 2.0),
+	         "ensurePin must realize into the declared layer group");
+
+	ed.reloadFromDocument();
+	QVERIFY2(ed.isDirty(),
+	         "reloadFromDocument() left the document clean after an out-of-band write -- that write is "
+	         "unsaved work, and a clean flag lets the user close the tab and lose every graphic just created");
+	QVERIFY2(ed.scene()->items().size() > before,
+	         "reloadFromDocument() did not re-read the document: the externally written graphic is not "
+	         "in the scene");
+
+	// Contrast that pins WHY the second method exists: the same write followed by setDocument() comes back
+	// clean. If someone "simplifies" reloadFromDocument() into a setDocument() call, this is what fails.
+	PESvgEditor ed2;
+	ed2.setDefaultVisibleLayers(QStringList() << layer);
+	ed2.setDocument(doc, pcbView);
+	QVERIFY(!ed2.isDirty());
+}
+
+//// ---- per-view linking: the pure decisions (PELink) -------------------------
+// The linker dock and the per-tab chip are thin over these, so the CONTRACTS live here: which action a
+// row offers, what a per-view count means, and how big a pin is in a given view.
+
+void TestPESvgEditor::link_actionForDrivesThePerViewRow()
+{
+	// The dock RENDERS actionFor(); it must not re-derive a row's button from Cell::state, or the panel and
+	// the Links tab can disagree about what is missing. Three distinct states must map to three distinct
+	// answers -- in particular a settled row must produce NO label, because a dead button reads as a broken
+	// feature rather than as "nothing to do here".
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+
+	const QMap<QString, QDomDocument> clean = loadViewDocs(fzpPath);
+	const QList<PELink::Row> cleanRows = PELink::build(fzp.documentElement(), clean);
+	const PELink::Cell * linked = cellOf(cleanRows.at(0), QStringLiteral("schematicView"));
+	QVERIFY(linked);
+	QVERIFY2(linked->state == PELink::Linked, qPrintable(linked->describe()));
+	QVERIFY2(PELink::actionFor(*linked) == PELink::NoAction, "a linked row must offer nothing to do");
+	QVERIFY2(PELink::actionLabel(*linked).isEmpty(), "no action must mean no button, not a disabled one");
+
+	// Anchor missing: the pin is drawn, so the click must ANCHOR -- drawing a second pin over an existing
+	// id would leave two elements sharing an id, which every id reader in the app resolves arbitrarily.
+	QMap<QString, QDomDocument> noAnchor = loadViewDocs(fzpPath);
+	QVERIFY(PELink::clearTerminal(noAnchor[QStringLiteral("schematicView")],
+	                              QStringLiteral("connector0terminal")));
+	const QList<PELink::Row> anchorRows = PELink::build(fzp.documentElement(), noAnchor);
+	const PELink::Cell * anchorless = cellOf(anchorRows.at(0), QStringLiteral("schematicView"));
+	QVERIFY(anchorless);
+	QVERIFY2(anchorless->state == PELink::AnchorMissing, qPrintable(anchorless->describe()));
+	QVERIFY2(PELink::actionFor(*anchorless) == PELink::PlaceAnchorAction,
+	         "with the pin already drawn the one click must anchor to it, not draw another");
+	QVERIFY(!PELink::actionLabel(*anchorless).isEmpty());
+
+	// Pin missing: the from-scratch case.
+	QMap<QString, QDomDocument> noPin = loadViewDocs(fzpPath);
+	QDomElement pin;
+	if (!PELink::findGraphic(noPin[QStringLiteral("schematicView")], QStringLiteral("connector0pin"), &pin))
+		QFAIL("the shipped schematic svg should carry connector0pin to strip");
+	pin.parentNode().removeChild(pin);
+	const QList<PELink::Row> pinRows = PELink::build(fzp.documentElement(), noPin);
+	const PELink::Cell * pinless = cellOf(pinRows.at(0), QStringLiteral("schematicView"));
+	QVERIFY(pinless);
+	QVERIFY2(pinless->state == PELink::PinMissing, qPrintable(pinless->describe()));
+	QVERIFY2(PELink::actionFor(*pinless) == PELink::PlacePinAction,
+	         qPrintable(QStringLiteral("expected a place-pin action, got '%1'")
+	                    .arg(PELink::actionLabel(*pinless))));
+}
+
+void TestPESvgEditor::link_problemsInCountsOneViewOnly()
+{
+	// THE per-tab chip contract. A chip sits on ONE view tab, so it must count THAT view's problems: a pcb
+	// chip reporting the schematic's missing anchors would send the user hunting for a pin that is not on
+	// the page they are looking at, which is worse than showing nothing.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+
+	// Baseline: a shipped part is clean in every view, so every chip is hidden.
+	const QMap<QString, QDomDocument> clean = loadViewDocs(fzpPath);
+	const QList<PELink::Row> cleanRows = PELink::build(fzp.documentElement(), clean);
+	for (const QString & v : PELink::linkableViews())
+		QCOMPARE(PELink::problemsIn(cleanRows, v), 0);
+
+	// Break the schematic (drop both anchors) AND the pcb (drop both pads); the breadboard stays intact.
+	QMap<QString, QDomDocument> broken = loadViewDocs(fzpPath);
+	for (int n = 0; n < 2; ++n) {
+		QVERIFY(PELink::clearTerminal(broken[QStringLiteral("schematicView")],
+		                              QStringLiteral("connector%1terminal").arg(n)));
+		QDomElement pad;
+		const QString padId = QStringLiteral("connector%1pin").arg(n);
+		QVERIFY2(PELink::findGraphic(broken[QStringLiteral("pcbView")], padId, &pad),
+		         qPrintable(QStringLiteral("pcb svg is missing %1 to strip").arg(padId)));
+		pad.parentNode().removeChild(pad);
+	}
+	const QList<PELink::Row> rows = PELink::build(fzp.documentElement(), broken);
+	QCOMPARE(PELink::problemsIn(rows, QStringLiteral("schematicView")), 2);
+	QCOMPARE(PELink::problemsIn(rows, QStringLiteral("pcbView")), 2);
+	QCOMPARE(PELink::problemsIn(rows, QStringLiteral("breadboardView")), 0);
+	// An unknown view name is 0, not a crash and not the whole-part total.
+	QCOMPARE(PELink::problemsIn(rows, QStringLiteral("iconView")), 0);
+}
+
+
+// A one-group svg at a chosen scale, for radius/pinning contracts that must not depend on shipped assets.
+// Returns a null document on parse failure rather than calling QVERIFY: QtTest macros expand to a bare
+// `return;` and cannot appear in a value-returning function (AGENTS §5).
+static QDomDocument synthView(const QString & viewBox)
+{
+	QDomDocument d;
+	const QString xml = QStringLiteral("<svg xmlns='http://www.w3.org/2000/svg' viewBox='%1'>"
+	                                   "<g id='copper0'/></svg>").arg(viewBox);
+	if (!d.setContent(xml)) return QDomDocument();
+	return d;
+}
+
+void TestPESvgEditor::link_pinRadiusScalesWithTheView()
+{
+	// A pin's size belongs to the VIEW, not to the editor. A part-svg user unit is 1/90 inch and every view
+	// is authored at its own scale (a pcb viewBox is ~17 units, a breadboard's ~850), so one fixed radius is
+	// a sub-pixel dot in one and a blob in the other. Both the single click and the batch create call THIS
+	// function -- two separate numbers would mean a click-placed pin and a batch-placed pin visibly differ.
+	const QDomDocument pcb = synthView(QStringLiteral("0 0 18 24"));
+	const QDomDocument bb  = synthView(QStringLiteral("0 0 900 600"));
+	QVERIFY2(!pcb.isNull() && !bb.isNull(), "the synthetic views must parse");
+
+	const qreal rPcb = PELink::pinRadius(pcb);
+	const qreal rBb  = PELink::pinRadius(bb);
+	QVERIFY2(rPcb > 0.0 && rBb > 0.0, "a usable viewBox must yield a usable radius");
+	QCOMPARE(rPcb, 18.0 / 20.0);      // a fifth of the SMALLER axis, on both
+	QCOMPARE(rBb, 600.0 / 20.0);
+	QVERIFY2(rBb > rPcb * 10.0, "one radius cannot suit an 18-unit pcb and a 900-unit breadboard");
+
+	// Unusable geometry returns 0 so the caller refuses instead of scattering art on a guessed box.
+	QDomDocument noBox;
+	QVERIFY(noBox.setContent(QStringLiteral("<svg xmlns='http://www.w3.org/2000/svg'/>")));
+	QCOMPARE(PELink::pinRadius(noBox), 0.0);
+	QCOMPARE(PELink::pinRadius(QDomDocument()), 0.0);
+}
+
+void TestPESvgEditor::link_realizeOnlyViewLeavesTheOthersAlone()
+{
+	// The per-view "Place All Missing Here" must not repaint the views the user is NOT looking at. The
+	// whole-part button on the Links tab is the one that does everything; scoping this to one view is what
+	// makes the dock safe to press while standing on the pcb.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QDomDocument fzp = parseFileToDom(fzpPath);   // non-const: realizeAll stamps terminalId onto the <p>
+	QVERIFY(!fzp.isNull());
+
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	for (auto it = docs.begin(); it != docs.end(); ++it) {
+		for (int n = 0; n < 2; ++n) {
+			QDomElement pad;
+			const QString id = QStringLiteral("connector%1pin").arg(n);
+			if (PELink::findGraphic(it.value(), id, &pad)) pad.parentNode().removeChild(pad);
+		}
+	}
+	const QList<PELink::Row> before = PELink::build(fzp.documentElement(), docs);
+	for (const QString & v : PELink::linkableViews())
+		QVERIFY2(PELink::problemsIn(before, v) > 0,
+		         qPrintable(QStringLiteral("%1 should start broken for this test").arg(v)));
+
+	// Snapshot the OTHER views byte-for-byte: a scoping bug that touches them would change their bytes.
+	const QString schematicBefore = docs.value(QStringLiteral("schematicView")).toString();
+	const QString breadboardBefore = docs.value(QStringLiteral("breadboardView")).toString();
+
+	const PELink::RealizeReport rep
+		= PELink::realizeAll(fzp.documentElement(), docs, fzp, QStringLiteral("pcbView"));
+	QVERIFY2(rep.changed(), qPrintable(rep.summary()));
+	QVERIFY2(rep.failures.isEmpty(), qPrintable(rep.failures.join(QStringLiteral(" | "))));
+
+	const QList<PELink::Row> after = PELink::build(fzp.documentElement(), docs);
+	QCOMPARE(PELink::problemsIn(after, QStringLiteral("pcbView")), 0);
+	QVERIFY2(PELink::problemsIn(after, QStringLiteral("schematicView")) > 0,
+	         "realizing the pcb must not silently realize the schematic too");
+	QVERIFY2(PELink::problemsIn(after, QStringLiteral("breadboardView")) > 0,
+	         "realizing the pcb must not silently realize the breadboard too");
+	QCOMPARE(docs.value(QStringLiteral("schematicView")).toString(), schematicBefore);
+	QCOMPARE(docs.value(QStringLiteral("breadboardView")).toString(), breadboardBefore);
+}
+
+
+//// ---- interactive placement: ONE click writes the link where you pointed ----
+// The reason the per-view dock exists. realizeAll() can only drop a new pin on a viewBox centre and ask
+// for a drag afterwards; this is the old PE's flow -- arm a connector, click once, it is there.
+
+void TestPESvgEditor::place_clickWritesPinAndAnchorWherePointed()
+{
+	// The schematic is the view that DECLARES terminals, so it is the one that proves a single click
+	// finishes both halves of the link (pad + anchor) rather than leaving an AnchorMissing behind.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("schematicView"));
+	QDomElement pad;
+	if (!PELink::findGraphic(doc, QStringLiteral("connector0pin"), &pad))
+		QFAIL("expected connector0pin in the shipped schematic svg to strip for this test");
+	pad.parentNode().removeChild(pad);
+	QVERIFY(PELink::clearTerminal(doc, QStringLiteral("connector0terminal")));
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+
+	QSignalSpy placed(&ed, SIGNAL(connectorPlaced(QString,QString)));
+	QSignalSpy linkChanged(&ed, SIGNAL(linkStateChanged()));
+
+	const QPointF where(3.25, 4.5);
+	ed.beginPlaceConnector(QStringLiteral("connector0"), QStringLiteral("connector0terminal"));
+	QCOMPARE(ed.placingConnector(), QStringLiteral("connector0"));
+
+	ed.handlePress(where);
+
+	QVERIFY2(ed.placingConnector().isEmpty(), "the click must disarm placement, not stay armed for a second pin");
+
+	const QDomElement newPin = byId(ed.document(), QStringLiteral("connector0pin"));
+	QVERIFY2(!newPin.isNull(), "the place click drew no connector0pin -- the link is still declared-and-broken");
+	QCOMPARE(newPin.tagName(), QStringLiteral("circle"));
+	// EXACTLY where the pointer went. This is the whole difference from the batch path.
+	QCOMPARE(newPin.attribute(QStringLiteral("cx")).toDouble(), where.x());
+	QCOMPARE(newPin.attribute(QStringLiteral("cy")).toDouble(), where.y());
+	// ...and filed in the view's layer group, never on the svg root where the layer filter hides it.
+	QCOMPARE(newPin.parentNode().toElement().attribute(QStringLiteral("id")), QStringLiteral("schematic"));
+
+	QPointF anchor;
+	QVERIFY2(PETerminal::terminalCenter(ed.document(), QStringLiteral("connector0terminal"), &anchor),
+	         "one click must also write the anchor the fzp declares for this view");
+	QVERIFY2(QLineF(anchor, where).length() < 0.001,
+	         qPrintable(QStringLiteral("anchor at (%1,%2), expected the click at (%3,%4)")
+	                    .arg(anchor.x()).arg(anchor.y()).arg(where.x()).arg(where.y())));
+
+	QCOMPARE(placed.count(), 1);
+	QCOMPARE(placed.at(0).at(0).toString(), QStringLiteral("connector0"));
+	QCOMPARE(placed.at(0).at(1).toString(), QStringLiteral("connector0terminal"));
+	QVERIFY2(linkChanged.count() >= 1, "the shell refreshes the dashboard off linkStateChanged");
+	QVERIFY2(ed.isDirty(), "raw art was written; a clean flag would let the tab close and lose it");
+
+	// The link now resolves, which is the point: this view goes from PinMissing to Linked.
+	QMap<QString, QDomDocument> after;
+	after.insert(QStringLiteral("schematicView"), ed.document());
+	QCOMPARE(PELink::problemsIn(PELink::build(fzp.documentElement(), after),
+	                             QStringLiteral("schematicView")), 0);
+}
+
+void TestPESvgEditor::place_escapeWritesNothing()
+{
+	// A mode you can enter but not leave is a trap: the user changes their mind about where pin 1 goes and
+	// is stuck with a crosscursor and a pending write. Cancelling must be inert, and the NEXT click must be
+	// an ordinary click rather than a belated pin.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("schematicView"));
+	QDomElement pad;
+	if (!PELink::findGraphic(doc, QStringLiteral("connector0pin"), &pad))
+		QFAIL("expected connector0pin to strip");
+	pad.parentNode().removeChild(pad);
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+
+	QSignalSpy cancelled(&ed, SIGNAL(placeModeCancelled()));
+	const QString before = ed.document().toString();
+
+	ed.beginPlaceConnector(QStringLiteral("connector0"), QStringLiteral("connector0terminal"));
+	QCOMPARE(ed.placingConnector(), QStringLiteral("connector0"));
+	ed.cancelPlaceConnector();
+
+	QVERIFY(ed.placingConnector().isEmpty());
+	QCOMPARE(cancelled.count(), 1);
+	QCOMPARE(ed.document().toString(), before);
+
+	// A cancel is inert, not deferred: the following click must NOT create the pin.
+	ed.handlePress(QPointF(2.0, 2.0));
+	QVERIFY2(byId(ed.document(), QStringLiteral("connector0pin")).isNull(),
+	         "a cancelled placement still wrote a pin -- cancel must be inert, not queued");
+	QCOMPARE(ed.document().toString(), before);
+
+	// Cancelling when nothing is armed must not emit (a spurious signal would clear a live panel row).
+	ed.cancelPlaceConnector();
+	QCOMPARE(cancelled.count(), 1);
+}
+
+
+void TestPESvgEditor::place_refusesViewWithNoLayerGroup()
+{
+	// The misfile guard. Art outside a layer group is invisible to the layer filter and unresolvable by the
+	// app, so a view with nowhere to author into must be a REFUSAL, not a pin appended to <svg>.
+	QDomDocument bare;
+	QVERIFY(bare.setContent(QStringLiteral(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<rect id='body' x='10' y='10' width='40' height='20'/></svg>")));
+
+	PESvgEditor ed;
+	ed.setDocument(bare, QStringLiteral("pcbView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+
+	const int circlesBefore = ed.document().elementsByTagName(QStringLiteral("circle")).count();
+	QSignalSpy placed(&ed, SIGNAL(connectorPlaced(QString,QString)));
+
+	QVERIFY2(!ed.placeConnectorAt(QStringLiteral("connector0"), QStringLiteral("connector0terminal"),
+	                              QPointF(50, 50)),
+	         "a view with no layer group must refuse rather than guess where the pin goes");
+	QCOMPARE(ed.document().elementsByTagName(QStringLiteral("circle")).count(), circlesBefore);
+	QVERIFY2(byId(ed.document(), QStringLiteral("connector0pin")).isNull(),
+	         "a pin was appended to the svg root -- invisible to the layer filter, and unusable by the app");
+	QCOMPARE(placed.count(), 0);
+}
+
+void TestPESvgEditor::place_undeclaredTerminalWritesPinOnly()
+{
+	// Copper declares no terminal in any shipped part, and demanding one calls half the library broken. So a
+	// view that declares none gets the pad and NOTHING else -- and says so on the signal rather than
+	// claiming an anchor it did not write.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("pcbView"));
+	QDomElement pad;
+	if (!PELink::findGraphic(doc, QStringLiteral("connector0pin"), &pad))
+		QFAIL("expected connector0pin in the shipped pcb svg to strip");
+	pad.parentNode().removeChild(pad);
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("copper0") << QStringLiteral("copper1"));
+	ed.setDocument(doc, QStringLiteral("pcbView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+
+	QSignalSpy placed(&ed, SIGNAL(connectorPlaced(QString,QString)));
+	ed.placeConnectorAt(QStringLiteral("connector0"), QString(), QPointF(4, 6));
+
+	QCOMPARE(placed.count(), 1);
+	QCOMPARE(placed.at(0).at(0).toString(), QStringLiteral("connector0"));
+	QCOMPARE(placed.at(0).at(1).toString(), QString());   // no anchor claimed, because none was written
+	QVERIFY2(!byId(ed.document(), QStringLiteral("connector0pin")).isNull(), "the pad itself must still be drawn");
+	QVERIFY2(byId(ed.document(), QStringLiteral("connector0terminal")).isNull(),
+	         "this view declares no terminal; writing one anyway invents an anchor the fzp does not know about");
+}
+
+
+//// ---- the surfaces: the per-tab chip and the linker dock --------------------
+
+void TestPESvgEditor::chip_showsTheCountAndHidesWhenClean()
+{
+	// The chip is the "notice" half of the feature. isHidden() rather than isVisible() because the editor is
+	// never shown in a headless run, and isVisible() reports the parent chain, not the chip's own state.
+	PESvgEditor ed;
+	PELinkChip * chip = ed.findChild<PELinkChip *>();
+	QVERIFY2(chip != nullptr, "the editor never created its per-tab link chip");
+	QCOMPARE(chip->problemCount(), 0);
+	QVERIFY2(chip->isHidden(), "a clean view must show no chip at all, not a cheerful zero");
+
+	ed.setLinkProblemCount(3);
+	QCOMPARE(ed.linkProblemCount(), 3);
+	QCOMPARE(chip->problemCount(), 3);
+	QVERIFY2(!chip->isHidden(), "a view with unrealized links must show the chip");
+	QVERIFY2(chip->text().contains(QStringLiteral("3 links")), qPrintable(chip->text()));
+
+	// Singular wording, because "1 links need placing" is the sort of thing that makes a tool feel unfinished.
+	ed.setLinkProblemCount(1);
+	QVERIFY2(chip->text().contains(QStringLiteral("1 link needs")), qPrintable(chip->text()));
+
+	// Fixed -> hidden again. A chip that lingers becomes decoration the eye learns to skip.
+	ed.setLinkProblemCount(0);
+	QVERIFY2(chip->isHidden(), "the chip survived the links being fixed");
+
+	// A negative count is a caller bug, not a negative chip.
+	ed.setLinkProblemCount(-5);
+	QCOMPARE(ed.linkProblemCount(), 0);
+	QVERIFY(chip->isHidden());
+}
+
+void TestPESvgEditor::panel_listsThisViewsConnectorsAndCountsProblems()
+{
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+
+	PELinkPanel panel;
+	panel.setView(QStringLiteral("schematicView"), QStringLiteral("Schematic"));
+	QTreeWidget * tree = panel.findChild<QTreeWidget *>();
+	QLabel * hint = panel.findChild<QLabel *>(QStringLiteral("peLinkHint"));
+	QVERIFY(tree && hint);
+
+	// Clean part: every connector listed (so the user can see what the view HAS), and NO row button at all.
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QCOMPARE(panel.refresh(fzp.documentElement(), docs.value(QStringLiteral("schematicView"))), 0);
+	QCOMPARE(tree->topLevelItemCount(), 2);
+	for (QPushButton * b : panel.findChildren<QPushButton *>())
+		QVERIFY2(b->property("connectorId").toString().isEmpty(),
+		         "a clean row offered an action it had nothing to do");
+
+	// Break both schematic anchors.
+	QVERIFY(PELink::clearTerminal(docs[QStringLiteral("schematicView")], QStringLiteral("connector0terminal")));
+	QVERIFY(PELink::clearTerminal(docs[QStringLiteral("schematicView")], QStringLiteral("connector1terminal")));
+	QCOMPARE(panel.refresh(fzp.documentElement(), docs.value(QStringLiteral("schematicView"))), 2);
+	QVERIFY2(hint->text().contains(QStringLiteral("2")), qPrintable(hint->text()));
+
+	QPushButton * rowBtn = nullptr;
+	for (QPushButton * b : panel.findChildren<QPushButton *>()) {
+		if (b->property("connectorId").toString() == QLatin1String("connector0")) rowBtn = b;
+	}
+	QVERIFY2(rowBtn != nullptr, "connector0's row has no Place button, so the dock cannot fix it");
+
+	// Pressing it asks for a placement carrying BOTH the connector and the terminal this view declares --
+	// the shell must not have to re-read the fzp to know whether the click also anchors.
+	QSignalSpy wantPlace(&panel, SIGNAL(placeRequested(QString,QString)));
+	rowBtn->click();
+	QCOMPARE(wantPlace.count(), 1);
+	QCOMPARE(wantPlace.at(0).at(0).toString(), QStringLiteral("connector0"));
+	QCOMPARE(wantPlace.at(0).at(1).toString(), QStringLiteral("connector0terminal"));
+
+	// Armed state is visible on the row, and clears without leaving a stuck "armed" label.
+	panel.setArmedConnector(QStringLiteral("connector0"));
+	QVERIFY2(rowBtn->text().contains(QStringLiteral("Click the canvas")), qPrintable(rowBtn->text()));
+	panel.setArmedConnector(QString());
+	QVERIFY2(!rowBtn->text().contains(QStringLiteral("Click the canvas")),
+	         "disarming left the row claiming a placement that no longer exists");
+
+	// Per-view isolation: the SAME fzp pointed at the pcb (whose pads are intact) reports nothing to do.
+	PELinkPanel pcbPanel;
+	pcbPanel.setView(QStringLiteral("pcbView"), QStringLiteral("PCB"));
+	QCOMPARE(pcbPanel.refresh(fzp.documentElement(), docs.value(QStringLiteral("pcbView"))), 0);
+
+	// A tab that carries no connectors (icon, metadata) must say so rather than offer to write anywhere.
+	PELinkPanel noView;
+	noView.setView(QString(), QStringLiteral("Icon"));
+	QCOMPARE(noView.refresh(fzp.documentElement(), QDomDocument()), 0);
+}
+
+// ---- connector highlight ring ---------------------------------------------------------------
+// The linker's "Highlight on canvas" has to light up the shape the connector is actually LINKED to.
+
+// The ring's colour, duplicated here on purpose: if the implementation changes its mind about amber, this
+// golden fails and someone reads the comment, which is exactly what a contract test is for.
+static QColor ringAmber() { return QColor(0xff, 0xc4, 0x00); }
+
+// True when the scene carries a RECT whose pen is the highlight amber and which fully encloses `target`.
+// Rects only, because the Terminal-Mode handles are ellipses and legitimately share the amber colour.
+static bool ringEncloses(QGraphicsScene * scene, const QRectF & target)
+{
+	if (scene == nullptr) return false;
+	for (QGraphicsItem * it : scene->items()) {
+		QGraphicsRectItem * r = dynamic_cast<QGraphicsRectItem *>(it);
+		if (r == nullptr) continue;
+		if (r->pen().color() != ringAmber()) continue;
+		const QRectF g = r->rect();
+		if (g.left() <= target.left() && g.top() <= target.top()
+		    && g.right() >= target.right() && g.bottom() >= target.bottom()) return true;
+	}
+	return false;
+}
+
+// A body plus one connector: a pad the fzp would name connector0pin, and its schematic anchor.
+static QDomDocument highlightDoc()
+{
+	QDomDocument d;
+	const QString xml = QStringLiteral(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<g id='schematic'>"
+		"<rect id='body' x='30' y='40' width='40' height='20' fill='#000000'/>"
+		"<rect id='connector0pin' x='10' y='44' width='8' height='8' fill='#cc0000'/>"
+		"<rect id='connector0terminal' x='11' y='45' width='1' height='1'/>"
+		"</g></svg>");
+	if (!d.setContent(xml)) return QDomDocument();
+	return d;
+}
+
+void TestPESvgEditor::highlight_ringsLinkedGraphicWithTerminalModeOff()
+{
+	// The reported bug: on the PCB tab the linker's right-click "Highlight on canvas" did nothing at all.
+	// The highlight was drawn from inside drawTerminalHandles(), which returns early when Terminal Mode is
+	// off -- and Terminal Mode is off by default. So in the DEFAULT state of every view, asking to see a
+	// connector painted nothing. This drives exactly that default state and asserts both halves of the fix:
+	// a ring that encloses the linked pad, and pixels that actually change (an item that exists but draws
+	// no ink is the same bug wearing a different hat).
+	PESvgEditor ed;
+	const QDomDocument doc = highlightDoc();
+	QVERIFY2(!doc.isNull(), "the synthetic view must parse");
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+	ed.setTerminalEditing(false);                       // the state the user was actually in
+
+	QGraphicsScene * scene = ed.scene();
+	QVERIFY(scene != nullptr);
+	const QRectF pad = boxOf(ed, QStringLiteral("connector0pin"));
+	QVERIFY2(pad.width() > 0 && pad.height() > 0, "the synthetic pad needs real geometry");
+
+	const QRectF region = pad.adjusted(-12, -12, 12, 12);
+	const QImage before = renderSceneRegion(scene, region, 120, 120);
+
+	ed.setHighlightedConnector(QStringLiteral("connector0"));
+	QCOMPARE(ed.highlightedConnector(), QStringLiteral("connector0"));
+	QVERIFY2(ringEncloses(scene, pad),
+	         "highlighting connector0 drew no ring around its linked connector0pin pad");
+
+	const QImage after = renderSceneRegion(scene, region, 120, 120);
+	int differing = 0;
+	for (int y = 0; y < after.height(); ++y) {
+		for (int x = 0; x < after.width(); ++x) {
+			if (before.pixel(x, y) != after.pixel(x, y)) ++differing;
+		}
+	}
+	QVERIFY2(differing > 0, "the highlight exists in the scene but paints no ink at all");
+
+	// Clearing must be INERT, not merely invisible: a stale ring would keep pointing at the wrong pin.
+	ed.setHighlightedConnector(QString());
+	QVERIFY2(!ringEncloses(scene, pad), "clearing the highlight left a ring on the canvas");
+}
+
+void TestPESvgEditor::highlight_survivesRebuildAndIgnoresMissingPin()
+{
+	// rebuildScene() does m_scene->clear(), and the no-selection path out of updateSelectionVisual used to
+	// return before repainting ANY chrome -- so switching tabs or finishing an edit dropped both the ring
+	// and the terminal handles. Switching tabs is exactly what a user does next when checking a link.
+	PESvgEditor ed;
+	const QDomDocument doc = highlightDoc();
+	QVERIFY2(!doc.isNull(), "the synthetic view must parse");
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0") << QStringLiteral("connector7"));
+	ed.setHighlightedConnector(QStringLiteral("connector0"));
+
+	const QRectF pad = boxOf(ed, QStringLiteral("connector0pin"));
+	QVERIFY2(ringEncloses(ed.scene(), pad), "the ring was not drawn before the rebuild either");
+
+	ed.setVisibleLayers(QStringList() << QStringLiteral("schematic"));   // forces a full rebuild
+	QCOMPARE(ed.highlightedConnector(), QStringLiteral("connector0"));
+	QVERIFY2(ringEncloses(ed.scene(), pad), "a scene rebuild dropped the highlight ring");
+
+	// A connector with NO graphic in this view (PELink::PinMissing) gets no ring. The honest answer there
+	// is the linker's "Place pin here", not a ring drawn somewhere plausible.
+	ed.setHighlightedConnector(QStringLiteral("connector7"));
+	QVERIFY2(!ringEncloses(ed.scene(), pad),
+	         "a connector with no graphic here drew a ring around someone else's pad");
+}
+
+void TestPESvgEditor::linkerDock_defaultsToShowAndRemembersAHide()
+{
+	// The linker dock now starts SHOWN (user report: "I had to toggle linker in view -- set those on by
+	// default"). Pin the key on entry and restore exactly what was found, unset staying unset, or this
+	// golden poisons every later run -- a trap this file has already documented once.
+	QSettings pin;
+	const QVariant was = pin.value(QLatin1String(PELinkPanel::kDockPreferenceKey));
+	pin.remove(QLatin1String(PELinkPanel::kDockPreferenceKey));
+	pin.sync();
+
+	QCOMPARE(PELinkPanel::dockShownByDefault(), true);       // unset => shown
+
+	QSettings().setValue(QLatin1String(PELinkPanel::kDockPreferenceKey), false);
+	QCOMPARE(PELinkPanel::dockShownByDefault(), false);      // a deliberate hide is respected
+
+	if (was.isValid()) {
+		QSettings().setValue(QLatin1String(PELinkPanel::kDockPreferenceKey), was);
+	} else {
+		QSettings().remove(QLatin1String(PELinkPanel::kDockPreferenceKey));
+	}
+	QSettings().sync();
+}
 

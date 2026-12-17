@@ -50,6 +50,16 @@ bool localPath(const PEGeometryElement & el, QPainterPath & out);
 // Returns a bounding rect in the element's own local coords (empty if no x/size).
 QRectF textBounds(const PETextElement & el);
 
+// The em a <text> is authored at, in the ELEMENT'S OWN user units (SVG semantics: one user unit is one
+// pixel in that local coordinate system). The live raw attribute wins (so an edit repaints), falling back
+// to the cascade-resolved value (so a size declared on an enclosing <g> applies), then to 12.
+qreal textUserFontSize(const PETextElement & el);
+
+// The font family: the first entry of the CSS font-family list, unquoted. Part svgs author
+// font-family="'Droid Sans'" -- the quotes are CSS syntax, not part of the name, and feeding them to
+// QFont::setFamily() defeats the match. Raw attribute wins, then the cascade.
+QString textFontFamily(const PETextElement & el);
+
 // The SVG 1.1 elliptical-arc -> cubic subdivision (shared by the path 'A'/'a'
 // command). Exposed for the golden that pins an arc decodes to a disc, not pac-man.
 void arcToCubics(QPainterPath * path, QPointF start, QPointF end,

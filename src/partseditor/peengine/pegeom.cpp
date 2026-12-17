@@ -371,6 +371,32 @@ bool localPath(const PEGeometryElement & el, QPainterPath & out) {
     return false;   // unknown / unmodelled
 }
 
+// SVG `font-size` is expressed in the element's own user units, and one user unit is one pixel in that
+// local coordinate system. QFont only accepts an INTEGER pixel size, while Fritzing part svgs are authored
+// per view in millimetres/inches (a schematic label is font-size='0.881944'), so handing that number to
+// QFont::setPointSizeF() (or setPixelSize()) asks the font engine for a ~1 px face: the rasteriser then
+// fails outright -- "render glyph failed err=62" -- and every part label silently disappears.
+// Measure at a fixed overscale and divide back: exact, DPI-independent and fractional-safe. The paint
+// (PELeafItem::paintText) resolves the same em against the view's level of detail, so the metrics box and
+// the painted glyphs agree -- guardrails R5, docs/design/pe-performance-guardrails.md.
+static const qreal kTextMetricOverscale = 128.0;
+
+qreal textUserFontSize(const PETextElement & el) {
+    bool ok = false;
+    const qreal raw = el.rawAttribute(QStringLiteral("font-size")).toDouble(&ok);
+    if (ok && raw > 0.0) return raw;                     // authored value, or a live edit in the editor
+    const qreal casc = el.state().fontSize;              // inherited from an enclosing group
+    return (casc > 0.0) ? casc : 12.0;
+}
+
+QString textFontFamily(const PETextElement & el) {
+    QString fam = el.rawAttribute(QStringLiteral("font-family"));
+    if (fam.trimmed().isEmpty()) fam = el.state().fontFamily;
+    fam = fam.split(QLatin1Char(',')).value(0).trimmed();   // a CSS list: first entry wins
+    fam.remove(QLatin1Char('\'')).remove(QLatin1Char('"'));
+    return fam;
+}
+
 QRectF textBounds(const PETextElement & el) {
     const QString content = el.rawAttribute(QStringLiteral("#text#"));
     if (content.isEmpty()) return QRectF();
@@ -378,20 +404,23 @@ QRectF textBounds(const PETextElement & el) {
     const double x = el.rawAttribute(QStringLiteral("x")).toDouble(&ok);
     if (!ok) return QRectF();
     const double y = el.rawAttribute(QStringLiteral("y")).toDouble();
-    double size = el.rawAttribute(QStringLiteral("font-size")).toDouble(&ok);
-    if (!ok) size = 12.0;
-    const QString family = el.rawAttribute(QStringLiteral("font-family"));
+
     QFont f;
+    const QString family = textFontFamily(el);
     if (!family.isEmpty()) f.setFamily(family);
-    f.setPointSizeF(size);
+    f.setPixelSize(qMax(1, qRound(textUserFontSize(el) * kTextMetricOverscale)));
     const QFontMetricsF fm(f);
-    const double w = fm.horizontalAdvance(content);
-    const double h = fm.height();
-    const QString anchor = el.rawAttribute(QStringLiteral("text-anchor"));
+    const double w = fm.horizontalAdvance(content) / kTextMetricOverscale;
+    const double h = fm.height() / kTextMetricOverscale;
+    const double ascent = fm.ascent() / kTextMetricOverscale;
+    // Anchor: the live attribute wins, then the cascade-resolved text-anchor.
+    PETextAnchor anchor = el.state().textAnchor;
+    const QString rawAnchor = el.rawAttribute(QStringLiteral("text-anchor"));
+    if (!rawAnchor.isEmpty()) anchor = parseTextAnchor(rawAnchor);
     double left = x;
-    if (anchor == QLatin1String("middle"))      left = x - w / 2.0;
-    else if (anchor == QLatin1String("end"))    left = x - w;
-    return QRectF(left, y - fm.ascent(), w, h);   // y is the baseline
+    if (anchor == PETextAnchor::Middle)   left = x - w / 2.0;
+    else if (anchor == PETextAnchor::End) left = x - w;
+    return QRectF(left, y - ascent, w, h);   // y is the baseline; box spans [baseline-ascent, +height]
 }
 
 // Member wrappers so callers do geom.localPath() / text.localBounds().

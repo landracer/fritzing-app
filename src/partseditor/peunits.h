@@ -25,6 +25,8 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QStringList>
 #include <QPointF>
 #include <QRectF>
+#include <QSizeF>
+#include <QDomElement>
 
 // P7 (docs/design/vector-editor.md section F): the pure unit-conversion core, extracted from
 // PEUtils so it is golden-testable in the core+xml suite (PEUtils drags QWidget/Connector/
@@ -91,6 +93,14 @@ QRectF convertBox(const QRectF & pxBox, const QString & unit, double dpi = SvgDp
 // formatBox returns an empty string when the box is not valid (nothing to report).
 QString formatBox(const QRectF & pxBox, const QString & unit, double dpi = SvgDpi);
 QString formatPoint(const QPointF & pxPoint, const QString & unit, double dpi = SvgDpi);
+
+// The part svg's CANONICAL on-canvas size in user units -- the size the app renders the part at. The app
+// sizes every item from the svg's own `width`/`height` attributes converted to inches (TextUtils::
+// convertToInches) and scaled by SVGDPI (= 90 user units per inch). The viewBox is NOT this: a pcb svg's
+// viewBox often crops to the copper bbox only (the RJ45's viewBox omits its nonconn markers, which is why
+// they clipped). A unitless width/height is treated as px (90/inch), matching convertToInches' default.
+// Returns (0,0) only when neither width nor height is parseable.
+QSizeF partSizeInUserUnits(const QDomElement & svgRoot, double dpi = SvgDpi);
 
 }   // namespace PEUnits
 

@@ -48,19 +48,19 @@ HEADERS += \
     src/partseditor/pemetadataview.h \
     src/partseditor/pepath.h \
     src/partseditor/peunits.h \
-    src/partseditor/petransform.h \
     src/partseditor/peviewlayermap.h \
     src/partseditor/pealign.h \
     src/partseditor/pesvgeditor.h \
     src/partseditor/pesvgpartloader.h \
-    src/partseditor/peprimitivegeom.h \
-    src/partseditor/peitemplan.h \
-    src/partseditor/peselfpaintitem.h \
     src/partseditor/pehistoryentrydialog.h \
     src/partseditor/pecommands.h \
     src/partseditor/peviewwriter.h \
     src/partseditor/pefzputil.h \
     src/partseditor/peterminal.h \
+    src/partseditor/pelinkstatus.h \
+    src/partseditor/pelinkwidget.h \
+    src/partseditor/pelinkpanel.h \
+    src/partseditor/pelinkchip.h \
     src/partseditor/peconnectorsview.h \
     src/partseditor/peutils.h \
     src/partseditor/kicadmoduledialog.h \
@@ -112,15 +112,15 @@ SOURCES += \
     src/partseditor/pealign.cpp \
     src/partseditor/pesvgeditor.cpp \
     src/partseditor/pesvgpartloader.cpp \
-    src/partseditor/peprimitivegeom.cpp \
-    src/partseditor/peitemplan.cpp \
-    src/partseditor/petransform.cpp \
-    src/partseditor/peselfpaintitem.cpp \
     src/partseditor/pehistoryentrydialog.cpp \
     src/partseditor/pecommands.cpp \
     src/partseditor/peviewwriter.cpp \
     src/partseditor/pefzputil.cpp \
     src/partseditor/peterminal.cpp \
+    src/partseditor/pelinkstatus.cpp \
+    src/partseditor/pelinkwidget.cpp \
+    src/partseditor/pelinkpanel.cpp \
+    src/partseditor/pelinkchip.cpp \
     src/partseditor/peconnectorsview.cpp \
     src/partseditor/peutils.cpp \
     src/partseditor/kicadmoduledialog.cpp \

@@ -55,11 +55,13 @@ public:
 	// ---- selection (handle is the identity; id mirrors it) ------------------------
 	QString hitSelect(const QPointF & scenePt);   // hit-test + select; returns id or ""
 	QString selectedId() const { return m_scene.hasSelection() ? m_scene.selected()->id() : QString(); }
+	// The live selected leaf handle (null when nothing selected). Used by the editor to read/convert geometry.
+	PEGraphicsElement * selected() const { return m_scene.selected(); }
 	bool hasSelection() const { return m_scene.hasSelection(); }
 	void clearSelection() { m_scene.clearSelection(); }
 
 	// ---- edit commits (each no-op-safe: an unchanged value pushes nothing) --------
-	bool moveSelectedBy(QPointF delta);
+	bool moveSelectedBy(QPointF localDelta);
 	bool resizeSelectedTo(const QRectF & box);
 	bool moveSelectedTo(const QRectF & box);            // position (+size if resizable)
 	bool editSelectedAnchor(int index, QPointF anchor);
@@ -72,12 +74,25 @@ public:
 
 	// ---- selection readout --------------------------------------------------------
 	QRectF selectedLocalBounds() const;
+	// The selected leaf's LOCAL box (in its own user units) -- for the numeric X/Y/W/H fields and grips.
+	// (Named "local" but maps the local geometry into the scene via composedTransform, matching how the
+	// legacy PEPrimGeom::localBounds returned the flattened/absolute box. Scene coordinates.)
+	QRectF selectedSceneBounds() const;
+	// The selected leaf's GEOMETRY box (localPath mapped by composedTransform) -- matches the legacy raw-attr box.
+	QRectF selectedGeomBox() const;
+	// The selected <path>'s decoded anchors in SCENE coords (each local anchor mapped by composedTransform).
+	QVector<QPointF> selectedSceneAnchors() const;
+	// The composed (local->scene) transform of the currently selected leaf. The widget uses this to convert a
+	// scene-space drag delta / resize box into the node's LOCAL space before calling the local edit commits.
+	QTransform selectedComposed() const;
 	QVector<QPointF> selectedAnchors() const;
 	bool selectedResizable() const;
 	QString selectedKind() const;
 	QString selectedText() const;
 	double  selectedFontSize() const;
 	QString selectedFontFamily() const;
+	bool setSelectedFillColorString(const QString & raw);   // write the raw fill string verbatim
+	QString selectedFillRaw() const;                     // the raw fill attribute (not a QColor round-trip)
 	QColor  selectedFillColor() const;
 	double  selectedStrokeWidth() const;
 
@@ -89,11 +104,31 @@ public:
 	bool dirty() const { return m_undo.dirty(); }
 
 	const QDomDocument & document() const { return m_doc; }
+	// Authoring (create/delete/insert/terminal) mutates the DOM tree structure. The typed tree is reloaded
+	// from the edited DOM afterwards, so a structural change must NOT try to keep typed handles valid. The
+	// mutable DOM is the single source of truth the editor writes into before re-load().
+	QDomDocument & documentMut() { return m_doc; }
 	const PEElement * root() const { return m_scene.root(); }
+	// ---- authoring (DOM structural; the widget builds the element and calls these) ----
+	// Append `el` (already fully authored) to `parent` (the layer group); record the slot; reload; return id.
+	QString domAppendChild(QDomElement parent, const QDomElement & el);
+	// Remove the element whose id == `id` by id; record its old slot + parent; reload; clear/keep selection.
+	bool domRemoveById(const QString & id);
+	// Duplicate: deep-clone the element id == `id` (de-collided), append to its parent at slot+0; reload; new id.
+	QString domCloneAppend(const QString & id, const QString & idPrefix, const QPointF & offset = QPointF());
 
-private:
+	// Re-load the typed tree from the current m_doc (after an authoring DOM edit) and re-bind sources, so
+	// the tree reflects the new structure. The selection is re-resolved by id; existing-node edits before
+	// this reload are already on the DOM, so re-loading preserves them (the typed tree mirrors the DOM).
+	void reload();
+	void setDirty(bool d) { m_undo.setDirty(d); }
+	// Select the typed leaf whose id == id (so authoring can re-target the selection after a reload).
+	void selectById(const QString & id);
+	// Find the typed leaf in the current tree whose id == id (null if none). Public so the editor
+	// can seed a terminal handle from a pad it references by id.
 	PEGraphicsElement * findByRawId(const QString & id) const;
 
+private:
 	QDomDocument m_doc;
 	PEScene m_scene;
 	PEUndo m_undo;

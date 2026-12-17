@@ -40,6 +40,8 @@ class QWidget;
 #include "pesvgeditor.h"
 
 class PEMetadataView;
+class PELinkWidget;
+class PELinkPanel;
 class PaletteItem;
 
 // The Parts Editor, rebuilt around the sole-renderer (docs/design/pe-integration-plan.md). The central view
@@ -60,6 +62,18 @@ public:
 	// corresponding view QDomDocument (resolving the <layers image> svg), feeding each into its own PESvgEditor
 	// tab, then shows the current view. Returns false if nothing could be loaded.
 	bool setInitialItem(PaletteItem *);
+
+	// Diagnostic load path: open the editor on an arbitrary .fzp on disk, with no palette item and no
+	// reference-model lookup. Exists so one specific shipped part can be reproduced from the command line
+	// (see the tab-switch bench below) instead of being hunted for in the palette UI.
+	bool openPartPath(const QString & fzpPath);
+
+	// Tab-switch bench. Drives the REAL tab widget through the REAL event loop for @p rounds, appending one
+	// timing line per switch to @p outFile, then quits the application. Env-gated (FApplication::startup)
+	// because a "switching view tabs takes seconds" report is a real-GUI symptom: the offscreen harness
+	// paints the same scene in single-digit milliseconds and cannot see it. Numbers, not guesses, decide
+	// which tab and which cost (event/relayout vs. pure repaint) is the slow one.
+	void startTabBench(const QString & outFile, int rounds = 3);
 
 	// Clean metadata DOM mutations (operate on m_fzpDocument, re-feed PEMetadataView).
 	void changeTags(const QStringList &, bool updateDisplay);
@@ -91,6 +105,45 @@ public Q_SLOTS:
 	void removedConnector(const QDomElement &);
 	void connectorCountChanged(int);
 	void connectorsTypeChanged(Connector::ConnectorType);
+
+	// Links tab: re-read PELink state (what the fzp declares vs what each view svg really contains) into
+	// the dashboard. Called after any load, any connector-count change, and any editor linkStateChanged.
+	// Returns the number of cells needing action, so a caller can tell the user about it.
+	int refreshLinkDashboard();
+	// Links tab: realize every declared-but-unrealized link (draw connectorNpin in its declared layer
+	// group, drop the terminal locator, stamp terminalId on the <p>) and rebuild the affected views.
+	void realizeMissingLinks();
+
+	// ---- the per-view linker (dock panel + per-tab chip) -----------------------
+	// The dock is the interactive half: it acts on whichever view tab is current, so linking happens
+	// while you are looking at the view that needs it, not on a separate page. The Links tab stays as the
+	// whole-part verification table. Both read the same PELink model, so they cannot disagree.
+	// The editor whose view the dock is currently acting on (null on Metadata/Connectors/Links/Icon).
+	PESvgEditor * currentLinkEditor();
+	// Point the dock at a view (tab switch) and re-read its rows.
+	void retargetLinkPanel();
+
+private slots:
+	// Panel -> editor: arm a one-click placement of this connector in the current view.
+	void placeLink(const QString & connectorId, const QString & terminalId);
+	// Panel: realize everything missing in the CURRENT view only (not the whole part).
+	void placeAllInCurrentView();
+	void clearAnchorInCurrentView(const QString & connectorId);
+	void setTerminalModeForCurrentView(bool on);
+	// Panel row -> canvas highlight.
+	void highlightConnector(const QString & connectorId);
+	// Canvas handle -> panel row (the other direction of the same two-way sync).
+	void canvasPickedConnector(const QString & connectorId);
+	// A place-mode click landed in an editor: the svg is written, so stamp terminalId onto the fzp <p>.
+	// The editor owns the view svg and the shell owns m_fzpDocument; neither reaches into the other.
+	void stampPlacedTerminal(const QString & connectorId, const QString & terminalId);
+	// The per-tab chip was clicked: bring up the linker for that view.
+	void showLinkDock();
+	// The dock's own close button unticks View ▸ Connector Linker instead of leaving it ticked with no
+	// panel visible -- a menu item that lies about the state of the window is worse than no menu item.
+	void linkDockVisibility(bool visible);
+	// An editor left place mode (Escape / a view switch), so no panel row may still read "armed".
+	void clearArmedLinkRow();
 
 protected:
 	// Sole-renderer central area: a QTabWidget hosting the single PESvgEditor graphic page.
@@ -135,6 +188,9 @@ protected:
 	// The connector ids whose terminals this view anchors (from each connector's <p layer=.../>), used to
 	// seed a view editor's terminal handles (roadmap C).
 	QStringList connectorIdsForView(ViewLayer::ViewID viewID);
+	// The live view documents keyed by fzp view xml name, for the link model. Each editor's own document
+	// wins (it is what the canvas renders and what save writes); the master doc is the fallback.
+	QMap<QString, QDomDocument> linkViewDocs();
 	void setCurrentViewId(ViewLayer::ViewID viewID);
 
 	QString makeSvgFileName(const QString & moduleID);
@@ -192,6 +248,17 @@ protected:
 	// run through this so the two load paths cannot drift. Caller sets m_fzpDocument / m_originalFzpPath /
 	// m_originalModuleID / m_canSave first.
 	bool adoptLoadedPart(ModelPart * originalModelPart);
+	// Re-render every surface (four view tabs + Metadata + Connectors) from m_fzpDocument and frame the
+	// breadboard. Shared tail of the three load paths so they cannot drift.
+	void reloadAllTabs();
+	// One step of the tab-switch bench: switch to the next tab, pump the event loop (so the switch's show /
+	// layout / paint work all lands inside the timed window), take a synchronous repaint sample to separate
+	// "paint is slow" from "something else on the switch is slow", log it, and schedule the next step.
+	void benchStep();
+	QString m_benchLog;
+	int m_benchRound = 0, m_benchRounds = 0, m_benchIndex = -1;
+	qint64 m_benchLastTick = 0;   // heartbeat bookkeeping (see startTabBench)
+
 	void zoomCurrentView(qreal factor);
 	void updateZoomLabel();
 	// Re-read the active editor's canUndo()/canRedo() and grey the Edit-menu items accordingly. The PE
@@ -238,6 +305,7 @@ protected:
 	QPushButton * m_textColorBtn = nullptr;
 	QLabel * m_zoomLabel = nullptr;
 	QAction * m_terminalModeAct = nullptr;   // View ▸ Show Terminal Handles (roadmap C)
+	QAction * m_linkerAct = nullptr;         // View ▸ Connector Linker (the per-view linker dock)
 	// Connect a freshly created editor's selection/cursor readout to the shared status-bar readout, and
 	// seed it with the current unit.
 	void wireEditorUnits(PESvgEditor * editor);
@@ -258,6 +326,15 @@ protected:
 
 	PEMetadataView * m_metadataView = nullptr;
 	PEConnectorsView * m_connectorsView = nullptr;
+	// The connector LINK dashboard (Links tab): per-connector x per-view declared-vs-realized state, and
+	// the one action that realizes what a from-scratch part declares but never drew.
+	PELinkWidget * m_linkWidget = nullptr;
+	// The per-view linker: a dock panel that acts on whichever view tab is current (so breadboard,
+	// schematic and PCB each get linking on their own page without three copies of the state), opened by
+	// the per-tab chip or View ▸ Connector Linker. Kept as a dock rather than a tab because linking happens
+	// WHILE looking at the view: a tab would hide the very canvas you are placing pins into.
+	PELinkPanel * m_linkPanel = nullptr;
+	class QDockWidget * m_linkDock = nullptr;
 
 	// One sole-renderer surface per view (Breadboard / Schematic / PCB / Icon), each a tab, each editing
 	// its own view QDomDocument. Keyed by ViewID; tab order follows m_viewOrder.

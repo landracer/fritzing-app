@@ -35,6 +35,9 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "pealign.h"
 #include "peviewwriter.h"
 #include "pefzputil.h"
+#include "pelinkstatus.h"
+#include "pelinkwidget.h"
+#include "pelinkpanel.h"
 
 #include "../debugdialog.h"
 #include "../referencemodel/referencemodel.h"
@@ -64,6 +67,10 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QColorDialog>
 #include <QHBoxLayout>
 #include <QCloseEvent>
+#include <QDockWidget>
+#include <QTimer>
+#include <QElapsedTimer>
+#include <QDateTime>
 #include <QToolButton>
 
 #include <algorithm>
@@ -326,8 +333,24 @@ void PEMainWindow::initPeMenu()
 	connect(termAct, &QAction::toggled, this, [this](bool on) {
 		for (ViewLayer::ViewID vid : m_viewOrder)
 			if (PESvgEditor * e = editorFor(vid)) e->setTerminalEditing(on);
+		// Re-seed the linker's checkbox from the editors (it is a per-view box; this is the whole-part
+		// switch), so the two controls cannot end up disagreeing about what is on screen.
+		retargetLinkPanel();
 	});
 	m_terminalModeAct = termAct;
+
+	// The per-view linker dock. Reachable from the menu as well as the canvas chip, because a dock the
+	// user can only open by clicking a strip that only appears when something is broken cannot be opened
+	// to LOOK before anything is wrong.
+	QAction * linkerAct = viewMenu->addAction(tr("Connector Linker"));
+	linkerAct->setCheckable(true);
+	linkerAct->setStatusTip(tr("Show the connector linking panel for the view you are on"));
+	connect(linkerAct, &QAction::toggled, this, [this](bool on) {
+		if (m_linkDock == nullptr) return;
+		m_linkDock->setVisible(on);
+		if (on) retargetLinkPanel();
+	});
+	m_linkerAct = linkerAct;
 
 	viewMenu->addSeparator();
 	m_zoomLabel = new QLabel(tr("zoom: --"), this);
@@ -802,6 +825,57 @@ void PEMainWindow::initSketchWidgets(bool) {
 	connect(m_connectorsView, SIGNAL(connectorsTypeChanged(Connector::ConnectorType)), this, SLOT(connectorsTypeChanged(Connector::ConnectorType)), Qt::DirectConnection);
 	connect(m_connectorsView, SIGNAL(removedConnectors(QList<ConnectorMetadata *> &)), this, SLOT(removedConnectors(QList<ConnectorMetadata *> &)), Qt::DirectConnection);
 	connect(m_connectorsView, SIGNAL(connectorCountChanged(int)), this, SLOT(connectorCountChanged(int)), Qt::DirectConnection);
+
+	// The Links tab: the whole-part VERIFICATION table -- read the part, see every declared-vs-drawn
+	// mismatch at once, fix them in bulk. Every view's editor reports linkStateChanged when its
+	// terminal/pin authoring changes, which re-reads the whole table (cheap: a scan of a few small DOMs,
+	// and it must be whole because a link spans views).
+	m_linkWidget = new PELinkWidget(this);
+	addTab(m_linkWidget, tr("Links"));
+	connect(m_linkWidget, SIGNAL(realizeRequested()), this, SLOT(realizeMissingLinks()));
+	// Selecting a row highlights that connector on the canvas. This sat unwired for a session on the
+	// grounds that PESvgEditor had no "show me connector 5" entry point -- setHighlightedConnector is
+	// exactly that, so the gap is closed here rather than left documented.
+	connect(m_linkWidget, SIGNAL(connectorSelected(QString)), this, SLOT(highlightConnector(QString)));
+
+	// The per-view linker: a dock, not a tab. Linking is done WHILE looking at the view whose pins you are
+	// placing, so putting it in a tab would hide the very canvas you are clicking on. One panel serves all
+	// three connector views by retargeting to whichever tab is current (retargetLinkPanel).
+	m_linkPanel = new PELinkPanel(this);
+	m_linkDock = new QDockWidget(tr("Connector Linker"), this);
+	m_linkDock->setObjectName(QStringLiteral("PELinkDock"));
+	m_linkDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+	m_linkDock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetFloatable
+	                        | QDockWidget::DockWidgetMovable);
+	m_linkDock->setWidget(m_linkPanel);
+	addDockWidget(Qt::RightDockWidgetArea, m_linkDock);
+
+	connect(m_linkPanel, SIGNAL(placeRequested(QString,QString)), this, SLOT(placeLink(QString,QString)));
+	connect(m_linkPanel, SIGNAL(placeAllRequested()), this, SLOT(placeAllInCurrentView()));
+	connect(m_linkPanel, SIGNAL(clearAnchorRequested(QString)), this, SLOT(clearAnchorInCurrentView(QString)));
+	connect(m_linkPanel, SIGNAL(terminalModeToggled(bool)), this, SLOT(setTerminalModeForCurrentView(bool)));
+	connect(m_linkPanel, SIGNAL(connectorHighlighted(QString)), this, SLOT(highlightConnector(QString)));
+	connect(m_linkDock, SIGNAL(visibilityChanged(bool)), this, SLOT(linkDockVisibility(bool)));
+
+	for (ViewLayer::ViewID vid : m_viewOrder) {
+		PESvgEditor * e = editorFor(vid);
+		if (e == nullptr) continue;
+		connect(e, SIGNAL(linkStateChanged()), this, SLOT(refreshLinkDashboard()));
+		// Two-way sync, both directions now live: grabbing a handle on the canvas selects the panel row,
+		// and clicking the panel row rings the handle.
+		connect(e, SIGNAL(connectorActivated(QString)), this, SLOT(canvasPickedConnector(QString)));
+		// The editor wrote the svg; the fzp stamp is the shell's job (it owns m_fzpDocument).
+		connect(e, SIGNAL(connectorPlaced(QString,QString)), this, SLOT(stampPlacedTerminal(QString,QString)));
+		connect(e, SIGNAL(placeModeCancelled()), this, SLOT(clearArmedLinkRow()));
+		connect(e, SIGNAL(linkChipClicked()), this, SLOT(showLinkDock()));
+	}
+	// Shown by default -- see PELinkPanel::dockShownByDefault. The linker acts on the view that is already
+	// on screen, so starting it hidden made the first thing a user do be hunt for it in the View menu.
+	m_linkDock->setVisible(PELinkPanel::dockShownByDefault());
+	if (m_linkerAct) {
+		const QSignalBlocker block(m_linkerAct);   // seeding the tick is not a user toggle
+		m_linkerAct->setChecked(m_linkDock->isVisible());
+	}
 }
 
 void PEMainWindow::setInitialView() {
@@ -1131,6 +1205,202 @@ QStringList PEMainWindow::connectorIdsForView(ViewLayer::ViewID viewID)
 	return ids;
 }
 
+QMap<QString, QDomDocument> PEMainWindow::linkViewDocs()
+{
+	// Only the three views that can carry a connector (PELink::linkableViews); the icon view never does.
+	QMap<QString, QDomDocument> docs;
+	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
+		const QString name = ViewLayer::viewIDXmlName(viewID);
+		if (name != "breadboardView" && name != "schematicView" && name != "pcbView") continue;
+		PESvgEditor * editor = editorFor(viewID);
+		docs.insert(name, editor ? editor->document() : viewDocument(viewID));
+	}
+	return docs;
+}
+
+int PEMainWindow::refreshLinkDashboard()
+{
+	const QMap<QString, QDomDocument> docs = linkViewDocs();
+	const int problems = m_linkWidget
+							 ? m_linkWidget->refresh(m_fzpDocument.documentElement(), docs)
+							 : 0;
+
+	// Per-tab chips. Each view gets its OWN count: a chip on the PCB tab reporting the schematic's
+	// problems would send the user hunting for a pin that is not on that page, which is worse than no chip.
+	const QList<PELink::Row> rows = PELink::build(m_fzpDocument.documentElement(), docs);
+	for (ViewLayer::ViewID vid : m_viewOrder) {
+		PESvgEditor * e = editorFor(vid);
+		if (e == nullptr) continue;
+		e->setLinkProblemCount(PELink::problemsIn(rows, ViewLayer::viewIDXmlName(vid)));
+	}
+
+	// One line per refresh: this is the only way to see, from a headless/unattended run, whether the table
+	// the user is looking at actually reflects the fzp-vs-svg comparison (qWarning does not reach a
+	// terminal here -- see AGENTS §5 -- so it goes to the debug log).
+	DebugDialog::debug(QString("PE link dashboard: %1 unrealized link(s) across views %2")
+	                       .arg(problems)
+	                       .arg(docs.keys().join(",")));
+	if (m_linkPanel) retargetLinkPanel();
+	return problems;
+}
+
+void PEMainWindow::realizeMissingLinks()
+{
+	// QDomDocument handles share one node tree, so the copies linkViewDocs() returns ARE the editors'
+	// documents: realizeAll's writes land in what the canvas renders and what save() serialises, and the
+	// fzp write (stamping terminalId) lands in m_fzpDocument, which save() writes too.
+	QMap<QString, QDomDocument> docs = linkViewDocs();
+	const PELink::RealizeReport report = PELink::realizeAll(m_fzpDocument.documentElement(), docs, m_fzpDocument);
+
+	if (m_linkWidget) m_linkWidget->showRealizeReport(report);
+
+	if (report.changed()) {
+		// Re-read every view so the newly drawn pins appear. reloadFromDocument() keeps the dirty flag set
+		// (setDocument() would clear it and the user could close the tab and lose the art just created).
+		Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
+			PESvgEditor * editor = editorFor(viewID);
+			if (editor) editor->reloadFromDocument();
+		}
+	}
+	refreshLinkDashboard();
+	DebugDialog::debug(QString("PE realizeMissingLinks: %1").arg(report.summary()));
+}
+
+//// the per-view linker (dock panel + per-tab chip)
+
+PESvgEditor * PEMainWindow::currentLinkEditor()
+{
+	// The dock acts on whichever tab is showing. On Metadata / Connectors / Links the current widget is not
+	// an editor, so there is no view to place into and the panel must say so rather than keep offering to
+	// write into the view you left.
+	QTabWidget * tw = qobject_cast<QTabWidget *>(m_tabWidget);
+	return tw ? qobject_cast<PESvgEditor *>(tw->currentWidget()) : nullptr;
+}
+
+void PEMainWindow::retargetLinkPanel()
+{
+	if (m_linkPanel == nullptr) return;
+	PESvgEditor * editor = currentLinkEditor();
+	if (editor == nullptr) {
+		m_linkPanel->setView(QString(), tr("This tab"));
+		m_linkPanel->refresh(m_fzpDocument.documentElement(), QDomDocument());
+		return;
+	}
+	const ViewLayer::ViewID vid = static_cast<ViewLayer::ViewID>(editor->viewID());
+	m_linkPanel->setView(ViewLayer::viewIDXmlName(vid), viewName(vid));
+	m_linkPanel->refresh(m_fzpDocument.documentElement(), editor->document());
+	// Seed the mode checkbox from the EDITOR, never from a cached bool: View ▸ Show Terminal Handles flips
+	// every editor at once, and a panel holding its own copy would silently disagree after that.
+	const bool termOn = editor->isTerminalEditing();
+	const QSignalBlocker block(m_linkPanel);
+	m_linkPanel->setTerminalModeChecked(termOn);
+	m_linkPanel->setArmedConnector(editor->placingConnector());
+}
+
+void PEMainWindow::placeLink(const QString & connectorId, const QString & terminalId)
+{
+	PESvgEditor * editor = currentLinkEditor();
+	if (editor == nullptr) return;
+	editor->beginPlaceConnector(connectorId, terminalId);
+	if (m_linkPanel) m_linkPanel->setArmedConnector(connectorId);
+	if (statusBar()) {
+		statusBar()->showMessage(tr("Click in the %1 canvas where %2's pin belongs -- Escape cancels")
+									 .arg(viewName(static_cast<ViewLayer::ViewID>(editor->viewID())), connectorId));
+	}
+}
+
+void PEMainWindow::placeAllInCurrentView()
+{
+	PESvgEditor * editor = currentLinkEditor();
+	if (editor == nullptr || m_linkPanel == nullptr) return;
+	const QString view = m_linkPanel->viewXmlName();
+	if (view.isEmpty()) return;
+
+	// QDomDocument copies are handles on one node tree, so this doc IS the editor's: realizeAll's writes
+	// land in what the canvas renders and what save() serialises. onlyView keeps it to this tab -- the user
+	// asked to fix the view they are looking at, not to have the pcb redrawn under them.
+	QMap<QString, QDomDocument> docs;
+	docs.insert(view, editor->document());
+	const PELink::RealizeReport report
+		= PELink::realizeAll(m_fzpDocument.documentElement(), docs, m_fzpDocument, view);
+
+	// Re-read so the new art appears. This also marks the editor DIRTY: a raw-DOM write never touches the
+	// model's own flag, and a clean flag here would let the tab close and silently lose the pins.
+	editor->reloadFromDocument();
+	refreshLinkDashboard();
+	if (statusBar()) statusBar()->showMessage(report.summary());
+	DebugDialog::debug(QString("PE placeAllInCurrentView(%1): %2").arg(view, report.summary()));
+}
+
+void PEMainWindow::clearAnchorInCurrentView(const QString & connectorId)
+{
+	PESvgEditor * editor = currentLinkEditor();
+	if (editor == nullptr) return;
+	editor->clearTerminalFor(connectorId);     // emits linkStateChanged, which refreshes everything
+}
+
+void PEMainWindow::setTerminalModeForCurrentView(bool on)
+{
+	// This view only -- that is the point of a per-view panel. (View ▸ Show Terminal Handles is the
+	// whole-part switch and re-targets the panel afterwards so the two stay honest about what is on.)
+	if (PESvgEditor * e = currentLinkEditor()) e->setTerminalEditing(on);
+}
+
+void PEMainWindow::highlightConnector(const QString & connectorId)
+{
+	// Ring it in EVERY view, not just the current one. "Show me connector 5" is almost always asked to see
+	// where that pin sits across views -- which is the whole thing the user is trying to verify.
+	for (ViewLayer::ViewID vid : m_viewOrder) {
+		if (PESvgEditor * e = editorFor(vid)) e->setHighlightedConnector(connectorId);
+	}
+	if (m_linkPanel) m_linkPanel->selectConnector(connectorId);
+}
+
+void PEMainWindow::canvasPickedConnector(const QString & connectorId)
+{
+	// Same path as the panel->canvas direction, so the two can never drift apart.
+	highlightConnector(connectorId);
+}
+
+void PEMainWindow::stampPlacedTerminal(const QString & connectorId, const QString & terminalId)
+{
+	// The editor wrote the svg; this writes the matching <p terminalId="..."/> so fzp and svg agree. An
+	// anchor that exists in the svg but is not declared is invisible to the app at load, which is a worse
+	// bug than the one being fixed.
+	if (terminalId.isEmpty()) return;
+	QTabWidget * tw = qobject_cast<QTabWidget *>(m_tabWidget);
+	PESvgEditor * editor = tw ? qobject_cast<PESvgEditor *>(tw->currentWidget()) : nullptr;
+	if (editor == nullptr) return;
+	const QString view = ViewLayer::viewIDXmlName(static_cast<ViewLayer::ViewID>(editor->viewID()));
+	PELink::declareTerminal(m_fzpDocument, connectorId, view, terminalId);
+	// The fzp itself has no dirty flag of its own -- close-prompting is driven by the editors. That holds
+	// here only because the anchor is written by the same click that drew the pin, which marked the editor
+	// dirty; a future fzp-only edit needs its own flag (noted, not silently assumed).
+}
+
+void PEMainWindow::showLinkDock()
+{
+	if (m_linkDock == nullptr) return;
+	m_linkDock->setVisible(true);
+	if (m_linkerAct) m_linkerAct->setChecked(true);
+	retargetLinkPanel();
+	m_linkDock->raise();
+}
+
+void PEMainWindow::linkDockVisibility(bool visible)
+{
+	if (m_linkerAct && m_linkerAct->isChecked() != visible) m_linkerAct->setChecked(visible);
+	// Only remember a choice made while the window was actually up. Hiding or closing the WINDOW also hides
+	// its docks and fires this signal, and persisting that would silently defeat "shown by default" on the
+	// next launch -- the exact bug class this preference is meant to fix, so it gets the guard.
+	if (isVisible()) QSettings().setValue(QLatin1String(PELinkPanel::kDockPreferenceKey), visible);
+}
+
+void PEMainWindow::clearArmedLinkRow()
+{
+	if (m_linkPanel) m_linkPanel->setArmedConnector(QString());
+}
+
 
 void PEMainWindow::setCurrentViewId(ViewLayer::ViewID viewID) {
 	m_currentViewId = viewID;
@@ -1308,14 +1578,25 @@ bool PEMainWindow::adoptLoadedPart(ModelPart * originalModelPart)
 	// never given the call.
 	if (m_metadataView) m_metadataView->initMetadata(m_fzpDocument);
 
+	reloadAllTabs();
+	setTitle();
+	return true;
+}
+
+// Re-render every surface from the current m_fzpDocument: each view tab's graphic, the Metadata tab and the
+// Connectors tab, then frame the breadboard. Shared by the library-open path (adoptLoadedPart), File ▸ New
+// Part, and the diagnostic bare-path load (openPartPath) so a part cannot render differently depending on
+// which of the three loaded it.
+void PEMainWindow::reloadAllTabs()
+{
 	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
 		loadViewDocument(viewID);
 	}
 	setCurrentViewId(ViewLayer::BreadboardView);
-
 	initConnectors(true);
-	setTitle();
-	return true;
+	// Last, once every view document exists: the link table compares the fzp against the loaded svgs, so
+	// refreshing before the loads would report every connector as PinMissing.
+	refreshLinkDashboard();
 }
 
 // File ▸ New Part. Start a fresh part from the always-shipped resistor template (the same proven default the
@@ -1356,11 +1637,7 @@ void PEMainWindow::newPart()
 	// Rebuild every view tab against the new (same-image) fzp, then the Metadata + Connectors tabs. The
 	// editors already exist (init()), so this repopulates them rather than creating tabs.
 	if (m_metadataView) m_metadataView->initMetadata(m_fzpDocument);
-	Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
-		loadViewDocument(viewID);
-	}
-	setCurrentViewId(ViewLayer::BreadboardView);
-	initConnectors(true);
+	reloadAllTabs();
 	setTitle();
 	statusBar()->showMessage(tr("New part started from a template -- use File > Save to choose where to store it"), 6000);
 }
@@ -1648,6 +1925,168 @@ bool PEMainWindow::writeXml(const QString & path, const QString & xml, bool temp
 	return result;
 }
 
+////////////////////////////////////////////////////
+// Diagnostic: bare-path load + view-tab switch bench
+//
+// "Clicking another view tab takes seconds" is a real-GUI symptom: the offscreen harness paints the very same
+// scene in single-digit milliseconds, so no unit test can see it and arguing about the cause is a waste of the
+// user's patience. This drives the REAL tab widget through the REAL event loop and writes one line per switch
+// so the cost is attributable to a tab and to a kind of work instead of being guessed at. Purely env-gated --
+// a normal launch is untouched:
+//   PE_BENCH_FZP=<part.fzp>   open the parts editor on that part at startup (no palette needed)
+//   PE_BENCH_TABS=<logfile>   run the bench, appending timings, then exit
+//   PE_BENCH_ROUNDS=<n>       rounds of the tab walk (default 3, so cold-vs-warm is visible)
+// Each line carries TWO numbers per switch: `sync` is whatever setCurrentIndex does synchronously before
+// returning (usually ~0 -- a page change is queued), and `repaint` is a forced synchronous paint of the page
+// alone. `repaint` being large means the cost is in the paint path. Because a real freeze is a stall of the
+// GUI thread rather than of one call, the log ALSO carries `GAP <n>ms gui-thread starved` lines from a 10 ms
+// heartbeat: a gap attributed to a timestamp lands between the switch lines that bracket it, which is what
+// names the offending work. (Timing with processEvents() instead of the real loop is a trap -- see
+// startTabBench.)
+
+bool PEMainWindow::openPartPath(const QString & fzpPath)
+{
+	QFileInfo info(fzpPath);
+	if (!info.exists() || !loadFzp(info.absoluteFilePath())) return false;
+
+	// The canonical id is the moduleId ATTRIBUTE on <module> (every shipped fzp and every reader uses it), so
+	// provenance is taken from the parsed document rather than a palette item. Deliberately NOT savable: a
+	// diagnostic load must never be able to write back over the library.
+	m_originalFzpPath = info.absoluteFilePath();
+	m_originalModuleID = m_fzpDocument.documentElement().attribute("moduleId");
+	m_canSave = false;
+
+	if (m_metadataView) m_metadataView->initMetadata(m_fzpDocument);
+	reloadAllTabs();
+	setTitle();
+	return true;
+}
+
+
+// Nothing should be modal during a timed walk: a dialog holds the run inside exec(), and the wait lands in the
+// NEXT measured step as a huge, completely misleading cost (this is exactly what made startup look like a
+// 10-minute hang before ModelBase learned about unattended runs). If one shows up anyway, say so loudly and
+// dismiss it instead of waiting for a person who may not be at the keyboard.
+static void dismissStrayModals(const QString & outFile)
+{
+	QWidget * modal = QApplication::activeModalWidget();
+	if (modal == nullptr) return;
+
+	QString text = modal->property("text").toString();   // QMessageBox keeps its message here
+	text.replace(QLatin1Char('\n'), QLatin1Char(' '));
+	DebugDialog::debug(QStringLiteral("PE tab bench: dismissing stray modal (%1): %2")
+	                   .arg(modal->metaObject()->className(), text.left(200)));
+	QFile f(outFile);
+	if (f.open(QIODevice::WriteOnly | QIODevice::Append)) {
+		f.write(QStringLiteral("MODAL %1 auto-dismissed: %2\n")
+		            .arg(modal->metaObject()->className(), text.left(200)).toUtf8());
+		f.close();
+	}
+	modal->close();
+}
+
+void PEMainWindow::startTabBench(const QString & outFile, int rounds)
+{
+	m_benchLog = outFile;
+	m_benchRounds = qMax(1, rounds);
+	m_benchRound = 0;
+	m_benchIndex = -1;
+
+	// Heartbeat: the honest "is the GUI thread actually frozen" metric. A 10 ms timer can only be late when
+	// the thread that owns it is busy or blocked, so a large delta here IS user-visible stutter, whatever the
+	// cause. An earlier draft measured a switch with processEvents() and reported a bogus 50 s: pumping that
+	// way parks inside g_main_context_iteration waiting on a pending network socket (the startup version
+	// check) while the UI is in fact responsive. Measure the real loop; do not drive it.
+	{
+		auto * hb = new QTimer(this);
+		hb->setTimerType(Qt::PreciseTimer);
+		hb->setInterval(10);
+		m_benchLastTick = QDateTime::currentMSecsSinceEpoch();
+		connect(hb, &QTimer::timeout, this, [this]() {
+			const qint64 now = QDateTime::currentMSecsSinceEpoch();
+			const qint64 gap = now - m_benchLastTick;
+			m_benchLastTick = now;
+			if (gap > 300) {
+				QFile f(m_benchLog);
+				if (f.open(QIODevice::WriteOnly | QIODevice::Append)) {
+					f.write(QStringLiteral("GAP %1ms gui-thread starved at %2\n")
+					            .arg(gap)
+					            .arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))).toUtf8());
+					f.close();
+				}
+			}
+		});
+		hb->start();
+	}
+
+	auto * tabs = qobject_cast<QTabWidget *>(m_tabWidget);
+	QFile f(m_benchLog);
+	if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		f.write(QString("bench part=%1 tabs=%2 rounds=%3 dpi=%4\n")
+		            .arg(m_originalFzpPath)
+		            .arg(tabs ? tabs->count() : -1)
+		            .arg(m_benchRounds)
+		            .arg(physicalDpiX()).toUtf8());
+		f.close();
+	}
+	// Let the window map and its first paint settle, then start walking.
+	QTimer::singleShot(1200, this, [this]() { benchStep(); });
+}
+
+void PEMainWindow::benchStep()
+{
+	auto * tabs = qobject_cast<QTabWidget *>(m_tabWidget);
+	if (tabs == nullptr || m_benchLog.isEmpty()) { qApp->quit(); return; }
+
+	dismissStrayModals(m_benchLog);
+
+	if (++m_benchIndex >= tabs->count()) {
+		m_benchIndex = 0;
+		if (++m_benchRound >= m_benchRounds) {
+			DebugDialog::debug(QStringLiteral("PE tab bench complete -> %1").arg(m_benchLog));
+			m_benchLog.clear();
+			qApp->quit();
+			return;
+		}
+	}
+
+	QWidget * page = tabs->widget(m_benchIndex);
+	auto * ed = qobject_cast<PESvgEditor *>(page);
+
+	// Request the page change, then leave the event loop alone. What the switch actually costs the GUI thread
+	// shows up as a heartbeat GAP in the log; `sync` here is only the part done inline before returning.
+	const qint64 requested = QDateTime::currentMSecsSinceEpoch();
+	tabs->setCurrentIndex(m_benchIndex);
+	const qint64 syncMs = QDateTime::currentMSecsSinceEpoch() - requested;
+
+	// A forced synchronous paint of the page, isolated from show/hide and layout: if painting is the slow
+	// part, this is the big number, and it is directly comparable tab to tab.
+	QElapsedTimer t;
+	t.start();
+	if (page) page->repaint();
+	const qint64 repaintMs = t.elapsed();
+
+	QString extra;
+	if (ed != nullptr && ed->scene() != nullptr) {
+		const QRectF ib = ed->scene()->itemsBoundingRect();
+		extra = QString(" items=%1 ext=%2x%3 zoom=%4")
+		            .arg(ed->scene()->items().size())
+		            .arg(ib.width(), 0, 'f', 1).arg(ib.height(), 0, 'f', 1)
+		            .arg(ed->zoom(), 0, 'f', 4);
+	}
+	const QString line = QString("bench %1 r%2 idx=%3 name=%4 sync=%5ms repaint=%6ms%7\n")
+	                             .arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")))
+	                             .arg(m_benchRound).arg(m_benchIndex)
+	                             .arg(tabs->tabText(m_benchIndex))
+	                             .arg(syncMs).arg(repaintMs).arg(extra);
+	QFile f(m_benchLog);
+	if (f.open(QIODevice::WriteOnly | QIODevice::Append)) { f.write(line.toUtf8()); f.close(); }
+
+	// Leave the loop alone long enough for this switch's own show/layout/paint work to land, so the
+	// heartbeat attributes it to this step.
+	QTimer::singleShot(700, this, [this]() { benchStep(); });
+}
+
 void PEMainWindow::tabWidget_currentChanged(int index) {
 	MainWindow::tabWidget_currentChanged(index);
 	QWidget * w = qobject_cast<QTabWidget *>(m_tabWidget)->widget(index);
@@ -1655,6 +2094,9 @@ void PEMainWindow::tabWidget_currentChanged(int index) {
 		m_currentViewId = editorViewId(w);
 		editor->fitToWindow();
 	}
+	// The linker follows the tab. Leaving it pointed at the view you just left is the classic stale-panel
+	// bug: you press "Place pin here" and write a pin into the schematic while staring at the pcb.
+	retargetLinkPanel();
 }
 
 ////////////////////////////////////////////////////
@@ -1896,6 +2338,15 @@ void PEMainWindow::connectorCountChanged(int newCount) {
 	m_undoStack->waitPush(cfc, PropChangeDelay);
 
 	initConnectors(true);
+	// This is the exact moment the from-scratch gap opens: the loop above cloned <connector> elements and
+	// stamped <p svgId="connectorNpin"/> into the fzp but wrote NOTHING into any view svg, so every new
+	// connector is a declared, unrealized link. Re-read the table so the Links tab shows it and offers to
+	// draw them; telling the user here is what turns a silent no-op into a next step.
+	const int unrealized = refreshLinkDashboard();
+	if (unrealized > 0) {
+		statusBar()->showMessage(tr("%1 new link(s) are declared but not yet drawn -- see the Links tab "
+		                            "to create them").arg(unrealized), 15000);
+	}
 }
 
 void PEMainWindow::connectorsTypeChanged(Connector::ConnectorType ct)
