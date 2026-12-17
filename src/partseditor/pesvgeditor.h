@@ -355,7 +355,7 @@ public:
 	// top-level layer group or id-less art is refused) / the target is not a layer of this view / the
 	// element is already directly in the target group. Geometry is untouched (flattened/absolute, so it
 	// looks identical after the move) -- only the containing <g> changes, which is what changes its
-	// electrical/silkscreen role and its display colour. Fully undoable (UndoEntry::Kind::MoveToLayer
+	// electrical/silkscreen role and its display colour. Fully undoable (PEUndo::Entry::Kind::MoveToLayer
 	// restores the exact original parent group + child index).
 	QString moveSelectedToLayer(const QString & targetLayer);
 

@@ -5,14 +5,27 @@
 > verify a change, and the conventions this fork follows — so a new session becomes
 > *project-aware* in minutes instead of re-discovering everything.
 
-> ## ⛔ STOP — the parts editor is being REWRITTEN. Read `docs/design/pe-engine-rewrite.md` first.
+> ## ⛔ STOP — the parts-editor engine rewrite has SHIPPED. Read `docs/design/pe-engine-rewrite.md` §6.0 first.
 >
-> The entire self-paint renderer stack (`peselfpaintitem`/`peitemplan`/`peprimitivegeom`/`petransform`/
-> `pepath`) is **structurally wrong** (attribute-only style, flatten-to-absolute coordinates,
-> `findById`-collision on id-less runs). That is *why* PCB is the only tab that renders right and every
-> prior "fix" regressed another tab. **Do not patch it further. Do not add new goldens to the old stack.**
-> The whole backbone is being replaced with a proper tree-walk + inherited-state engine (`src/partseditor/peengine/*`).
-> The plan, the architecture contract, and the landable slices are in **`docs/design/pe-engine-rewrite.md`**.
+> `PESvgEditor` is a thin shell over `PEEngine::PEModel` (`src/partseditor/peengine/*`: typed DOM + one-pass
+> cascade → transform chain → scene / hit-test → live node handle → edit primitives → undo). The self-paint
+> stack it replaced (`peselfpaintitem`/`peitemplan`/`peprimitivegeom`/`petransform`) is **deleted** — absent
+> from disk and from `pri/partseditor.pri`. Do not go looking for it and do not add goldens to it.
+> **The live TODO is the numbered "Open, honestly" list in §6.0** — short version: link authoring is the only
+> authoring path still outside undo; ruler chrome paints *under* the artwork; `pepath.*` is the one leftover
+> file of the old stack; the `.fzp` has no dirty flag of its own. The paragraphs below this banner are
+> **contract + history, not a queue** — read the paragraph for the layer you are touching, because each one
+> records the trap that layer closes.
+> **Doc-currency pass (2026-12-17).** This banner used to shout "the parts editor IS BEING REWRITTEN" and
+> point at "the live TODO is S8 authoring / S9 render+link" — both long false. A stale TODO at the TOP of the
+> onboarding file is worse than none, because a fresh session obeys it. Re-checked against code rather than
+> prose: `peundo.h` declares `Kind::{Create, Delete, MoveToLayer}`, `PEModel::domAppendChild` pushes a
+> `Create` entry before `reload()` (which keeps history — only `load()` clears it), and goldens
+> `editor_createGraphicIsUndoableAndRedoable` + `editor_deleteGraphicRemovesAndRestoresInPlace` prove it —
+> so the claim repeated all over this file and the rewrite doc, "create/delete is not undoable, that waits on
+> S8", was WRONG. I nearly wrote that wrong claim into `pesvgeditor.h` as a documentation *fix*; reading the
+> enum before writing about it is the only reason it did not ship. **Rule: before you restate a capability
+> claim, grep the enum / the golden that pins it, not the previous sentence.**
 > `petransform2d}` (typed value parsers) + **S1** (`{pelayoutstate,penode,pedocument}`: typed DOM + `style=`-as-CSS +
 > `normalizeIds`) + **S2** (`perenderstate`: the composed `PERenderState` transform chain + `PEPaintServer`;
 > `pedocument` now collects an id→node map and resolves `fill/stroke/clip/mask/marker url(#id)` → node
@@ -46,8 +59,9 @@
 > **DELETED, not frozen** — `peselfpaintitem`, `peitemplan`, `peprimitivegeom` and `petransform` no longer exist on
 > disk and are gone from `pri/partseditor.pri`. `PESvgEditor` runs on `PEEngine::PEModel` today (`m_model`,
 > `pesvgeditor.h`), so **S7 / S7-wiring are DONE** and the engine is what the app ships. Everything from S6 down in
-> this block is history; the live TODO is the slices that follow (S8 authoring, S9 render+link, and the per-view
-> linker below). Do not go looking for the old renderer — it is not there.
+> this block is history, and so are the "next" slices: S8 authoring, the render+link slices and the per-view
+> linker have ALL landed — the live status is §6.0 of `docs/design/pe-engine-rewrite.md`. Do not go looking
+> for the old renderer; it is not there.
 > **S6 meta-lessons:** (1) **The id-collision trap is STRUCTURALLY gone** — the entry stores a `PEGraphicsElement*`,
 > never a string id, so `undo_noIdCollisionIdenticalNodes` passes for the right reason. (2) **Move/Resize/Anchor/
 > Stroke/Property/TextContent are "existing-node" kinds** — they are idempotent across cycles because they rewrite
@@ -427,9 +441,21 @@ line. Upstream `fritzing/fritzing-app` is a **read-only** remote we cherry-pick 
 to it (its push URL is disabled locally on purpose).
 
 State-of-record at the time of writing:
-- **Toolchain:** floating **Qt 6** (built/tested against Qt 6.11.2). The old `QT_MOST=6.5.10`
+- **Toolchain:** floating **Qt 6** (floor `QT_LEAST=6.5.3`; last full verification on this box ran
+  **Qt 6.12.0**, 18/18 suites green). The old `QT_MOST=6.5.10`
   ceiling was removed; only a floor (`QT_LEAST=6.5.3`) remains. The build keys off Qt *major*
   version, so it tracks modern Qt without a hard top-end cap.
+- **Parts Editor (the current front):** renders and edits on the **typed-tree engine**
+  `src/partseditor/peengine/*` — `PEDocument` (typed DOM + one-pass cascade + `style=`-as-CSS) →
+  `PERenderState` (transform chain, paint servers, clip/mask/marker/`use`) → `PEScene` (hit-test → live node
+  handle) → `PEEdit` → `PEUndo`, composed by `PEModel`. `PESvgEditor` is the widget shell; `PEMainWindow`
+  drives it per view tab, and the standalone `tools/peditor` shares the same editor. The connector LINK layer
+  (`pelinkstatus`/`pelinkpanel`/`pelinkchip`/`pelinkwidget`) ties breadboard↔schematic↔pcb through the fzp
+  declaration, which is the source of truth for which graphic represents a connector in which view.
+  **Status, slices, verification numbers and the honest open list: `docs/design/pe-engine-rewrite.md` §6.0.**
+  The three bullets further down tagged "(newest ...)" that describe a "sole-renderer / self-paint" stack
+  (`peselfpaintitem`/`peitemplan`/`peprimitivegeom`/`petransform`) are **HISTORICAL** — that stack is
+  deleted; keep their lessons, do not treat them as the current architecture or as a TODO list.
 - **Feature line:** `feature/qt6-modern-fixed` was promoted (fast-forward) into **`develop`** —
   the canonical line. It carries the Qt-6 float, the **panelizer** wizard + engine, the opt-in
   **Gerber preview**, and a fully green test suite.
@@ -1066,7 +1092,13 @@ make -j"$(nproc)"
 # NO -platform arg -- pass it one and it prints its help and exits. Run it bare:
 ./test_peviewwriter/test_peviewwriter
 ./test_pedfault/test_pedfault           -platform offscreen
+./test_peengine/test_peengine           -platform offscreen
+./test_pealign/test_pealign             -platform offscreen
 ```
+
+**18 suites** total (9 Boost + 9 QtTest). Re-count from `auto.pro`'s `SUBDIRS` every time rather than trusting
+any list — including the one above, and including a count carried forward in prose: `test_peengine` (76 tests)
+and `test_pealign` (26) sat in `SUBDIRS` but off this list, and went unrun for a whole session because of it.
 
 - **Boost suites:** "no assertion failures were found" == pass (run bare, no `-platform offscreen`; that arg
   is QtTest-only). Note: `test_pedocument` was **deleted** in Slice E (it tested the now-removed legacy

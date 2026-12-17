@@ -228,19 +228,24 @@ the owned DOM tree; `clone` for insert/remove). No id re-resolution, so no colli
     layer commits (no-op-safe: unchanged value pushes nothing), and handle-keyed undo/redo.
     Fill/font readout reads the LIVE raw attrs (the resolved `PELayoutState` is frozen at
     load; edits write raw). `test_peengine` is now **76 tests green** (9 S7 goldens).
-  - **S7-wiring (TODO):** make the `PESvgEditor` widget (`pesvgeditor.{h,cpp}`) drive a
-    `PEModel` instead of the old `PEItemPlan`/`PESelfPaintItem`/`PEPrimGeom` render+hit path,
-    and repoint `PEMainWindow`/`pemainwindow` to it. Keep the public API stable so the shells
-    are unchanged; port the remaining `test_pesvgeditor` behavior goldens.
+  - **S7-wiring (DONE — supersedes this bullet's TODO wording).** `PESvgEditor` drives a `PEEngine::PEModel`
+    (`m_model`, `pesvgeditor.h`) for render, hit-test→handle, every edit and undo; `PEMainWindow` points at
+    it. The public API stayed stable, so the shells did not change, and the behavior goldens now live in
+    `test_pesvgeditor` (82 green). Verified in the running app, not just headless.
 
-- **S8 — authoring** (the full-parity gap list): create new part from blank (the old
-  `createFakeModelPart` → now our own blank doc builder), create `<text>`/`<path>`, the
-  `connectors` layer + per-view terminal-point injection (`addConnectorsIfNeeded` → typed-node
-  builders), import svg/raster, library browser, new-variant, save-to-dest, mismatch-validation,
-  font-fix dialog. All already-existed-as-DOM (audit §3) — port them, not resurrect ItemBase.
-- **S9 — delete the old stack.** Remove `peselfpaintitem.*`, `peitemplan.*`, `peprimitivegeom.*`,
-  `petransform.*`, `pepath.*` (path decode is now in the engine) — `git rm`, update `pri`, update
-  this doc's §1 to past tense, append the outcome to `docs/internal/panelizer-progress.md`.
+- **S8 — authoring (DONE, with one caveat).** What landed on the engine: create (`createGraphic`, layer
+  targeted and never mis-filed on the `<svg>` root), delete, duplicate, insert a foreign graphic with id
+  de-collision (`insertGraphic`), move-to-layer, `<text>`/`<path>` as first-class editable art, File ▸ New
+  Part, Import SVG, Save As, Save as New Part (de-collided sibling names), the `connectors` layer + per-view
+  terminal injection (`peterminal.{h,cpp}`), and the whole connector LINK layer (§6c–§6f). The create /
+  delete / duplicate / layer-move paths push `PEUndo::Entry::Kind::{Create, Delete, MoveToLayer}`, so they
+  are reversible. **Caveat:** the link-layer authoring path (§6c bulk `realizeAll`, §6d click-to-place) still
+  writes raw DOM and lands via `reloadFromDocument()` → `load()`, which clears history — see §6.0 item 1.
+  Not ported / still open from the original list: mismatch-validation and the font-fix dialog.
+- **S9 — delete the old stack (DONE except one file).** `peselfpaintitem.*`, `peitemplan.*`,
+  `peprimitivegeom.*` and `petransform.*` are gone from disk and from `pri/partseditor.pri`.
+  **`pepath.{h,cpp}` survived the sweep** — it is still compiled into the app and referenced by one
+  `test_pesvgeditor` round-trip golden; retire the pair together (§6.0 item 3).
 
 **Rule for every slice:** port the relevant old goldens to the new code path and keep the aggregate
 suite green on a **fresh** build (AGENTS.md §5). Do NOT wire a slice into the app until its unit
@@ -271,6 +276,63 @@ that tests *behavior* (not old-architecture implementation detail) passes agains
    background satisfies.
 
 ## 6. STATUS
+### 6.0 Where the editor stands (2026-12-17) — read this first; it supersedes stale lines below
+
+**The rewrite is shipped, not in flight.** `PESvgEditor` is a thin shell over `PEEngine::PEModel`
+(`src/partseditor/peengine/`: `pedocument` typed DOM + one-pass cascade → `perenderstate` transform chain →
+`pescene` hit-test → live node handle → `peedit` primitives → `peundo`). The legacy self-paint stack is
+deleted from disk and from `pri/partseditor.pri`.
+
+| slice | state |
+|---|---|
+| S0 typed values (`petransform2d`) | DONE |
+| S1 typed DOM + cascade + `normalizeIds` (`pedocument`) | DONE |
+| S2 render state + paint servers / clip / mask / marker / `use` (`perenderstate`) | DONE |
+| S3 `localPath` per kind + full path command table (`pegeom`) | DONE |
+| S4 scene + hit-test + selection-by-handle (`pescene`) | DONE |
+| S5 edit primitives (`peedit`) | DONE |
+| S6 undo (`peundo`) | DONE |
+| S7 DOM-mirror keystone + `PEModel` + **widget & shell wiring** | DONE |
+| S8 authoring — create / delete / duplicate / insert / layer-move / new part / import / save-as-variant / connectors + terminals | DONE (its only real remainder is item 1 below) |
+| S9 delete the old stack | DONE except `pepath.{h,cpp}`, still compiled and referenced by one `test_pesvgeditor` golden |
+| render correctness, the link layer, the per-view linker | DONE — §6b–§6f |
+
+**Undo coverage — stated exactly, because several lines further down are out of date.**
+`PEUndo::Entry::Kind` is `{Move, Resize, Anchor, Stroke, Property, TextContent, Create, Delete, MoveToLayer}`:
+structural authoring **is** reversible — `PEModel::domAppendChild` / `domRemoveById` / `domCloneAppend` push a
+`Create` / `Delete` entry and then call `reload()`, which rebuilds the typed tree but **keeps** history
+(`reload()` is not `load()`; only `load()` clears the stack). Goldens:
+`editor_createGraphicIsUndoableAndRedoable`, `editor_deleteGraphicRemovesAndRestoresInPlace`, and the R5c
+layer-move undo/redo test. **The one authoring path still outside undo is the connector link layer:**
+`PESvgEditor::placeConnectorAt` writes the pin/anchor straight into the DOM with no entry, and the bulk
+`PELink::realizeAll` path lands through `reloadFromDocument()` → `PEModel::load()`, which clears history.
+Any sentence below that says "reversible create/delete is S8" was written before those kinds landed.
+
+**Verification.** 18/18 suites green (`tests/auto/auto.pro`): `test_peengine` 76, `test_pesvgeditor` 82,
+`test_pealign` 26, `test_peviewwriter` 8, `test_peunits` 13, `test_peviewlayermap` 11, `test_pedfault` 7,
+`test_panelizer` 6, `test_gerberpreview` 8, plus the 9 Boost suites. App-level: the env-gated tab bench in
+`docs/design/pe-performance-guardrails.md` drives the real `PEMainWindow` through the real event loop —
+per-tab repaint 0–44 ms, no starvation `GAP`, no `MODAL` — and `PE_BENCH_HIGHLIGHT=1 PE_BENCH_SHOTS=<dir>`
+proves the §6f highlight fix on a live screen.
+
+**Open, honestly:**
+1. **Link authoring is not undoable** (see above). A user who places 8 pins cannot Ctrl+Z them; this is the
+   next slice, and it wants a `Create`-style entry carrying the authored pin + declared-anchor pair, not a
+   reload.
+2. **Ruler chrome paints in `drawBackground`**, i.e. *under* the artwork, so once art covers the viewport
+   edge at high zoom the user sees no ruler at all. Fix = ticks + labels to `drawForeground`, and the
+   headless presence check must move with it (`grab()` / `render()` do not capture `drawForeground`).
+3. **`pepath.{h,cpp}`** is the last survivor of the deleted stack — still in `pri/partseditor.pri`, used by
+   one golden. Retire the file and the golden together.
+4. **The dock → canvas gesture** is golden-verified through `handlePress` → `placeConnectorAt`, not with a
+   real mouse; the dock's live appearance is likewise unverified here.
+5. **`.fzp`-side edits have no dirty flag.** `PEMainWindow::closeEvent` consults only the per-view
+   `PESvgEditor::confirmClose`, so a metadata or connector-count edit that left every svg untouched can be
+   lost with no prompt. Needs an fzp-level dirty flag on the shell.
+6. **Links-page content bleed** observed once inside the bench harness during a window-manager resize; not
+   reproduced outside it. Untouched until it is reproducible.
+
+
 - **PERF-FIX (ruler label font; wired surface, this session — NOT the S8 authoring slice below):** the reported "clicking another view tab takes
   seconds" was **one line** in the M3 ruler paint — labels drawn in SCENE space at `7.5 / scale` pt. At PCB fit
   (`scale ~= 21` on a 15-unit viewBox) that is **0.36 pt**, a zero-pixel glyph run that Qt rasterises at roughly
@@ -754,5 +816,21 @@ Mutants, each killed by its own test: ignore the declared map in the highlight �
 highlighting connector0 drew no ring around 'connector0pad'`; ignore it in `placeConnectorAt` → only the
 place golden; make `graphicIdsForView` return empty → all three. Restored after each, verified by grepping for
 the mutant marker **after** the restore (see AGENTS S10c on a `cd` leak that silently defeated a restore).
+
+**Live verification (the part the user was actually looking at).** Same fix, same screen, using the
+env-gated A/B shot pair added to the tab bench (`PE_BENCH_HIGHLIGHT=1 PE_BENCH_SHOTS=<dir>`, documented in
+`docs/design/pe-performance-guardrails.md`): each view tab is grabbed with the highlight OFF and ON, and the
+pair is diffed, so the changed pixels can only be the ring.
+
+| tab | changed px **before** the fix | **after** the fix |
+|---|---|---|
+| Breadboard | 674 (140 amber) | 674 (140) |
+| Schematic | 1421 (325) | 1421 (325) |
+| **PCB** | **0 — nothing was drawn** | **1100 (352 amber)** |
+| Icon | 0 | 0 (correct: this view carries no connectors) |
+
+The "before" column is the bug report itself: breadboard and schematic ringed, PCB drew nothing. Diff, do not
+count amber in a single shot — pcb copper is recoloured to `#fdde68`/`#f9a435` and authored `#f7bd13`, all
+within a few channel units of the ring's `#ffc400`, so a colour match there is a coin toss.
 
 
