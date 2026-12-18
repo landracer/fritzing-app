@@ -44,12 +44,22 @@ struct ExcellonHit {
  * @brief Parses a Fritzing-emitted `.drl` (combined PTH + NPTH).
  *
  * Implemented subset:
- *   - Headers:  M48, FMAT,2, METRIC/INCH, optional LZ/TZ
+ *   - Headers:  M48, FMAT,2, METRIC/INCH, optional LZ/TZ, optional explicit
+ *               II.FF coordinate format ("METRIC,LZ,000000.00000")
+ *   - Modes:    G90 absolute (default), G91 incremental — both modal
  *   - Format:   INCH,LZ or METRIC,TZ etc.
  *   - Tool def: T01C0.035  (diameter in current unit)
  *   - Tool sel: T01
  *   - Hits:     X10000Y20000  (modal X/Y like RS-274X)
  *   - End:      M30
+ *
+ * Zero suppression is honoured only when the file declares it: an implied
+ * decimal under TZ drops zeros off the right, so those must be restored
+ * before scaling, while a bare short string (the leading-zero-suppressed
+ * shape, and exactly what Fritzing's own drill writer emits at full width)
+ * must be left alone. Guessing wrong scales every coordinate by a power of
+ * ten and still renders something that looks like a board, so the declared
+ * format always wins and an overflow is reported as a warning.
  *
  * Anything else is silently ignored (warning recorded).
  */

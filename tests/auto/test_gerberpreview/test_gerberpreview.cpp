@@ -58,6 +58,35 @@ static const char * kGoldenExcellon =
 	"X10.0Y10.0\n"
 	"M30\n";
 
+// Declared 000.000 format with trailing-zero suppression, and a G91
+// incremental block. Under TZ the value 1.0 mm is written "001" (the
+// trailing fraction zeros are gone), so a reader that divides by 1000
+// without restoring them plots it at 0.001 mm.
+static const char * kExcellonModes =
+	"M48\n"
+	"METRIC,TZ,000.000\n"
+	"T1C0.8\n"
+	"%\n"
+	"T1\n"
+	"X005000Y005000\n"   // absolute  (5.0 , 5.0)
+	"G91\n"
+	"X001\n"             // +1.0 X    (6.0 , 5.0)   Y is modal
+	"Y002\n"             // +2.0 Y    (6.0 , 7.0)
+	"G90\n"
+	"X002500Y002500\n"   // absolute again (2.5, 2.5)
+	"M30\n";
+
+// A coordinate wider than the declared format: the header and the body
+// disagree, so every number is suspect and the parser must say so.
+static const char * kExcellonOverflow =
+	"M48\n"
+	"METRIC,TZ,000.000\n"
+	"T1C0.8\n"
+	"%\n"
+	"T1\n"
+	"X0050000Y0050000\n"
+	"M30\n";
+
 class TestGerberPreview : public QObject {
 	Q_OBJECT
 
@@ -68,6 +97,8 @@ private slots:
 	void boundsCoverBox();
 	void rendererProducesNonEmptyImage();
 	void excellonHits();
+	void excellonHonoursG90G91AndZeroSuppression();
+	void excellonFlagsCoordinatesThatOverflowTheDeclaredFormat();
 };
 
 void TestGerberPreview::parsesApertures() {
@@ -176,6 +207,44 @@ void TestGerberPreview::excellonHits() {
 	// because the input uses explicit decimals.
 	QVERIFY(qFuzzyCompare(r.hits.first().pos.x(), 5.0));
 	QVERIFY(qFuzzyCompare(r.hits.first().pos.y(), 5.0));
+}
+
+void TestGerberPreview::excellonHonoursG90G91AndZeroSuppression() {
+	ExcellonParser p;
+	ExcellonParser::Result r = p.parse(QString::fromLatin1(kExcellonModes));
+	QCOMPARE(r.hits.size(), 4);
+
+	// G90 absolute, then G91 deltas that accumulate from the cursor, then
+	// G90 returns to absolute. Ignoring G91 (what this parser used to do)
+	// does not fail — it plots every hole at a plausible absolute position
+	// and the whole pattern drifts.
+	QVERIFY2(qFuzzyCompare(r.hits[0].pos.x(), 5.0) && qFuzzyCompare(r.hits[0].pos.y(), 5.0),
+	         qPrintable(QStringLiteral("hit0 = %1,%2 want 5,5").arg(r.hits[0].pos.x()).arg(r.hits[0].pos.y())));
+	QVERIFY2(qFuzzyCompare(r.hits[1].pos.x(), 6.0) && qFuzzyCompare(r.hits[1].pos.y(), 5.0),
+	         qPrintable(QStringLiteral("hit1 = %1,%2 want 6,5 (G91 X delta, Y modal)")
+	                    .arg(r.hits[1].pos.x()).arg(r.hits[1].pos.y())));
+	QVERIFY2(qFuzzyCompare(r.hits[2].pos.x(), 6.0) && qFuzzyCompare(r.hits[2].pos.y(), 7.0),
+	         qPrintable(QStringLiteral("hit2 = %1,%2 want 6,7").arg(r.hits[2].pos.x()).arg(r.hits[2].pos.y())));
+	QVERIFY2(qFuzzyCompare(r.hits[3].pos.x(), 2.5) && qFuzzyCompare(r.hits[3].pos.y(), 2.5),
+	         qPrintable(QStringLiteral("hit3 = %1,%2 want 2.5,2.5 (G90 restores absolute)")
+	                    .arg(r.hits[3].pos.x()).arg(r.hits[3].pos.y())));
+
+	// A well-formed file must not cry wolf.
+	QVERIFY2(r.warnings.isEmpty(), qPrintable(QStringLiteral("unexpected warnings: %1")
+	                                          .arg(r.warnings.join("; "))));
+}
+
+void TestGerberPreview::excellonFlagsCoordinatesThatOverflowTheDeclaredFormat() {
+	ExcellonParser p;
+	ExcellonParser::Result r = p.parse(QString::fromLatin1(kExcellonOverflow));
+	QCOMPARE(r.hits.size(), 1);
+	// Header says 000.000 (six digits); the body sends seven. The parser
+	// cannot know which of the two is lying, so it must not silently plot a
+	// coordinate that is a power of ten away from the truth.
+	QVERIFY2(!r.warnings.isEmpty(), "an over-wide coordinate must be reported");
+	QVERIFY2(r.warnings.join(' ').contains(QStringLiteral("more digits")),
+	         qPrintable(QStringLiteral("warning should name the problem: %1")
+	                    .arg(r.warnings.join("; "))));
 }
 
 QTEST_MAIN(TestGerberPreview)
