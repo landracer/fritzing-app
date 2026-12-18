@@ -69,6 +69,17 @@ phoenix.pro.user
 *.tar
 *.zip
 
+# Packaged app drops (692 MB here) — build output, never source
+/dist/
+
+# Working scratch notes. Anything behavior-bearing belongs in docs/, not here:
+# these were the only copy of review conclusions for months, which is how a
+# fact disappears when someone cleans up. Promote first, then leave them out.
+# (Promoted examples: docs/internal/external-review-2026-12-17.md,
+#  docs/internal/panelizer-progress.md.)
+/homerun*.md
+/pr-*.md
+
 # OS generated files #
 ######################
 .DS_Store

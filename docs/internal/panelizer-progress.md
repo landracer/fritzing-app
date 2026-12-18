@@ -7,7 +7,77 @@
 ---
 
 
+## 2026-12-17 — Session 13 (Panelizer truthfulness + the engine goldens it never had)
+
+Goal: work an external review of the panelizer (`docs/internal/external-review-2026-12-17.md`,
+promoted from a scratch file this session) rather than restate it, and land the fixes it implies.
+
+- **A failed bundle could report success, in three places.** `FabExporter::exportFromPanel()` set
+  `r.success = true` unconditionally; when `renderRealPanelLayers()` hard-fails it writes a frame
+  plus `writePlaceholderGerber()` for copper/silkscreen/mask — valid RS-274X that every fab ingest
+  accepts without complaint. `PanelizerEngine::emitPanel()` set `result.success = true` after only
+  *warning* about a failed FabExporter run and never checked the extras write. Both call sites then
+  dropped `result.warnings` on the success path. Now: `success == realOK` / `artifactsOk && bundleOk`,
+  the placeholder fallback is named in the warnings, the wizard keeps `m_lastWarnings` and appends
+  them to the completion dialog, and the interactive dialog goes amber and shows them.
+- **An unknown board size silently became 100 x 100 mm.** `layout()` substituted 3.94 x 3.94 in, so
+  an unmeasured board produced a plausible panel at the wrong geometry. That is the one failure mode
+  that costs real money: a wrong-size panel that fabbed is a wrong-size panel shipped. Unknown size
+  is now a hard error naming the file; the two size probes return an empty `QSizeF` and refuse,
+  `reseedEditor()` explains instead of seeding a guess, `runPanelize()` validates every instance
+  (including blended-in boards) before emitting, and `PanelArrangePage::isComplete()` blocks Next on
+  an empty arrangement — `isLayoutValid()` is vacuously true for zero boards, which is how the wizard
+  could reach emit having placed nothing.
+- **`allowRotate90 == false` had no teeth** while the comment claimed the packer never rotates what
+  fits. `GuillotineBinPack` considers the sideways orientation whenever it improves the score;
+  `layout()` discovered rotation afterwards by comparing the returned rect, when the free rectangles
+  were already cut — so the only response was to fail a layout that might have packed unrotated — and
+  rotation is undetectable for a square board, where it changes the artwork but not the footprint.
+  The vendored packer grew the upstream `allowsFlip` parameter (default true, so the PCB pack-onto-
+  board path is untouched); `layout()` passes each source's flag through, so there is no post-hoc
+  rejection left to do.
+- **The engine had no goldens because it could not be linked.** `test_panelizer` linked only
+  `panelpresets.cpp`. `panelizerengine.cpp` carried app-spine includes (mainwindow/fapplication/
+  referencemodel/resizableboard + textutils/graphicsutils/folderutils) that its own geometry code
+  never used — the only real user was `emitPanel()`. The emitting half moved to
+  `panelizerengine_emit.cpp`; the geometry TU now links in a QtCore/QtGui-only QtTest binary. Ten new
+  goldens (rail containment, no overlap, does-not-fit failure, unmeasurable refusal, the
+  rotate-allowed/refused/upright triplet, squares never rotated, V-cut count and exact gutter
+  midline, per-axis frame containment, mouse-bite slot+hole counts on the right groups, output
+  independent of board order). **6 -> 16 tests.**
+- **Rewrote a golden that could not fail.** `autoFitPicksSmallestFittingPreset` re-implemented the
+  wizard's walker and asserted its own arithmetic. It now asserts the *property* the walker depends
+  on: because it takes the first preset that fits, first-fitting must also be smallest-area-fitting,
+  checked across the whole table for a grid of board sizes.
+- **Excellon `G91` and the declared coordinate format** (`fix(gerberpreview)`): `G91` incremental was
+  not implemented at all (ignoring it plots every hole at a plausible absolute position, so the whole
+  pattern drifts), and `METRIC,TZ,000.000` was reduced to "metric" — the fraction-digit count is what
+  scales every implied-decimal coordinate, so a wrong guess puts every hole off by a power of ten and
+  the preview still looks like a board. TZ padding is restored only when declared (Fritzing's own
+  drill writer emits full-width zero-padded coordinates, `svg2gerber.cpp:355`, which must decode
+  untouched), an over-wide coordinate is reported rather than silently plotted, and the dead
+  `if (decimalLiteral) {}` block got a real job. **test_gerberpreview 8 -> 10.**
+- **Dropped the orphaned fixture** `fixtures/golden_panel.xml`: read by nothing, referenced only by a
+  scratch doc invoking a `./Fritzing -p` CLI mode that does not exist. Its intent is now asserted
+  directly by the engine goldens.
+
+**Verification.** All 7 claimed fixes mutation-tested; each mutant is killed by exactly one named
+golden (restoring the size default, `allowsFlip=true`, cutting at full gutter instead of the midline,
+dropping the gutter sort, dropping the G91 accumulation, dropping the TZ padding, suppressing the
+overflow warning). Full app rebuilds and links (`EXIT=0`). All **11** suites in `auto.pro` green on
+Qt 6.12.0 (the doc said 6/0 and 8/0 for the two touched suites; they are now 16/0 and 10/0).
+
+**The trap worth keeping:** ten of the new tests compiled, linked, and **never ran**. Stale June
+artifacts inside `tests/auto/test_panelizer/` (git-ignored, so invisible to `git status`) made
+`#include "test_panelizer.moc"` resolve to the *stale in-source* moc. The suite reported `6 passed`
+— a green that measured nothing. `git clean -fdX tests/` fixed it; the permanent guards are: never
+build in source, `ls tests/auto/test_*/*.moc` must be empty, and
+`strings <bin> | grep -c <newSlotName>` must be >= 1 after adding a test. (AGENTS §5.)
+
+---
+
 ## 2026-10-29 — Session 12 (Wire `test_folderutils` + kill the qmake path-keying hazard)
+
 
 Goal: land the `test_folderutils` suite (the `sanitizeForPath()` unit tests that rode in on the upstream
 merge but were never added to `auto.pro`) without letting it destabilize the aggregate build.
@@ -919,5 +989,11 @@ Cost: 2–3 days.
       remaining call sites
 - [ ] Remove `writePlaceholderGerber()` from `fabexporter.cpp`
       once the real path has had one release cycle to shake out
+      (Session 13: it no longer reports success — a placeholder run is a
+      failure with the copper/silkscreen/mask layers named in the warnings,
+      so removing it is now a cleanup rather than a correctness risk)
+- [ ] Panelizer: verify the honest-failure path in the running app (Session 13
+      is headless + build verified; nobody has watched a deliberately broken
+      board produce the amber status bar and the warning list)
 - [ ] Add `tests/auto/test_gerber/` with fixtures from KiCad's
       `gerber_test_files/` and a regression suite for the parsers

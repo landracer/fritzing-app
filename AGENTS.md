@@ -13,9 +13,16 @@ line. Upstream `fritzing/fritzing-app` is a **read-only** remote we cherry-pick 
 to it (its push URL is disabled locally on purpose).
 
 State-of-record at the time of writing:
-- **Toolchain:** floating **Qt 6** (built/tested against Qt 6.11.2). The old `QT_MOST=6.5.10`
+- **Toolchain:** floating **Qt 6** (floor `QT_LEAST=6.5.3`; last full verification on this box ran
+  **Qt 6.12.0** on 2026-12-17, suites green). The old `QT_MOST=6.5.10`
   ceiling was removed; only a floor (`QT_LEAST=6.5.3`) remains. The build keys off Qt *major*
   version, so it tracks modern Qt without a hard top-end cap.
+- **Where the parts editor lives:** the parts-editor engine rewrite is NOT on `develop`. It is on
+  **`feature/pe-engine-rewrite`** (typed-tree engine in `src/partseditor/peengine/*`, its own test
+  suites, and `docs/design/pe-engine-rewrite.md`). `develop` carries the app + panelizer + gerber
+  line only. Reading `src/partseditor` on this branch shows the legacy editor — that is not a
+  regression, it is the wrong branch. `develop -> feature/pe-engine-rewrite` is a clean fast-forward
+  (verified 2026-12-17), so there is nothing to merge, only a line to land.
 - **Feature line:** `feature/qt6-modern-fixed` was promoted (fast-forward) into **`develop`** —
   the canonical line. It carries the Qt-6 float, the **panelizer** wizard + engine, the opt-in
   **Gerber preview**, and a fully green test suite.
@@ -47,6 +54,11 @@ Top-level:
   - `docs/panelizer.md` — user-facing panelizer guide.
   - `docs/design/panelizer-v2.md`, `docs/design/gerbview-port-reference.md` — design references.
   - `docs/internal/panelizer-progress.md` — newest-first working log for the panelizer/gerber effort.
+  - `docs/internal/external-review-2026-12-17.md` — an outside review of the panelizer/gerber/test
+    hygiene, kept because we are working through it rather than arguing with it. Findings it raised
+    that are now fixed are marked in `panelizer-progress.md` Session 13; anything still unaddressed
+    there is fair game. Scratch notes (`homerun*.md`, `pr-*.md`) are gitignored on purpose — if a
+    scratch file holds a fact the repo needs, promote it into `docs/internal/` like this one.
   - `docs/internal/issue-triage-log.md` — newest-first log of upstream issues we investigated and **shot
     down** (closed as FIXED / NOT REPRODUCIBLE / USER ERROR / WONTFIX / DESIGN LIMITATION), with root cause
     + evidence. Read this before assuming a reported issue is a real bug.
@@ -75,6 +87,17 @@ OpenSSL 3, **ngspice shared lib** (searched in standard dirs like `/usr/lib64`, 
 - **Feature toggles are real preferences.** e.g. gerber improvements are gated on
   `QSettings` `gerberExportImprovementsEnabled`; tests must **pin** such settings to be deterministic.
 - **Golden-test the engine logic**, not just smoke tests (gerber bytes, SVG parse geometry).
+  A test that re-implements the production loop and asserts its own arithmetic proves nothing —
+  assert a property of the data, or call the production function. If a golden cannot fail, delete
+  it or say so in the comment (see the `autoFitPicksSmallestFittingPreset` rewrite).
+- **A `success` flag means "what was asked for is on disk", not "the function finished."** Report
+  failure when the artifact is a placeholder or a fallback, and surface warnings on the SUCCESS
+  path too — a warning nobody sees is a warning that did not happen. Both panelizer export paths
+  shipped this wrong (see `fix(panelizer)` 809a4711): a frame plus empty copper layers reported
+  success, and valid-but-empty RS-274X is accepted silently by every fab ingest.
+- **Never invent a default for a physical dimension.** A substituted board/panel size lays out a
+  plausible-looking job at the wrong geometry, and a wrong-size panel that reaches a fab costs
+  real money. Propagate "unknown" (an empty `QSizeF`) and refuse with a message naming the file.
 - **Commit style:** Conventional Commits (`feat(scope):`, `fix(scope):`, `test(scope):`, `docs(scope):`).
   Small, landable, reviewable slices — reviewable diff size is the maintainer bottleneck.
 - **New feature work:** prefer a new `feature/*` branch from `develop`, land as its own slice, and
@@ -106,6 +129,20 @@ make -j"$(nproc)"
 
 - **Boost suites:** "no assertion failures were found" == pass.
 - **QtTest suites:** print a `Totals: N passed, 0 failed` line.
+- **Re-count the suite list from `auto.pro`'s `SUBDIRS` every session.** Do not trust a list in
+  prose, including the one above: it is the cheapest way to "verify" a subset and report green.
+- **Build out of source, always — in-source artifacts silently disable tests.** Proven 2026-12-17:
+  stale June build artifacts left inside `tests/auto/test_panelizer/` (all git-ignored, therefore
+  invisible to `git status`) made `#include "test_panelizer.moc"` resolve to the *stale in-source*
+  moc instead of the generated one. Ten new test slots compiled, linked, and **never ran** — the
+  suite reported `6 passed` while the binary contained no trace of them. Two checks:
+  `ls tests/auto/test_*/*.moc tests/auto/test_*/*.o tests/auto/test_*/Makefile` must find nothing
+  (fix with `git clean -fdX tests/`), and after adding a test,
+  `strings <builddir>/<suite>/<suite> | grep -c <newSlotName>` must be ≥ 1.
+- **Mutation-test a claimed fix before calling it fixed.** Break the line you fixed, rebuild, and
+  name the golden that fails. If nothing fails, the test does not cover the fix (and if the mutant
+  "survives" an unverified rebuild, suspect a stale binary — `make` says nothing when a 0-byte or
+  up-to-date object is lying).
 - `test_qsysinfo` is **intentionally not wired** into `auto.pro` — its golden hardcodes one specific
   machine (OS/kernel/arch), so it can only ever pass on that host. Do not wire it in; if revived,
   rewrite it to assert behavior, not a machine-specific golden.
