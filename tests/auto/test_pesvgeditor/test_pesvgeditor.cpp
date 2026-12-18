@@ -55,7 +55,6 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "peengine/pescene.h"
 #include "peengine/penode.h"
 #include "peengine/pegeom.h"
-#include "pepath.h"
 #include "pefzputil.h"
 #include "peterminal.h"
 #include "pelinkstatus.h"
@@ -131,15 +130,6 @@ private slots:
 
 
 	// Path node editing (anchor grips -> editSelectedAnchor) -- path is a first-class editable kind.
-
-	// PEPath decode model (preserved from the deleted test_pedocument suite when the legacy PEElement/
-	// PEPath is the live path engine the path kind decodes through, so its
-	// round-trip/relative/invalid coverage must not be lost with the orphan model it used to live beside).
-	void pePath_decodesCommandsAndArgs();
-	void pePath_isRelativeAware();
-	void pePath_roundTripIsStable();
-	void pePath_invalidIsNotOk();
-
 
 	// Hybrid itemization (planItems) -- the sole-renderer no-duplication contract.
 	void loader_eachViewSelectsItsOwnSvg();
@@ -1121,61 +1111,6 @@ void TestPESvgEditor::chrome_pathAnchorNodeEditRoundTrip()
 	ed.undo();
 	QVector<QPointF> back = ed.anchorGrips();
 	QCOMPARE(back.at(1), QPointF(10, 10));
-}
-
-// ---- PEPath decode model (preserved from the swept test_pedocument) --------------------------------------
-
-void TestPESvgEditor::pePath_decodesCommandsAndArgs()
-{
-	PEPath p = PEPath::fromD("M 1 2 L 3 4 Z");
-	QVERIFY(p.ok());
-	QCOMPARE(p.count(), 3);                                   // M, L, Z
-	QVERIFY(p.segments().at(0).command == QChar('M'));
-	QVERIFY(!p.segments().at(0).relative);
-	QCOMPARE(p.segments().at(0).args.count(), 2);
-	QCOMPARE(p.segments().at(0).args.at(0), 1.0);
-	QCOMPARE(p.segments().at(0).args.at(1), 2.0);
-	QVERIFY(p.segments().at(1).command == QChar('L'));
-	QVERIFY(p.segments().at(2).command == QChar('Z'));
-	QCOMPARE(p.segments().at(2).args.count(), 0);
-}
-
-void TestPESvgEditor::pePath_isRelativeAware()
-{
-	PEPath p = PEPath::fromD("m 1 2 l 3 4");
-	QVERIFY(p.ok());
-	QVERIFY(p.segments().at(0).relative);                    // m
-	QVERIFY(p.segments().at(1).relative);                    // l
-	// cursor starts 0,0; 'm' absolute -> (1,2); relative 'l' +3,+4 off cursor -> (4,6).
-	const QVector<QPointF> a = p.anchors();
-	QCOMPARE(a.count(), 2);
-	QCOMPARE(a.at(0), QPointF(1, 2));
-	QCOMPARE(a.at(1), QPointF(4, 6));
-}
-
-void TestPESvgEditor::pePath_roundTripIsStable()
-{
-	// decode 'd' -> segments -> serialize -> decode again == same segment list. What makes node editing lossless.
-	const QString d = "M 0 0 L 10 10 C 12 12 14 14 16 16 Z";
-	const PEPath p1 = PEPath::fromD(d);
-	QVERIFY(p1.ok());
-	const QString d2 = p1.serialize();
-	const PEPath p2 = PEPath::fromD(d2);
-	QVERIFY(p2.ok());
-	QCOMPARE(p1.count(), p2.count());
-	for (int i = 0; i < p1.count(); ++i) {
-		QVERIFY(p1.segments().at(i).command == p2.segments().at(i).command);
-		QCOMPARE(p1.segments().at(i).relative, p2.segments().at(i).relative);
-		QCOMPARE(p1.segments().at(i).args, p2.segments().at(i).args);
-	}
-}
-
-void TestPESvgEditor::pePath_invalidIsNotOk()
-{
-	// Empty / unparseable path data => ok() false, no segments.
-	const PEPath p = PEPath::fromD("");
-	QVERIFY(!p.ok());
-	QCOMPARE(p.count(), 0);
 }
 
 // ---- Slice F: save (raw-source-of-truth DOM round-trip) ------------------------------------------------

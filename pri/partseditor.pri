@@ -46,7 +46,6 @@ HEADERS += \
     \
     src/partseditor/pemainwindow.h \
     src/partseditor/pemetadataview.h \
-    src/partseditor/pepath.h \
     src/partseditor/peunits.h \
     src/partseditor/peviewlayermap.h \
     src/partseditor/pealign.h \
@@ -106,7 +105,6 @@ SOURCES += \
      \
     src/partseditor/pemainwindow.cpp \
     src/partseditor/pemetadataview.cpp \
-    src/partseditor/pepath.cpp \
     src/partseditor/peunits.cpp \
     src/partseditor/peviewlayermap.cpp \
     src/partseditor/pealign.cpp \
