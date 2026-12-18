@@ -149,6 +149,11 @@ private:
 
 	// --- State ------------------------------------------------------
 	QString                 m_lastOutputDir;
+	QStringList             m_lastWarnings;   // non-fatal Result.warnings from
+	                                          // the last runPanelize(); shown
+	                                          // on the success path so an
+	                                          // incomplete bundle is never
+	                                          // reported as a clean one
 	bool                    m_generatedOnce = false;
 	bool                    m_seeded = false;
 	QHash<QString, QSizeF>  m_boardSizeCache; // path -> size in inches

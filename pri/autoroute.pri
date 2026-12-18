@@ -66,6 +66,7 @@ src/autoroute/zoomcontrols.cpp \
 src/autoroute/drc.cpp \
 src/autoroute/panelizer.cpp \
 src/autoroute/panelizerengine.cpp \
+src/autoroute/panelizerengine_emit.cpp \
 src/autoroute/panelizerinteractivedialog.cpp \
 src/autoroute/panelizerseparators.cpp \
 src/autoroute/panelizerstartdialog.cpp \

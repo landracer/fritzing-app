@@ -45,10 +45,11 @@ class LayerManagerWidget;
  * "Output folder" file picker.
  * Checkbox: "Also save panel as .fzz" (default on).
  *
- * Finish button:
- * 1. Push a PanelizeCommand onto WaitPushUndoStack.
- * 2. Call PanelizerEngine::layout() + emitPanel().
- * 3. On success, offer to open the .fzz panel in a new window.
+ * This page renders only. The finish action is NOT here: PanelizerWizard
+ * owns it (its panelize path calls PanelizerEngine::layout() + emitPanel()
+ * and reports the Result). Keeping emission in the shell — here and in
+ * PanelizerInteractiveDialog — is what lets both surfaces share one
+ * success/failure contract, so do not call emitPanel() from a page.
  */
 class PanelPreviewPage : public QWizardPage
 {

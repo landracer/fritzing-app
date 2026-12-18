@@ -169,8 +169,14 @@ void PanelArrangePage::initializePage()
 bool PanelArrangePage::isComplete() const
 {
 	// Gate Next on a physically valid arrangement so the user can't
-	// ship a panel with overlapping or off-panel boards.
-	return m_editor != nullptr && m_editor->isLayoutValid();
+	// ship a panel with overlapping or off-panel boards. An EMPTY
+	// arrangement must also block Next: isLayoutValid() is vacuously true
+	// for zero boards, so without this the wizard sails through to emit
+	// when nothing could be seeded (e.g. the board outline could not be
+	// measured) and reports an empty panel as done.
+	if (m_editor == nullptr) return false;
+	if (m_editor->placements().isEmpty()) return false;
+	return m_editor->isLayoutValid();
 }
 
 void PanelArrangePage::onLayoutChanged()

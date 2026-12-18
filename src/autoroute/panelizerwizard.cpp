@@ -151,8 +151,13 @@ void PanelizerWizard::accept()
 	if (m_pagePreview != nullptr && !files.isEmpty()) {
 		m_pagePreview->showGerbers(files);
 	}
-	QMessageBox::information(this, tr("Panelize"),
-		tr("Panel artifacts written to:\n%1").arg(m_lastOutputDir));
+	QString msg = tr("Panel artifacts written to:\n%1").arg(m_lastOutputDir);
+	if (!m_lastWarnings.isEmpty()) {
+		// Do not swallow them: an incomplete bundle that reports only
+		// "written" is the failure mode the fab finds, not the user.
+		msg += tr("\n\nWarnings:\n%1").arg(m_lastWarnings.join("\n"));
+	}
+	QMessageBox::information(this, tr("Panelize"), msg);
 	m_panelizeSuccess = true;
 	QWizard::accept();
 }
@@ -457,6 +462,10 @@ bool PanelizerWizard::runPanelize(QStringList & outFiles, QString & outErr)
 
 	outFiles = result.gerberFiles;
 	m_lastOutputDir = result.gerberDir;
+	// Success is not silence: keep the non-fatal warnings so the success
+	// path can show them (they are the only signal that, say, the copper
+	// layer fell back to a placeholder).
+	m_lastWarnings = result.warnings;
 	return true;
 }
 
@@ -482,7 +491,11 @@ QSizeF PanelizerWizard::probedBoardSizeInches()
 	if (!m_cachedBoardSizeInches.isEmpty()) return m_cachedBoardSizeInches;
 
 	const double mmToIn = 1.0 / 25.4;
-	QSizeF result(50.0 * mmToIn, 30.0 * mmToIn); // legacy fallback
+	// Empty == unknown. Do NOT invent a size here: every downstream
+	// consumer (arrange page, candidate page, PanelizerEngine::layout)
+	// treats an empty size as "refuse and tell the user", whereas a
+	// plausible 50x30 mm default silently produced a wrong-size panel.
+	QSizeF result;
 
 	FApplication * fapp = qobject_cast<FApplication*>(qApp);
 	QFileInfo fi(m_currentSketchPath);

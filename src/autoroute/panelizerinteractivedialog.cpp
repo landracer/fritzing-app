@@ -596,7 +596,10 @@ QSizeF PanelizerInteractiveDialog::probeBoardSize(const QString & fzzPath)
 	// Cache hit: never re-open the same .fzz twice in one session.
 	if (m_boardSizeCache.contains(fzzPath)) return m_boardSizeCache.value(fzzPath);
 
-	QSizeF result(50.0 * kMmToIn, 30.0 * kMmToIn); // legacy fallback
+	// Empty == unknown. Inventing 50x30 mm here silently laid out a
+	// plausible but wrong-size panel; callers must treat empty as "refuse
+	// and say why" (see reseedEditor + runPanelize).
+	QSizeF result;
 
 	FApplication * fapp = qobject_cast<FApplication*>(qApp);
 	QFileInfo fi(fzzPath);
@@ -695,9 +698,25 @@ void PanelizerInteractiveDialog::reseedEditor()
 	const QList<PanelizerEngine::SourceBoard> sources = currentSources();
 	const PanelizerEngine::PanelSpec spec = currentPanelSpec();
 
-	const QSizeF boardMm  = probeBoardSize(m_currentSketchPath) * kInToMm;
+	const QSizeF boardIn  = probeBoardSize(m_currentSketchPath);
+	const QSizeF boardMm  = boardIn * kInToMm;
 	const QSizeF panelMm(m_panelWidth->value(), m_panelHeight->value());
 	const double borderMm = m_border->value();
+
+	// A board we cannot measure is not a board we can lay out. Seeding a
+	// guessed footprint would draw a tidy, wrong panel AND validate the
+	// user's arrangement against that same wrong box — a green light on a
+	// layout that does not exist. Refuse and say what to do instead.
+	if (boardIn.isEmpty()) {
+		if (m_statusLabel) {
+			m_statusLabel->setText(
+				tr("Could not measure the board outline of %1. Save the sketch "
+				   "(it needs a board outline on the PCB view) and reopen the panelizer.")
+					.arg(QFileInfo(m_currentSketchPath).fileName()));
+			m_statusLabel->setStyleSheet(QStringLiteral("color:#a00000;"));
+		}
+		return;
+	}
 
 	// Total number of physical board instances we must show on the canvas.
 	int total = 0;
@@ -795,9 +814,21 @@ void PanelizerInteractiveDialog::onGenerate()
 
 	m_generatedOnce = true;
 	m_saveButton->setEnabled(true);
-	m_statusLabel->setText(tr("✔ Generated %1 Gerber files into %2")
-		.arg(files.size()).arg(m_lastOutputDir));
-	m_statusLabel->setStyleSheet(QString());
+	if (m_lastWarnings.isEmpty()) {
+		m_statusLabel->setText(tr("✔ Generated %1 Gerber files into %2")
+			.arg(files.size()).arg(m_lastOutputDir));
+		m_statusLabel->setStyleSheet(QString());
+	} else {
+		// Amber, not green: the files exist, but something in the bundle
+		// did not come out as production content and the user has to see
+		// that here rather than at the fab.
+		m_statusLabel->setText(tr("⚠ Generated %1 files into %2 — %3 warning(s), see details")
+			.arg(files.size()).arg(m_lastOutputDir).arg(m_lastWarnings.size()));
+		m_statusLabel->setStyleSheet(QStringLiteral("color:#a06000;"));
+		QMessageBox::warning(this, tr("Panelize"),
+			tr("The panel was written, but with warnings:\n\n%1")
+				.arg(m_lastWarnings.join("\n")));
+	}
 }
 
 bool PanelizerInteractiveDialog::runPanelize(QStringList & outFiles, QString & outErr)
@@ -821,6 +852,22 @@ bool PanelizerInteractiveDialog::runPanelize(QStringList & outFiles, QString & o
 		outErr = tr("The arrangement is out of sync with the board list.\n"
 		            "Click Auto-arrange, then try Generate again.");
 		return false;
+	}
+
+	// Every instance needs a measured footprint before a panel can be cut
+	// around it: both separationSvg() and the fab renderers key off
+	// source.boardSizeInches, so an empty one produces a plausible-looking
+	// bundle whose separation geometry belongs to a zero-size board. This
+	// catches the blended-in board whose outline could not be probed —
+	// the primary board is already gated in reseedEditor().
+	for (const PanelizerEngine::SourceBoard & sb : flat) {
+		if (sb.boardSizeInches.width() <= 0 || sb.boardSizeInches.height() <= 0) {
+			outErr = tr("Could not measure the board outline of %1.\n\n"
+			            "Open it in Fritzing and confirm it has a board outline on the "
+			            "PCB view, then try Generate again.")
+			            .arg(QFileInfo(sb.fzzPath).fileName());
+			return false;
+		}
 	}
 
 	// The fit gate lives HERE, at Generate — not on the arrange view. If
@@ -864,5 +911,6 @@ bool PanelizerInteractiveDialog::runPanelize(QStringList & outFiles, QString & o
 
 	outFiles = result.gerberFiles;
 	m_lastOutputDir = result.gerberDir;
+	m_lastWarnings  = result.warnings;   // shown by onGenerate on success
 	return true;
 }

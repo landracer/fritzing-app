@@ -1006,6 +1006,13 @@ FabExporter::Result FabExporter::exportFromPanel(
 			}
 			if (ok) r.written << outPath;
 		}
+		// Say it out loud: what is on disk is a frame, not a panel. A
+		// placeholder layer is valid RS-274X that any ingest will accept
+		// silently — which is exactly why an empty copper layer would
+		// otherwise travel all the way to the fab unnoticed.
+		r.warnings << QObject::tr("FabExporter: per-board rendering did not complete, so the "
+								  "copper / silkscreen / mask layers in this bundle are empty "
+								  "placeholders, not production output");
 	}
 
 	// 5) BOM + CPL CSVs.
@@ -1020,7 +1027,11 @@ FabExporter::Result FabExporter::exportFromPanel(
 		r.written << QDir(r.productionDir).filePath("gerber/" + spec.projectName + "-job.gbrjob");
 	}
 
-	r.success = true;
+	// Success reflects what is actually on disk. renderRealPanelLayers() is
+	// what turns each source .fzz into real copper/silk/mask; if it did not
+	// complete, the bundle is a frame plus placeholders and must be
+	// reported as a failure even though every file wrote cleanly.
+	r.success = realOK;
 	DebugDialog::debug(QString("FabExporter: emitted %1 files to %2")
 	                   .arg(r.written.size()).arg(r.productionDir),
 	                   DebugDialog::Info);

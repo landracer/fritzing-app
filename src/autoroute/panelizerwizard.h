@@ -152,6 +152,11 @@ private:
     bool m_previewRendered;       // true once runPanelize has populated preview
     QString m_currentSketchPath;
     QString m_lastOutputDir;      // remembered for the final accept() message
+    QStringList m_lastWarnings;   // non-fatal Result.warnings from the last
+                                  // runPanelize(); shown on the success path,
+                                  // because a warning nobody sees is a warning
+                                  // that did not happen (placeholder layers,
+                                  // skipped BOM rows, ...)
     QSizeF  m_cachedBoardSizeInches; // empty until first probedBoardSizeInches() call
     // Reused non-modal preview window for the interactive "Generate"
     // loop. Created lazily by generateInteractivePreview(); cleared via

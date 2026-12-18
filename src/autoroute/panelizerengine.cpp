@@ -20,37 +20,25 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "panelizerengine.h"
 #include "panelizerseparators.h"
-#include "../svg/fabexporter.h"
 
-// Final destination: src/autoroute/panelizerengine.cpp
-// Staged in: src/panelizer/panelizerengine.cpp
-
-#include "../debugdialog.h"
-#include "../mainwindow/mainwindow.h"
-#include "../items/resizableboard.h"
-#include "../items/moduleidnames.h"
-#include "../utils/textutils.h"
-#include "../utils/graphicsutils.h"
-#include "../utils/folderutils.h"
-#include "../referencemodel/referencemodel.h"
-#include "../fapplication.h"
+// This TU is the PURE half of the engine: geometry only, no file IO, no
+// FApplication, no MainWindow, no FabExporter. That is deliberate — it is
+// what lets tests/auto/test_panelizer link and golden-test layout() and
+// separationSvg() headless (the emitting half lives in
+// panelizerengine_emit.cpp). Do not add an app-spine include here: the
+// moment you do, the engine goldens become unbuildable and the layout
+// maths goes back to being untested. See AGENTS.md §1b(8).
 
 #include "binpacking/GuillotineBinPack.h"
 #include "binpacking/Rect.h"
 
-#include <QFile>
-#include <QDomDocument>
-#include <QDomElement>
-#include <QDir>
-#include <QTemporaryDir>
+#include <QFileInfo>
 #include <qmath.h>
-#include <limits>
 #include <algorithm>
 #include <cmath>
 
 // ======================================================================
-// Internal helpers — these wrap the legacy Panelizer API to ensure
-// byte-identical output for the PR #1 golden-checksums test.
+// Internal helpers
 // ======================================================================
 
 namespace PanelizerEngine {
@@ -122,10 +110,23 @@ namespace PanelizerEngine {
  * 3. Translate the packed integer rectangles back to panel-local
  *    inches (offset by the border) and record rotation.
  *
- * Rotation: RectBestAreaFit only rotates a board when it would not
- * otherwise fit, so a reported rotation is a genuine necessity. If the
- * source forbids rotation (allowRotate90 == false) the layout fails
- * rather than silently rotating the board.
+ * Rotation: the packer is told whether each board may be rotated at all
+ * (SourceBoard::allowRotate90 is passed through as the packer's
+ * allowsFlip), so an unrotated board is never placed sideways. Note two
+ * things this replaced: (a) the old comment claimed RectBestAreaFit
+ * "only rotates when it would not otherwise fit" — false, it rotates
+ * whenever rotation improves the fit score; and (b) rotation used to be
+ * *inferred* from the returned rectangle's dimensions after the insert,
+ * which cannot be honoured (the free rects are already split) and is
+ * ambiguous for a square board, where rotation changes the artwork but
+ * not the footprint. A square is therefore always reported unrotated,
+ * which is a sound packing either way.
+ *
+ * Board geometry: an unknown board size is a hard error, not a default.
+ * Substituting a plausible size lays out a plausible-looking panel at
+ * the wrong geometry, and a wrong-size panel shipped to a fab costs real
+ * money. Callers must resolve real geometry (see
+ * PanelizerInteractiveDialog::probeBoardSize) before calling layout().
  *
  * Coordinates are in inches throughout, converted to mils only for the
  * packer and back again immediately afterwards.
@@ -156,14 +157,19 @@ bool layout(const QList<SourceBoard>& sources,
         const SourceBoard& source = sources[i];
         LegacyPanelItem item = sourceToLegacy(source, i);
 
-        // Determine board size — for now, use a default if we can't load
-        // TODO: extract actual board size from .fzz or open window
-        if (source.boardSizeInches.width() > 0 && source.boardSizeInches.height() > 0) {
-            item.boardSizeInches = source.boardSizeInches;
-        } else {
-            // Default 100x100mm board (3.94x3.94 inches)
-            item.boardSizeInches = QSizeF(3.94, 3.94);
+        // Determine board size. An unknown size fails the layout: see the
+        // function header for why a default here is not a kindness.
+        if (source.boardSizeInches.width() <= 0 || source.boardSizeInches.height() <= 0) {
+            if (errorOut) {
+                *errorOut = QObject::tr(
+                    "Could not determine the board size for %1. "
+                    "Open the board in Fritzing, or save it, so its outline can be measured.")
+                    .arg(source.fzzPath.isEmpty() ? QObject::tr("the current sketch")
+                                                  : QFileInfo(source.fzzPath).fileName());
+            }
+            return false;
         }
+        item.boardSizeInches = source.boardSizeInches;
 
         // Add all copies to the legacyItems list
         for (int c = 0; c < source.copies; ++c) {
@@ -216,7 +222,7 @@ bool layout(const QList<SourceBoard>& sources,
     // usable-area budget. Pack largest-area boards first.
     const double gutter = spec.gutterInches;
 
-    struct Cand { int idx; int w, h; };
+    struct Cand { int idx; int w, h; bool allowRotate90; };
     QList<Cand> work;
     work.reserve(legacyItems.size());
     for (int i = 0; i < legacyItems.size(); ++i) {
@@ -224,6 +230,7 @@ bool layout(const QList<SourceBoard>& sources,
         c.idx = i;
         c.w = toUnits(legacyItems[i].boardSizeInches.width()  + gutter);
         c.h = toUnits(legacyItems[i].boardSizeInches.height() + gutter);
+        c.allowRotate90 = remainingSources[i].allowRotate90;
         work.append(c);
     }
     std::sort(work.begin(), work.end(), [](const Cand & a, const Cand & b) {
@@ -236,7 +243,8 @@ bool layout(const QList<SourceBoard>& sources,
         rbp::Rect packed = binPack.Insert(
             c.w, c.h, /*merge*/ true,
             rbp::GuillotineBinPack::RectBestAreaFit,
-            rbp::GuillotineBinPack::SplitMinimizeArea);
+            rbp::GuillotineBinPack::SplitMinimizeArea,
+            /*allowsFlip=*/ c.allowRotate90);
 
         // A zero-area result means the board did not fit anywhere.
         if (packed.width == 0 || packed.height == 0) {
@@ -251,23 +259,18 @@ bool layout(const QList<SourceBoard>& sources,
             return false;
         }
 
-        // The packer swaps width/height when it rotates the rectangle.
-        const bool rotated = (packed.width != c.w);
-        if (rotated && !remainingSources[c.idx].allowRotate90) {
-            if (errorOut) {
-                *errorOut = QObject::tr("Board %1 only fits when rotated 90\u00b0, "
-                                        "but rotation is disabled for it")
-                                .arg(item.boardName);
-            }
-            return false;
-        }
-
-        // packed.(x,y) is the top-left of the inflated rect; the board's
-        // own top-left coincides with it because the gutter pads the far
-        // edges. Shift back into panel-local inches past the border.
+        // The packer swaps width/height only when it rotates, and it is
+        // now permitted to rotate only when the source allows it, so
+        // there is no "it rotated anyway" branch left to handle: a board
+        // with allowRotate90 == false is inserted with allowsFlip ==
+        // false and cannot come back sideways. A square board reads
+        // unrotated either way — its footprint is identical, so reporting
+        // the packer's arbitrary tie-break would rotate the artwork for
+        // no geometric gain (and the old dimension test could not have
+        // told the two apart, which is what this replaces).
         item.x = spec.borderInches + packed.x / kUnitsPerInch;
         item.y = spec.borderInches + packed.y / kUnitsPerInch;
-        item.rotate90 = rotated;
+        item.rotate90 = (packed.width != c.w);
     }
 
     // == Step 3: Convert results to PlacedBoard ==
@@ -312,114 +315,6 @@ QString separationSvg(const QList<PanelizerEngine::PlacedBoard*>& items,
 		return PanelizerSeparators::mouseBiteSvg(items, spec, sep);
 	}
 	return QString();
-}
-
-/**
- * @brief Gerber emission implementation.
- *
- * Pattern: copy from MainWindow::exportToGerber() in
- * src/mainwindow/mainwindow_export.cpp#L1644.
- *
- * 1. For each PlacedBoard, call GerberGenerator::exportToGerber()
- *    with the placed board's ModelPart.
- * 2. Append synthetic elements:
- *    - V-cut lines → .gko layer
- *    - Mouse-bite holes → .txt drill layer
- *    - Mouse-bite slots → .gko layer
- *    - Fiducials → top copper + top soldermask
- *    - Tooling holes → .txt drill layer
- * 3. If savePanelFzz, create synthetic .fzz with PanelBoardItem.
- *
- * NOTE: This must run on the main thread (QGraphicsScene is not
- * thread-safe). Use ProcessEventBlocker for long phases.
- */
-PanelizerEngine::Result emitPanel(const QList<PanelizerEngine::PlacedBoard*>& laidOut,
-            const PanelizerEngine::PanelSpec&         spec,
-            const PanelizerEngine::SeparationSpec&    sep,
-            const PanelizerEngine::ExtrasSpec&        extras,
-            const QString&           outputDir,
-            FApplication*            app)
-{
-	// NOTE: Minimal first-stage emitter. Writes the separation +
-	// extras SVG artifacts into outputDir so the user can verify
-	// V-cut / mouse-bite geometry in any viewer.
-	//
-	// TODO(landracer): full GerberGenerator integration per board.
-	// See MainWindow::exportToGerber() in mainwindow_export.cpp for
-	// the pattern.
-	(void)app;
-	PanelizerEngine::Result result;
-
-	if (laidOut.isEmpty()) {
-		result.warnings << QObject::tr("emitPanel: no placed boards");
-		return result;
-	}
-
-	QDir dir(outputDir);
-	if (!dir.exists() && !dir.mkpath(".")) {
-		result.warnings << QObject::tr("emitPanel: cannot create output dir %1").arg(outputDir);
-		return result;
-	}
-
-	// Separation geometry → panel_separation.svg
-	const QString sepSvg = separationSvg(laidOut, spec, sep);
-	if (!sepSvg.isEmpty()) {
-		QFile f(dir.filePath("panel_separation.svg"));
-		if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-			f.write(sepSvg.toUtf8());
-			f.close();
-		} else {
-			result.warnings << QObject::tr("emitPanel: cannot write panel_separation.svg");
-		}
-	}
-
-	// Extras (fiducials + tooling holes) → panel_extras.svg
-	QString extrasSvg;
-	if (extras.addFiducials) {
-		extrasSvg += PanelizerSeparators::fiducialSvg(spec,
-			extras.fiducialDiameterMils, extras.fiducialClearMils);
-	}
-	if (extras.addToolingHoles) {
-		extrasSvg += PanelizerSeparators::toolingHoleSvg(spec,
-			extras.toolingHoleDiameterInches);
-	}
-	if (!extrasSvg.isEmpty()) {
-		QFile f(dir.filePath("panel_extras.svg"));
-		if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-			f.write(extrasSvg.toUtf8());
-			f.close();
-		}
-	}
-
-	// Composite the full production bundle (Edge_Cuts.gbr + .drl +
-	// placeholder copper/silk/mask + BOM/CPL + .gbrjob) via FabExporter.
-	// NOTE: sketchBoard / sketchWidget are null in this code path because
-	// emitPanel does not yet load the synthetic panel sketch. PR #G6
-	// will surface them so per-board copper rendering can land.
-	{
-		FabExporter exporter;
-		FabExporter::Spec fspec;
-		fspec.profile     = FabExporter::JLCPCB;
-		fspec.projectName = QFileInfo(outputDir).fileName();
-		if (fspec.projectName.isEmpty()) fspec.projectName = QStringLiteral("panel");
-		fspec.outputDir   = outputDir;
-		FabExporter::Result fr = exporter.exportFromPanel(
-			laidOut, spec, sep, extras,
-			/*sketchBoard=*/nullptr, /*sketchWidget=*/nullptr, fspec);
-		result.gerberFiles  = fr.written;
-		result.warnings.append(fr.warnings);
-		if (!fr.success) {
-			result.warnings << QObject::tr("emitPanel: FabExporter bundle failed");
-		}
-		// Prefer the production gerber directory over the artifact dir.
-		if (!fr.productionDir.isEmpty()) {
-			result.gerberDir = QDir(fr.productionDir).filePath("gerber");
-		} else {
-			result.gerberDir = dir.absolutePath();
-		}
-	}
-	result.success = true;
-	return result;
 }
 
 } // namespace PanelizerEngine
