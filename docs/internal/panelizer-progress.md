@@ -4,6 +4,14 @@
 > we, where are we going" file for the panelizer / Gerber-preview
 > effort. Update at the end of every working session. Newest-first.
 
+> **⚠️ Entries are dated snapshots and are never rewritten — so read the date before you trust the file
+> names.** The parts-editor entries in this log describe the **self-paint stack**
+> (`peselfpaintitem` / `peitemplan` / `peprimitivegeom` / `petransform` / `pepath`), **all of which has since
+> been deleted**; the editor now runs on the typed-tree engine `src/partseditor/peengine/*`. Suite counts
+> quoted inside old entries ("all 15 test suites green", "17 suites", …) are that session's snapshot — the
+> current count is **18** (`tests/auto/auto.pro` is the only authority, AGENTS §5). **Live parts-editor
+> status, open list and next slices: `docs/design/pe-engine-rewrite.md` §6.0.**
+
 ---
 
 ## 2026-11-13 — Session 40 (R1 landed + data-loss recovery verified; committed to protect the spine)

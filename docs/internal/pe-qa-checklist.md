@@ -1,79 +1,136 @@
-# Parts Editor — hands-on QA checklist (R3 + R6)
+# Parts Editor — hands-on QA checklist
 
-Run the app, then work **top to bottom** — Q1 gates everything else. Report each line as
-`PASS / FAIL / can't tell`, and for FAIL add what you saw plus the debug log (see "Getting a log").
+> **Refreshed 2026-12-17** against the typed-tree engine (`src/partseditor/peengine/*`) and the connector
+> linker. The previous version tested the *self-paint* stack (`PEItemPlan` / `PESelfPaintItem`) that has since
+> been deleted, and its "17 suites" baseline is obsolete. Current status and open list:
+> **`docs/design/pe-engine-rewrite.md` §6.0.**
+>
+> Work top to bottom; Q1 gates the rest. Report each line `PASS / FAIL / can't tell`, and for FAIL add what you
+> saw plus the debug log. **Anything under "Known gaps" is expected — do not file it as new.**
 
-## 0. Build & run
+## 0. Build & run — read this before you spend an hour on a phantom
 
 ```sh
 cd /home/sysadmin/Documents/git/fritzing-app
-mkdir -p build-run && cd build-run
-qmake6 ../phoenix.pro && make -j"$(nproc)"
+mkdir -p build && cd build && qmake6 ../phoenix.pro && make -j"$(nproc)"
 ./Fritzing -debug /tmp/fz.txt
 ```
 
-`-debug <file>` writes a **real log file** — use it every session. (`qWarning` output is swallowed on
-this machine, so the dialog/console is not enough; the `-debug` file is.)
+- **Run `./build/Fritzing`, not `/usr/bin/Fritzing` and not a desktop launcher.** The system package here
+  predates the whole parts-editor line, and a stale binary has already produced several false reports.
+  Sanity check: `nm -C ./Fritzing | grep -c graphicIdsForView` must be >= 1.
+- `-debug <file>` writes a real log (`qWarning()` does not reach a terminal here). There is also a default
+  route with no flag: with Help ▸ "Enable debugging log" on, the app appends to
+  `~/.local/share/Fritzing/Fritzing/debug.txt`, which records the exact `.fzp` and per-view svgs of the last
+  session — that is how a "on my part" report gets identified.
 
-## 1. Getting the Parts Editor open ← the thing that was "missing"
+## 1. Open the Parts Editor
 
-There is **no toolbar button and no main-menu entry.** The new editor has exactly two entrances:
+Two entrances, both opening a **separate window** titled after the part (nothing changes in the main window,
+so it can feel like the click did nothing):
 
 | # | Where | Exact label |
 |---|-------|-------------|
-| A | **Parts bin** (the dock with the part tabs) → right-click a part | `Edit Part (new parts editor)...` |
-| B | **Sketch canvas** → click a part to select it → right-click the **Part** menu | `Edit (new parts editor)` |
+| A | Parts bin dock → right-click a part | `Edit Part (new parts editor)...` |
+| B | Sketch canvas → select a part → right-click ▸ Part | `Edit (new parts editor)` |
 
-Both open a **separate window** titled after the part — it does not open in the current window, and
-nothing in the main window changes, which is why it can feel like the click did nothing.
+> **Q1.** Open `parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp` (RJ45 Jack). → *PASS if a window appears
+> with 7 tabs:* `Breadboard  Schematic  PCB  Icon  Metadata  Connectors  Links`, **and a dock titled
+> `Connector Linker` is visible without you asking** (default-on; an explicit hide is remembered).
 
-The parts bin is the dock with the tabbed part palettes (Mine / Core /_contrib …) — usually docked on the
-left. If you cannot see it, **View ▸ Show Parts Bin Icon View** makes it icon-shaped and easier to spot.
-Note the label difference between the two entrances (one has `...`, one does not) — that is real, both
-reach the same editor.
+## 2. Render sanity (tab by tab, editing nothing)
 
-> **Q1.** Open a part in the new editor. → *PASS if a new window appears with tabs:*
-> `Breadboard  Schematic  PCB  Icon  Metadata  Connectors`.
+| # | Check | PASS looks like |
+|---|-------|-----------------|
+| **Q2** | Every view tab | Each draws artwork — none blank. |
+| **Q3** | **PCB drill holes** | Plated through-holes are **annuli with a see-through middle**, not solid discs (recolouring once forced a fill onto `fill="none"` pads). |
+| **Q4** | **Schematic text** | Reference/label text is visible. Schematics are authored in mm (`font-size='0.88'`), and this used to draw *nothing*, silently. |
+| **Q5** | Copper colour | Top copper reads `#fdde68`-ish, bottom `#f9a435`-ish — recoloured for display only. Breadboard/schematic/icon keep authored colours. |
+| **Q6** | Open, change nothing, Ctrl+S | The file on disk is byte-identical (no colour bake, no geometry rewrite). |
 
-## 2. R6 — Metadata / Icon / Schematic were blank
+## 3. Measurement chrome
 
-| # | Do this | PASS looks like |
-|---|---------|-----------------|
-| **Q2** | Click the **Metadata** tab, immediately, without editing anything | Fields are **already filled in** (title, author, family, tags…). Before this fix the tab was *completely empty* until you edited a field. |
-| **Q3** | Click the **Icon** tab | A vector graphic is drawn (not a blank page). |
-| **Q4** | Click the **Schematic** tab | The schematic graphic is drawn. |
-| **Q5** | Click the **PCB** and **Breadboard** tabs | Both draw. Copper is in the part's authored colour, not a recoloured one. |
-| **Q6** | **Close** the editor window | **The app does not crash.** (This was the reported crash — root cause found & fixed.) |
+| # | Check | PASS looks like |
+|---|-------|-----------------|
+| **Q7** | Rulers | Top + left strips with ticks, numbers, a unit badge, an origin crosshair at svg (0,0), and a thin **black** cursor tick that does not fatten with zoom. |
+| **Q8** | View ▸ Show Rulers off/on | Vanishes / reappears; survives a restart. |
+| **Q9** | Select a shape | Status-bar **X / Y / W / H** show its box; type a new X → it moves exactly that far; one Ctrl+Z puts it back. |
+| **Q10** | Units selector (px / in / mm / mil) | Readout, fields and ruler numbers change together; persisted. |
+| **Q11** | `grid: 10 mil` | A lattice is actually **drawn** at that pitch (it used to be invisible) and drag-snaps to it. Zoom past ~4 device px of real spacing and it goes quiet instead of smearing. |
 
-If **Q4 alone** fails while Q3/Q5 pass, that is a *new* bug — say so, it is not the old one.
+## 4. Select and edit (all of this is undoable)
 
-## 3. R3 — drag-in alignment guides
+| # | Check | PASS looks like |
+|---|-------|-----------------|
+| **Q12** | Click a **thin line** (resistor edge, outline) | It selects — hairlines are clickable. |
+| **Q13** | Click a **`<text>`** label | Status bar shows content / size / face / colour, and all four are editable. |
+| **Q14** | Drag; then resize grips; then a `<path>`'s node grips | Each works; **one Ctrl+Z reverts a whole drag as one step**, not incrementally. |
+| **Q15** | Stroke width field | Thickness changes live; undo restores the authored width; no stale repaint left behind. |
+| **Q16** | Move selection to another layer (silkscreen ↔ copper) | Colour and electrical role change with it; undo restores the original parent group **and** index. |
 
-Status bar of the editor window now has a **`Snap`** button (checked = on) and a **`grid: …`** box.
+## 5. Authoring
 
-| # | Do this | PASS looks like |
-|---|---------|-----------------|
-| **Q7** | PCB tab, drag one pad near the edge of another pad | A **thin red line** appears while dragging, and the dragged pad **clicks into alignment**. The line is gone when you release. |
-| **Q8** | Drag so a pad's **centre** lines up with another pad's centre | Red line at the centre, snaps. |
-| **Q9** | Set `grid: 10 mil`, drag a pad | Pad **also** snaps to a 10-mil lattice (red line even with no other pad nearby). |
-| **Q10** | Set `grid: off`, uncheck **Snap** | No red lines, pad follows the cursor freely. Re-check → guides return. |
-| **Q11** | Mid-drag (button held down), flip **Snap** off | The red line **disappears at once** — it must not linger showing a stale position. |
-| **Q12** | Zoom in/out (if available) or resize the window, then drag | The red line stays **thin** (it should not fatten with zoom). |
-| **Q13** | Drag something, then **Ctrl+Z** | The move (and only the move) is undone. |
-| **Q14** | Restart the app, reopen the editor | `Snap` / `grid:` come back **as you left them** (they are saved preferences). |
+| # | Check | PASS looks like |
+|---|-------|-----------------|
+| **Q17** | Tools ▸ New … onto a named layer (e.g. copper0) | The shape lands **in that layer group**, never at the `<svg>` root; an unknown layer is refused, not mis-filed. |
+| **Q18** | Delete / Duplicate / Insert SVG | Each works and each is **undoable** — Ctrl+Z removes exactly what was added; a duplicate restores in place with no stray copies left in the saved file. |
+| **Q19** | File ▸ New Part | Starts from the shipped template, marked unsaved; File ▸ Save falls through to Save-As. |
+| **Q20** | File ▸ Save As… on an existing name | Defaults to a de-collided sibling `name-01.svg`; re-saving advances the counter instead of stacking `-01-01`. |
+| **Q21** | File ▸ Save as **New Part** | Copies every view svg to de-collided siblings and renews the `moduleId` **attribute**; the original on disk is untouched. |
+| **Q22** | Edit something, click the window **X** | Save / Discard / Cancel prompt — consulted per tab, so another tab's edits cannot be silently dropped. |
 
-## 4. Also worth a look while you're in there
+## 6. The connector linker (the part most worth your eyes)
 
-- **Q15** Drag a pad off-canvas / onto another, then **Ctrl+S**: does the file survive reopening?
-- **Q16** Two PE windows open at once — do the Snap/grid toggles behave sanely in both?
-- **Q17** Anything that crashes: note **what you clicked immediately before**.
+| # | Check | PASS looks like |
+|---|-------|-----------------|
+| **Q23** | **Highlight on every view** | Right-click a connector row → an amber ring on **Breadboard, Schematic and PCB**. On the RJ45 the PCB ring must land on the copper **`connectorNpad`** graphic, not on an invented dot. |
+| **Q24** | A part whose copper is `pin`-named | Open `parts/core/resistor.fzp`: the ring lands on `connectorNpin`. **Both naming families must work** — that asymmetry was the bug. |
+| **Q25** | A connector with no graphic in this view | The row offers **"Place pin here"** and the canvas draws **no** ring — an honest missing, not a made-up marker. |
+| **Q26** | "Place pin here" → click the canvas | Cursor becomes a crosshair; the click writes the pad **and** the declared anchor exactly there; the row clears; the ring lands on what was just drawn. |
+| **Q27** | Press **Escape** while armed | Placement cancels, and the **next** click must not be a belated pin. |
+| **Q28** | The per-tab chip ("N links need placing") | Counts that view only, and is hidden at zero. |
+| **Q29** | Links tab → realize/fix all | Pins are placed apart (never stacked on one pixel), only the requested view is touched, and the two copper declarations sharing one svgId collapse to one graphic. |
+| **Q30** | Add a connector (Connectors tab ▸ +) | New rows appear in the linker as unrealized, the status bar nudges you, and the declared `<p svgId>` is stamped. |
 
-## 5. What I already know vs. what I need from you
+## 7. App-wide fixes carried by this branch
 
-**Proven here** (so don't spend time re-checking): the crash's exact line (`delete m_undoShortcut` in
-`MainWindow::~MainWindow`) was reproduced and the fix A/B-tested — SIGSEGV without it, clean exit with it.
-Snap guides + grid were pixel-verified headless against a real part. All 17 test suites green.
+| # | Check | PASS looks like |
+|---|-------|-----------------|
+| **Q31** | Launch with a `parts.db` present | **No** "Unable to find N part(s)" modal blocking startup. The log instead shows `loaded application part 'v5NetLabelModuleID' … (absent from the parts database)` ×3. |
+| **Q32** | Core Parts bin after that launch | No missing-part symptoms for those three ids. |
+| **Q33** | Open and close several PE windows | No crash (a real wild-pointer `delete` in `~MainWindow`, found and fixed). |
+| **Q34** | Switch tabs on the RJ45 | Tens of milliseconds per tab — no multi-second freeze (the PCB tab once took 51 s). |
 
-**Only you can say:** whether the guides *feel* right — snapping that is technically correct but fires
-too eagerly is a real usability bug that no headless test will catch, and Q7–Q9 are the ones I most want
-your judgement on.
+## 8. Machine-checkable numbers, if you'd rather not eyeball it
+
+```sh
+PE_BENCH_FZP=$PWD/parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp \
+PE_BENCH_TABS=/tmp/bench.txt PE_BENCH_ROUNDS=1 ./build/Fritzing
+# plus PE_BENCH_HIGHLIGHT=1 PE_BENCH_SHOTS=/tmp/hl  -> OFF/ON grab pair per view tab; diff the pair
+```
+
+Expect per-tab repaint 0–44 ms, **no `GAP` lines, no `MODAL` lines**, and a non-zero PCB diff. Diff the pair;
+never count amber in a single shot (pcb copper sits within a few channel units of the ring colour).
+
+## 9. Known gaps — expected, please do not file as new
+
+1. **Placing / realizing links is not undoable.** Ctrl+Z will neither add nor remove a placed pin. Every
+   other authoring operation *is* undoable.
+2. **Rulers can vanish under the artwork** at high zoom — the chrome paints in `drawBackground`, so art
+   covering the viewport edge hides the ruler there.
+3. **A `.fzp`-only edit** (metadata, connector count, with no svg left dirty) has no save prompt of its own;
+   `closeEvent` consults the per-view svg editors.
+4. The dock's exact live appearance and the literal dock → canvas gesture have not been eyeballed by a human;
+   both are verified at the handler level only.
+
+## 10. Already proven headlessly — don't re-check these
+
+18/18 suites green, 4,636 lines of parts-editor goldens alone (`test_peengine` 76, `test_pesvgeditor` 78,
+`test_pealign` 26, …) — including the highlight across both naming families
+(`highlight_ringsTheLinkedGraphicInEveryView`), declared-id authoring
+(`place_createsTheGraphicTheFzpDeclares`), undo round-trips for every existing-node and structural kind, and
+the ruler sizing contract (`rulerLabelsStayLegibleAndBoundedAtHighZoom`).
+
+**Only a human can say** whether it *feels* right: a ring that is geometrically correct but easy to miss, a
+snap that fires too eagerly, a dock that is in the way. Those are the Q7–Q11 and Q23–Q30 rows with a person in
+the loop.

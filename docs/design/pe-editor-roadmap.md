@@ -1,5 +1,12 @@
 # Parts Editor — feature roadmap (the "make it useful" build file)
 
+> **⛔ SUPERSEDED as a queue (2026-12-17) — the roadmap below was walked and shipped.** This file still says
+> "the sole-renderer spine is DONE … work the remaining slices (R3/R4/R5/R6)". Every R-item listed here has
+> since landed, and the renderer it describes (`PEItemPlan` / `PESelfPaintItem` / `PEPrimGeom`) was then
+> **deleted** and replaced by the typed-tree engine `src/partseditor/peengine/*`. Treat §0–§n below as the
+> history of what was asked for, not what is outstanding.
+> **Live status and the real open list: `docs/design/pe-engine-rewrite.md` §6.0.**
+
 > **Read me first (fresh session).** The sole-renderer Parts Editor spine is DONE and green: it renders each view's
 > SVG through the self-paint itemizer, and select/move/undo/redo/save round-trip. **R1 resize-that-actually-resizes is
 > DONE. R2 measurement/units is DONE** (px/in/mm/mil readout of the selection box + cursor, a real pinned preference,

@@ -242,10 +242,12 @@ the owned DOM tree; `clone` for insert/remove). No id re-resolution, so no colli
   are reversible. **Caveat:** the link-layer authoring path (§6c bulk `realizeAll`, §6d click-to-place) still
   writes raw DOM and lands via `reloadFromDocument()` → `load()`, which clears history — see §6.0 item 1.
   Not ported / still open from the original list: mismatch-validation and the font-fix dialog.
-- **S9 — delete the old stack (DONE except one file).** `peselfpaintitem.*`, `peitemplan.*`,
-  `peprimitivegeom.*` and `petransform.*` are gone from disk and from `pri/partseditor.pri`.
-  **`pepath.{h,cpp}` survived the sweep** — it is still compiled into the app and referenced by one
-  `test_pesvgeditor` round-trip golden; retire the pair together (§6.0 item 3).
+- **S9 — delete the old stack (DONE).** `peselfpaintitem.*`, `peitemplan.*`, `peprimitivegeom.*`,
+  `petransform.*` — and finally `pepath.{h,cpp}`, retired 2026-12-17 together with the four `pePath_*` goldens
+  that were the only thing still exercising it — are gone from disk, from `pri/partseditor.pri` and from the
+  test `.pro`. The engine never called `PEPath` (it decodes through `SVGPathLexer/Parser` + a symStack fold in
+  `pegeom`, pinned by the `path_*` engine goldens), so those four green tests were coverage that could not
+  fail for any live reason. §6.0 records the detail.
 
 **Rule for every slice:** port the relevant old goldens to the new code path and keep the aggregate
 suite green on a **fresh** build (AGENTS.md §5). Do NOT wire a slice into the app until its unit
@@ -294,7 +296,7 @@ deleted from disk and from `pri/partseditor.pri`.
 | S6 undo (`peundo`) | DONE |
 | S7 DOM-mirror keystone + `PEModel` + **widget & shell wiring** | DONE |
 | S8 authoring — create / delete / duplicate / insert / layer-move / new part / import / save-as-variant / connectors + terminals | DONE (its only real remainder is item 1 below) |
-| S9 delete the old stack | DONE except `pepath.{h,cpp}`, still compiled and referenced by one `test_pesvgeditor` golden |
+| S9 delete the old stack | DONE — sweep completed 2026-12-17: `pepath.{h,cpp}`, the last file left, is gone with the four goldens that exercised it |
 | render correctness, the link layer, the per-view linker | DONE — §6b–§6f |
 
 **Undo coverage — stated exactly, because several lines further down are out of date.**
@@ -308,29 +310,62 @@ layer-move undo/redo test. **The one authoring path still outside undo is the co
 `PELink::realizeAll` path lands through `reloadFromDocument()` → `PEModel::load()`, which clears history.
 Any sentence below that says "reversible create/delete is S8" was written before those kinds landed.
 
-**Verification.** 18/18 suites green (`tests/auto/auto.pro`): `test_peengine` 76, `test_pesvgeditor` 82,
+**Verification.** 18/18 suites green (`tests/auto/auto.pro`): `test_peengine` 76, `test_pesvgeditor` 78,
 `test_pealign` 26, `test_peviewwriter` 8, `test_peunits` 13, `test_peviewlayermap` 11, `test_pedfault` 7,
-`test_panelizer` 6, `test_gerberpreview` 8, plus the 9 Boost suites. App-level: the env-gated tab bench in
+`test_panelizer` 6, `test_gerberpreview` 8, plus the 9 Boost suites — 4,636 lines of parts-editor goldens in
+`test_peengine` + `test_pesvgeditor` alone. App-level: the env-gated tab bench in
 `docs/design/pe-performance-guardrails.md` drives the real `PEMainWindow` through the real event loop —
 per-tab repaint 0–44 ms, no starvation `GAP`, no `MODAL` — and `PE_BENCH_HIGHLIGHT=1 PE_BENCH_SHOTS=<dir>`
-proves the §6f highlight fix on a live screen.
+proves the §6f highlight fix on a live screen. Hands-on QA (what a person should click, and what NOT to file
+as a bug): `docs/internal/pe-qa-checklist.md`.
 
-**Open, honestly:**
-1. **Link authoring is not undoable** (see above). A user who places 8 pins cannot Ctrl+Z them; this is the
-   next slice, and it wants a `Create`-style entry carrying the authored pin + declared-anchor pair, not a
-   reload.
-2. **Ruler chrome paints in `drawBackground`**, i.e. *under* the artwork, so once art covers the viewport
-   edge at high zoom the user sees no ruler at all. Fix = ticks + labels to `drawForeground`, and the
-   headless presence check must move with it (`grab()` / `render()` do not capture `drawForeground`).
-3. **`pepath.{h,cpp}`** is the last survivor of the deleted stack — still in `pri/partseditor.pri`, used by
-   one golden. Retire the file and the golden together.
-4. **The dock → canvas gesture** is golden-verified through `handlePress` → `placeConnectorAt`, not with a
-   real mouse; the dock's live appearance is likewise unverified here.
-5. **`.fzp`-side edits have no dirty flag.** `PEMainWindow::closeEvent` consults only the per-view
+**Cleared since the first status pass (2026-12-17).** `pepath.{h,cpp}` — the last file of the deleted
+self-paint stack — is gone from disk, `pri/partseditor.pri` and the test `.pro`, together with the four
+`pePath_*` goldens that exercised it. Nothing was lost: **the engine does not call `PEPath` at all** (grep for
+it outside `pepath.*` returns nothing; the engine decodes through `SVGPathLexer/Parser` + a symStack fold in
+`pegeom`), and that decode behaviour is pinned by engine goldens — `path_implicitRepeatChainDecodes`,
+`path_relativeArcWithHoleDecodes`, `path_fullCircleArcIsDiscNotPacMan`, `path_nearFullArcStaysAtEndpoints`,
+`edit_pathAnchorsRoundTrip`. Four green tests that only ever exercised dead code were the definition of a
+golden that cannot fail.
+
+**Open, honestly — each with the next slice already scoped, so a fresh session does not have to re-derive it:**
+
+1. **Link authoring is the one authoring path outside undo.** `PESvgEditor::placeConnectorAt` writes the pin
+   and anchor straight into the DOM with no entry; bulk `PELink::realizeAll` lands via
+   `reloadFromDocument()` → `PEModel::load()`, which *clears* history. A user who places 8 pins cannot
+   Ctrl+Z them.
+   *Next slice:* make `PELink::ensurePin` / `ensureTerminal` report **created vs updated** (they are upserts
+   today and return a bare bool), push one `PEUndo::Entry::Kind::Create` per element actually created (the
+   kind already exists and `domAppendChild` proves the shape: element + parent + index, undo removes, redo
+   re-inserts), and give `realizeAll` a **non-clearing** reload — `PEModel::reload()` keeps history,
+   `load()` does not, and that difference is the whole bug. Write the golden first: place one pin, undo,
+   require the graphic *and* the `<p>`-declared anchor to be gone, redo, require both back — and mutation-test
+   it by dropping the push.
+2. **Ruler chrome paints in `drawBackground`, i.e. *under* the artwork**, so at high zoom, art covering the
+   viewport edge hides the ruler there.
+   *Next slice:* move the ticks + labels into the **ruler band child widgets** rather than to
+   `drawForeground`. The bands are already device-pinned children of the view (that is what makes them paint
+   above the viewport, hence above the items) and they are captured by `QWidget::render`, so
+   `rulerLabelsStayLegibleAndBoundedAtHighZoom`'s pixel A/B survives the move. Moving the paint to
+   `drawForeground` would fix the z-order but **blind the golden**, because `render()`/`grab()` do not capture
+   `drawForeground` (measured — see the note in `rulerCursorTickIsThinBlackHairline`). Device space throughout;
+   never divide a font size by the zoom (guardrails R1/R3).
+3. **The dock → canvas gesture** is golden-verified through `handlePress` → `placeConnectorAt`, not with a
+   real mouse, and the dock's live appearance has not been eyeballed. QA rows **Q23–Q30**.
+4. **`.fzp`-side edits have no dirty flag.** `PEMainWindow::closeEvent` consults only the per-view
    `PESvgEditor::confirmClose`, so a metadata or connector-count edit that left every svg untouched can be
-   lost with no prompt. Needs an fzp-level dirty flag on the shell.
-6. **Links-page content bleed** observed once inside the bench harness during a window-manager resize; not
+   lost with no prompt.
+   *Next slice:* an `m_fzpDirty` on the shell, set by every `m_fzpDocument` mutation (`connectorCountChanged`,
+   metadata apply, `declareTerminal`, `realizeAll`'s terminal stamp) and cleared on save, consulted in
+   `closeEvent`. `test_pesvgeditor` **cannot link `pemainwindow.cpp`** (it pulls the whole `MainWindow`
+   spine), so put the decide-prompt-what logic in a small window-free unit next to `PEFzpUtil` and golden-test
+   *that* — AGENTS §1b(8).
+5. **Links-page content bleed** seen once inside the bench harness during a window-manager resize; not
    reproduced outside it. Untouched until it is reproducible.
+
+**Golden names drift.** Names quoted in the historical sections of this file and of `AGENTS.md` sometimes
+predate the S3–S6 renames (e.g. the old `geom_relativePathWithArcDecodes` is now
+`path_relativeArcWithHoleDecodes`). Grep the suite for the *behaviour*, not for the name in the prose.
 
 
 - **PERF-FIX (ruler label font; wired surface, this session — NOT the S8 authoring slice below):** the reported "clicking another view tab takes

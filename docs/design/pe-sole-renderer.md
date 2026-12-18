@@ -1,5 +1,12 @@
 # Parts Editor — sole-renderer rebuild (PCB-first)
 
+> **⛔ SUPERSEDED — historical.** This was the original "one renderer for every view" plan. The stack it
+> describes (the self-paint renderer: `peselfpaintitem` / `peitemplan` / `peprimitivegeom` / `petransform`)
+> has since been **deleted** and replaced by the typed-tree engine `src/partseditor/peengine/*`.
+> **The live plan and status are `docs/design/pe-engine-rewrite.md` — start at §6.0.** Read this file only for
+> the reasoning that motivated the rebuild; nothing in it is a to-do list, and its file names will not
+> resolve if you go looking for them.
+
 ## Why
 
 One part was being drawn by **two independent renderers at once**:

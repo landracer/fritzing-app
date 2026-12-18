@@ -1,5 +1,18 @@
 # Parts Editor — feature-gap audit (old `PartsEditorView` → new sole-renderer)
 
+> **⛔ STATUS (2026-12-17): the §4 build order has been walked.** Nearly everything this audit listed as
+> missing now exists — on the typed-tree engine (`src/partseditor/peengine/*`), not on the "sole-renderer" the
+> title names: New Part, CAD/SVG import, terminal authoring (B+C), `<text>`/`<path>` as first-class (F),
+> layer-move (R5c), insert + duplicate (G), the R1–R6 tooling, and the connector link layer (§6c–§6f).
+> **Live status and the real open list: `pe-engine-rewrite.md` §6.0.**
+> What is still genuinely not ported: the old **font-fix dialog** (no equivalent anywhere in
+> `src/partseditor/`), and mismatch-validation in its original one-shot-dialog form — its modern replacement is
+> the Links dashboard, which reports per-connector × per-view `Linked / PinMissing / AnchorMissing /
+> NotInView / NoDocument` continuously instead. Keep this file as the inventory of *what the old editor could
+> do*: it is still the best map of the parity target, and the §3 finding (the old authoring machinery was
+> always pure `QDomDocument`, so porting it never meant resurrecting `ItemBase`) is the reason the rewrite was
+> possible at all.
+
 > **Purpose.** A definitive, evidence-based inventory of what the DELETED parts editor could do that the
 > current sole-renderer (`PEMainWindow` + `PESvgEditor`) cannot, so R5+ is scoped once and we never
 > "come back" to a missing feature by surprise. Old cluster recovered from git commit `bbb9f60d^`

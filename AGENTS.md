@@ -11,11 +11,13 @@
 > cascade → transform chain → scene / hit-test → live node handle → edit primitives → undo). The self-paint
 > stack it replaced (`peselfpaintitem`/`peitemplan`/`peprimitivegeom`/`petransform`) is **deleted** — absent
 > from disk and from `pri/partseditor.pri`. Do not go looking for it and do not add goldens to it.
-> **The live TODO is the numbered "Open, honestly" list in §6.0** — short version: link authoring is the only
-> authoring path still outside undo; ruler chrome paints *under* the artwork; `pepath.*` is the one leftover
-> file of the old stack; the `.fzp` has no dirty flag of its own. The paragraphs below this banner are
-> **contract + history, not a queue** — read the paragraph for the layer you are touching, because each one
-> records the trap that layer closes.
+> **The live TODO is the numbered "Open, honestly" list in §6.0, which already scopes the next slice for each
+> item** — short version: link authoring is the only authoring path still outside undo; ruler chrome paints
+> *under* the artwork; the `.fzp` has no dirty flag of its own. The old-stack sweep is finished (`pepath.*`,
+> the last file, went 2026-12-17 with the four goldens that exercised it). The paragraphs below this banner
+> are **contract + history, not a queue** — read the paragraph for the layer you are touching, because each
+> one records the trap that layer closes. Golden names quoted in those historical paragraphs sometimes predate
+> the S3–S6 renames, so **grep the suite for the behaviour, not for the name in the prose.**
 > **Doc-currency pass (2026-12-17).** This banner used to shout "the parts editor IS BEING REWRITTEN" and
 > point at "the live TODO is S8 authoring / S9 render+link" — both long false. A stale TODO at the TOP of the
 > onboarding file is worse than none, because a fresh session obeys it. Re-checked against code rather than
@@ -453,6 +455,8 @@ State-of-record at the time of writing:
   (`pelinkstatus`/`pelinkpanel`/`pelinkchip`/`pelinkwidget`) ties breadboard↔schematic↔pcb through the fzp
   declaration, which is the source of truth for which graphic represents a connector in which view.
   **Status, slices, verification numbers and the honest open list: `docs/design/pe-engine-rewrite.md` §6.0.**
+  Hands-on QA for a person (what to click, and which known gaps not to file as bugs):
+  `docs/internal/pe-qa-checklist.md`.
   The three bullets further down tagged "(newest ...)" that describe a "sole-renderer / self-paint" stack
   (`peselfpaintitem`/`peitemplan`/`peprimitivegeom`/`petransform`) are **HISTORICAL** — that stack is
   deleted; keep their lessons, do not treat them as the current architecture or as a TODO list.
