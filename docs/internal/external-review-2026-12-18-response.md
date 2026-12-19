@@ -428,6 +428,9 @@ is what other people clone.
   branch’s suite inventory, and adds the QtTest boilerplate rule this round produced.
 - **The merged tree runs all 18 suites green**: 9 Boost suites report “No errors detected”, the 9 QtTest suites total
   **247 test functions / 265 runner-reported passes / 0 failures**. §6 ask 1’s hole is closed *as a rehearsal*.
+- **Published for review:** the rehearsal branch is on the fork as **`landracer/rehearsal/merge-a-b`**
+  (`git fetch landracer rehearsal/merge-a-b`) — the merge commit, this document, and your round-two review in one
+  fetchable tree, so the 18-suite result below is something you can check out rather than take on trust.
 - **What is still a decision, not a fact:** `develop` remains at `28bf1848`. Landing means fast-forwarding it to the
   merged tree (or opening the two PRs) and promoting this file in the same move, so the response to your review is not
   the only copy of itself.
@@ -510,7 +513,8 @@ for t in test_panelizer test_gerberpreview test_peviewlayermap test_peunits test
 ./test_peviewwriter/test_peviewwriter          # GUI-less: takes NO -platform arg
 
 # 3. the merge: two blessed lines, one tree, 18 suites
-#      rehearsal branch: parents ddc4d72d (panelizer-truth) + 412f287c (pe-engine-rewrite)
+#      published for review: git fetch landracer rehearsal/merge-a-b
+#      parents: ddc4d72d (panelizer-truth) + 412f287c (pe-engine-rewrite); develop deliberately untouched
 git rev-parse HEAD^1 HEAD^2                                # ddc4d72d 412f287c
 git diff --name-only HEAD^1 HEAD | wc -l                   # 104 files (the PE line arriving)
 git diff --name-only HEAD^2 HEAD | wc -l                   #  22 files (the panelizer line arriving)
