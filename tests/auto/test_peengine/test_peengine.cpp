@@ -138,6 +138,17 @@ private slots:
     void undo_multipleEntriesInOrder();
     void undo_clearEmptiesAndClearsDirty();
     void undo_noIdCollisionIdenticalNodes();
+    // ---- S11: authoring OUTSIDE PEEdit (the connector link layer) is undoable ----
+    void domchange_snapshotSettleChangedMatrix();
+    void domchange_unsettledRecordIsInert();
+    void domAuthoring_createIsUndoableAndRedoable();
+    void domAuthoring_repositionRestoresOldCoordinates();
+    void domAuthoring_deleteRestoresElementInItsOwnSlot();
+    void domAuthoring_reparentUndoMovesBackToOldGroup();
+    void domAuthoring_batchIsOneStepAndRedoRestoresOrder();
+    void domAuthoring_noOpPushesNothingAndKeepsSelection();
+    void domAuthoring_keepsEarlierHistoryAcrossReload();
+    void domAuthoring_reloadsRepointEarlierTypedEditsById();
 };
 
 void TestPeEngine::color_hexRgbAndRrggbb() {
@@ -1288,6 +1299,329 @@ void TestPeEngine::model_hitTestSelectsSmallestAreaLeaf() {
 	              "<rect id='small' x='40' y='40' width='2' height='2'/></svg>"));
 	// Click where both overlap -> the SMALLER-area leaf wins (document-order tie-break already favors later).
 	QCOMPARE(m.hitSelect(QPointF(41, 41)), QStringLiteral("small"));
+}
+
+// ===================== S11: undoable authoring on the raw DOM =====================
+//
+// The connector link layer (PELink::ensurePin / ensureTerminal / clearTerminal) writes raw QDom, so there is
+// no PEEdit primitive to replay and no typed handle that survives the reload that follows. The record that
+// makes it undoable is a before/after snapshot pair keyed by the graphic's id (peundo.h). These goldens pin
+// the record itself and the model seam that replays it -- the shape the widget-level place/clear/drag paths
+// rely on (test_pesvgeditor drives those through the editor).
+
+static QDomElement qdomById(const QDomNode & n, const QString & id) {
+    if (n.isElement() && n.toElement().attribute(QStringLiteral("id")) == id) return n.toElement();
+    for (QDomElement c = n.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+        const QDomElement f = qdomById(c, id);
+        if (!f.isNull()) return f;
+    }
+    return QDomElement();
+}
+static QDomElement qdomById(const QDomDocument & d, const QString & id) {
+    return qdomById(d.documentElement(), id);
+}
+static QStringList qdomChildIds(const QDomElement & g) {
+    QStringList out;
+    for (QDomElement c = g.firstChildElement(); !c.isNull(); c = c.nextSiblingElement())
+        out << c.attribute(QStringLiteral("id"));
+    return out;
+}
+
+// A layer group holding ordinary art -- the shape a part view has: writes must land INSIDE the group.
+static const char kLayerSvg[] =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+    "<g id='layer'><rect id='body' x='10' y='10' width='40' height='20'/></g></svg>";
+
+// Write a pad into the layer group the way a COLLABORATOR does -- raw DOM, wrapped in the record.
+static PEDomChange authorPad(PEModel & m, const QString & layerId, const QString & id,
+                             QPointF center, qreal radius)
+{
+    QDomDocument & doc = m.documentMut();
+    PEDomChange rec = snapshotDom(doc, id);
+    QDomElement group = qdomById(doc, layerId);
+    QDomElement pad = qdomById(doc, id);
+    if (pad.isNull()) {
+        pad = doc.createElement(QStringLiteral("circle"));
+        pad.setAttribute(QStringLiteral("id"), id);
+        pad.setAttribute(QStringLiteral("fill"), QStringLiteral("none"));
+        group.appendChild(pad);
+    }
+    pad.setAttribute(QStringLiteral("cx"), QString::number(center.x()));
+    pad.setAttribute(QStringLiteral("cy"), QString::number(center.y()));
+    pad.setAttribute(QStringLiteral("r"), QString::number(radius));
+    settleDom(&rec, m.document());
+    return rec;
+}
+
+void TestPeEngine::domchange_snapshotSettleChangedMatrix() {
+    QDomDocument d = svgDoc(kLayerSvg);
+    QDomElement group = d.documentElement().firstChildElement();
+
+    // Created: before null, after present -- but ONLY once settled.
+    PEDomChange created = snapshotDom(d, QStringLiteral("pin"));
+    QDomElement pad = d.createElement(QStringLiteral("circle"));
+    pad.setAttribute(QStringLiteral("id"), QStringLiteral("pin"));
+    pad.setAttribute(QStringLiteral("cx"), QStringLiteral("50"));
+    group.appendChild(pad);
+    settleDom(&created, d);
+    QVERIFY2(created.changed(), "a created graphic must read as a change");
+    QVERIFY(created.before.isNull());
+    QVERIFY(!created.after.isNull());
+    QCOMPARE(created.afterParentId, QStringLiteral("layer"));   // written INTO the layer group, by id
+    QCOMPARE(created.afterIndex, 1);                    // after 'body', counting ELEMENT children
+
+    // Settled with nothing written: NOT a change (this is what keeps a no-op off the stack).
+    PEDomChange same = snapshotDom(d, QStringLiteral("pin"));
+    settleDom(&same, d);
+    QVERIFY2(!same.changed(), "snapshot + settle with no write in between is not a change");
+
+    // Repositioned: a change that keeps BOTH sides, so undo restores instead of deleting.
+    PEDomChange moved = snapshotDom(d, QStringLiteral("pin"));
+    qdomById(d, QStringLiteral("pin")).setAttribute(QStringLiteral("cx"), QStringLiteral("60"));
+    settleDom(&moved, d);
+    QVERIFY(moved.changed());
+    QCOMPARE(moved.before.attribute(QStringLiteral("cx")), QStringLiteral("50"));
+    QCOMPARE(moved.after.attribute(QStringLiteral("cx")), QStringLiteral("60"));
+
+    // Removed: a change whose after side is null -- that null IS the record of the deletion.
+    PEDomChange removed = snapshotDom(d, QStringLiteral("pin"));
+    QDomElement el = qdomById(d, QStringLiteral("pin"));
+    el.parentNode().removeChild(el);
+    settleDom(&removed, d);
+    QVERIFY(removed.changed());
+    QVERIFY(removed.after.isNull());
+    QVERIFY(!removed.before.isNull());
+    QCOMPARE(removed.beforeParentId, QStringLiteral("layer"));  // undo puts it back where it was taken from
+}
+
+void TestPeEngine::domchange_unsettledRecordIsInert() {
+    // An EXISTING graphic snapshotted and never settled looks EXACTLY like a deletion (before filled, after
+    // null). Without the settled flag the model would push a step for it, and redo would DELETE a graphic
+    // nobody touched -- the worst kind of undo bug, because it destroys the user's art.
+    PEModel m;
+    m.load(svgDoc(kLayerSvg));
+    const QString before = m.document().toString();
+
+    PEDomChange forgot = snapshotDom(m.document(), QStringLiteral("body"));
+    QVERIFY2(!forgot.changed(), "an unsettled record must not read as a change");
+    QVERIFY(!m.recordAuthoring({ forgot }));
+    QVERIFY(!m.canUndo());
+    QVERIFY(!m.dirty());
+    QCOMPARE(m.document().toString(), before);
+}
+
+void TestPeEngine::domAuthoring_createIsUndoableAndRedoable() {
+    PEModel m;
+    m.load(svgDoc(kLayerSvg));
+
+    QVERIFY(m.recordAuthoring({ authorPad(m, QStringLiteral("layer"), QStringLiteral("pin"),
+                                          QPointF(50, 50), 2.0) }));
+    QVERIFY(m.canUndo());
+    QVERIFY2(m.dirty(), "authoring dirties the document, or the close prompt will not fire");
+
+    // The reload recordAuthoring performs is what makes the new pad a REAL unit: hit-test it.
+    QCOMPARE(m.hitSelect(QPointF(50, 50)), QStringLiteral("pin"));
+
+    QVERIFY(m.undo());
+    QVERIFY2(qdomById(m.document(), QStringLiteral("pin")).isNull(),
+             "undo of a create must remove the graphic, not leave it stranded in the layer");
+    QVERIFY(!m.canUndo());
+    QVERIFY(m.canRedo());
+
+    QVERIFY(m.redo());
+    const QDomElement pad = qdomById(m.document(), QStringLiteral("pin"));
+    QVERIFY(!pad.isNull());
+    QCOMPARE(pad.attribute(QStringLiteral("cx")).toDouble(), 50.0);
+    QCOMPARE(pad.parentNode().toElement().attribute(QStringLiteral("id")), QStringLiteral("layer"));
+    QCOMPARE(m.hitSelect(QPointF(50, 50)), QStringLiteral("pin"));   // the tree reloads on redo too
+}
+
+void TestPeEngine::domAuthoring_repositionRestoresOldCoordinates() {
+    // THE case a created-or-not bool could never get right: the same call CREATES when there is nothing and
+    // MOVES when there is. Undo must put the OLD coordinates back -- deleting the pad here would take away
+    // artwork the user did not create.
+    PEModel m;
+    m.load(svgDoc(QStringLiteral(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+        "<g id='layer'><circle id='pin' cx='20' cy='20' r='2' fill='none'/></g></svg>")));
+
+    QVERIFY(m.recordAuthoring({ authorPad(m, QStringLiteral("layer"), QStringLiteral("pin"),
+                                          QPointF(70, 65), 2.0) }));
+    QCOMPARE(qdomById(m.document(), QStringLiteral("pin")).attribute(QStringLiteral("cx")).toDouble(), 70.0);
+
+    QVERIFY(m.undo());
+    const QDomElement pad = qdomById(m.document(), QStringLiteral("pin"));
+    QVERIFY2(!pad.isNull(), "undo of a reposition deleted the pad -- it must restore the old box instead");
+    QCOMPARE(pad.attribute(QStringLiteral("cx")).toDouble(), 20.0);
+    QCOMPARE(pad.attribute(QStringLiteral("cy")).toDouble(), 20.0);
+
+    QVERIFY(m.redo());
+    QCOMPARE(qdomById(m.document(), QStringLiteral("pin")).attribute(QStringLiteral("cx")).toDouble(), 70.0);
+}
+
+void TestPeEngine::domAuthoring_deleteRestoresElementInItsOwnSlot() {
+    // A removed locator must come back in the SLOT it left, not appended at the end: sibling order in a
+    // layer group is paint order, and an anchor that hops to the front of the group changes what is on top.
+    PEModel m;
+    m.load(svgDoc(QStringLiteral(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+        "<g id='layer'><rect id='a' x='1' y='1' width='2' height='2'/>"
+        "<rect id='anchor' x='5' y='5' width='1' height='1'/>"
+        "<rect id='b' x='9' y='9' width='2' height='2'/></g></svg>")));
+
+    PEDomChange rec = snapshotDom(m.document(), QStringLiteral("anchor"));
+    {
+        QDomElement el = qdomById(m.documentMut(), QStringLiteral("anchor"));
+        el.parentNode().removeChild(el);
+    }
+    settleDom(&rec, m.document());
+    QVERIFY(m.recordAuthoring({ rec }));
+    QVERIFY(qdomById(m.document(), QStringLiteral("anchor")).isNull());
+    QCOMPARE(qdomChildIds(qdomById(m.document(), QStringLiteral("layer"))),
+             QStringList() << QStringLiteral("a") << QStringLiteral("b"));
+
+    QVERIFY(m.undo());
+    QCOMPARE(qdomChildIds(qdomById(m.document(), QStringLiteral("layer"))),
+             QStringList() << QStringLiteral("a") << QStringLiteral("anchor") << QStringLiteral("b"));
+}
+
+void TestPeEngine::domAuthoring_reparentUndoMovesBackToOldGroup() {
+    // The record re-resolves the parent BY ID when it applies, so a restore lands in the group the tree has
+    // NOW rather than in a handle the tree no longer contains -- art outside a layer group is invisible art.
+    PEModel m;
+    m.load(svgDoc(QStringLiteral(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+        "<g id='copper0'><circle id='pad' cx='10' cy='10' r='2' fill='none'/></g>"
+        "<g id='copper1'></g></svg>")));
+
+    PEDomChange rec = snapshotDom(m.document(), QStringLiteral("pad"));
+    {
+        QDomDocument & doc = m.documentMut();
+        QDomElement pad = qdomById(doc, QStringLiteral("pad"));
+        qdomById(doc, QStringLiteral("copper1")).appendChild(pad);
+    }
+    settleDom(&rec, m.document());
+    QVERIFY2(rec.changed(), "a re-parent is a change even though the element's own attributes did not move");
+    QVERIFY(m.recordAuthoring({ rec }));
+    QCOMPARE(qdomById(m.document(), QStringLiteral("pad")).parentNode().toElement().attribute(QStringLiteral("id")),
+             QStringLiteral("copper1"));
+
+    QVERIFY(m.undo());
+    QCOMPARE(qdomById(m.document(), QStringLiteral("pad")).parentNode().toElement().attribute(QStringLiteral("id")),
+             QStringLiteral("copper0"));
+
+    QVERIFY(m.redo());   // and FORWARD again -- each side resolves to ITS OWN group
+    QCOMPARE(qdomById(m.document(), QStringLiteral("pad")).parentNode().toElement().attribute(QStringLiteral("id")),
+             QStringLiteral("copper1"));
+}
+
+void TestPeEngine::domAuthoring_batchIsOneStepAndRedoRestoresOrder() {
+    // One user action can write TWO graphics (a place click draws the pad AND the anchor the fzp declares).
+    // They must be ONE entry -- one Ctrl+Z takes both back -- and redo must put them back in the order the
+    // batch wrote them, which is what the byte comparison pins.
+    PEModel m;
+    m.load(svgDoc(QStringLiteral(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+        "<g id='layer'><rect id='body' x='10' y='10' width='40' height='20'/></g></svg>")));
+
+    QVector<PEDomChange> batch;
+    batch << authorPad(m, QStringLiteral("layer"), QStringLiteral("connector0pin"), QPointF(50, 50), 2.0)
+          << authorPad(m, QStringLiteral("layer"), QStringLiteral("connector0terminal"), QPointF(50, 50), 0.1);
+    QVERIFY(m.recordAuthoring(batch));
+
+    const QString authored = m.document().toString();
+    QVERIFY(qdomChildIds(qdomById(m.document(), QStringLiteral("layer"))).contains(QStringLiteral("connector0pin")));
+
+    QVERIFY(m.undo());
+    QVERIFY2(!m.canUndo(), "a batch must be ONE undo step, not one per graphic");
+    QVERIFY(qdomById(m.document(), QStringLiteral("connector0pin")).isNull());
+    QVERIFY(qdomById(m.document(), QStringLiteral("connector0terminal")).isNull());
+
+    QVERIFY(m.redo());
+    QVERIFY(m.canUndo());                // still exactly ONE step in either direction
+    QVERIFY(!m.canRedo());
+    QCOMPARE(m.document().toString(), authored);
+}
+
+void TestPeEngine::domAuthoring_noOpPushesNothingAndKeepsSelection() {
+    // A click that lands the pad exactly where it already is wrote nothing. It must not push history, must
+    // not dirty the document, and must not disturb the selection -- the same rule the property fields follow
+    // (a seed must not look like an edit), applied to authoring.
+    PEModel m;
+    m.load(svgDoc(QStringLiteral(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+        "<g id='layer'><circle id='pin' cx='50' cy='50' r='2' fill='none'/></g></svg>")));
+    const QString before = m.document().toString();
+    QCOMPARE(m.hitSelect(QPointF(50, 50)), QStringLiteral("pin"));
+
+    // Re-write the SAME coordinates through the same upsert the link layer uses.
+    QVERIFY(!m.recordAuthoring({ authorPad(m, QStringLiteral("layer"), QStringLiteral("pin"),
+                                           QPointF(50, 50), 2.0) }));
+    QVERIFY2(!m.canUndo(), "a no-op authoring push is an empty Ctrl+Z the user has to step through");
+    QVERIFY2(!m.dirty(), "a no-op must not make the tab look unsaved");
+    QCOMPARE(m.document().toString(), before);
+    QCOMPARE(m.selectedId(), QStringLiteral("pin"));    // selection survived the refused record
+}
+
+void TestPeEngine::domAuthoring_keepsEarlierHistoryAcrossReload() {
+    // THE regression this whole slice exists for: the bulk paths used to re-read the document with load(),
+    // which CLEARS the undo stack -- so a batch of placed pins threw away every earlier edit along with any
+    // chance of taking the batch back. recordAuthoring reloads instead: history has to survive it.
+    PEModel m;
+    m.load(svgDoc(QStringLiteral(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+        "<g id='layer'><rect id='body' x='10' y='10' width='40' height='20'/></g></svg>")));
+
+    QCOMPARE(m.hitSelect(QPointF(20, 20)), QStringLiteral("body"));
+    QVERIFY(m.moveSelectedBy(QPointF(5, 0)));           // a typed edit, already on the stack
+
+    QVERIFY(m.recordAuthoring({ authorPad(m, QStringLiteral("layer"), QStringLiteral("pin"),
+                                          QPointF(80, 80), 2.0) }));
+    const QRectF movedBody = m.selectedSceneBounds();
+    QVERIFY2(qFuzzyCompare(movedBody.center().x(), 35.0),
+             qPrintable(QStringLiteral("the earlier move was lost across the authoring reload: %1")
+                        .arg(movedBody.center().x())));
+
+    QVERIFY(m.undo());                                  // takes back the PAD only
+    QVERIFY(qdomById(m.document(), QStringLiteral("pin")).isNull());
+    QCOMPARE(qdomById(m.document(), QStringLiteral("body")).attribute(QStringLiteral("x")).toDouble(), 15.0);
+    QVERIFY(m.canUndo());
+
+    QVERIFY(m.undo());                                  // ...then the earlier move, still on the stack
+    QVERIFY(!m.canUndo());
+    QCOMPARE(qdomById(m.document(), QStringLiteral("body")).attribute(QStringLiteral("x")).toDouble(), 10.0);
+}
+
+void TestPeEngine::domAuthoring_reloadsRepointEarlierTypedEditsById() {
+    // A reload frees every typed node, and the typed undo entries hold those pointers. Re-pointing them by id
+    // is what keeps the NEXT Ctrl+Z from replaying on freed memory -- and it must land on the graphic that
+    // carries the id NOW (here: the restored clone of a deleted one), not the pointer the entry grabbed
+    // before the delete.
+    PEModel m;
+    m.load(svgDoc(QStringLiteral(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+        "<g id='layer'><rect id='body' x='10' y='10' width='10' height='10'/>"
+        "<rect id='other' x='60' y='60' width='10' height='10'/></g></svg>")));
+
+    QCOMPARE(m.hitSelect(QPointF(12, 12)), QStringLiteral("body"));
+    QVERIFY(m.moveSelectedBy(QPointF(3, 0)));
+    QCOMPARE(qdomById(m.document(), QStringLiteral("body")).attribute(QStringLiteral("x")).toDouble(), 13.0);
+
+    PEDomChange rec = snapshotDom(m.document(), QStringLiteral("body"));
+    {
+        QDomElement el = qdomById(m.documentMut(), QStringLiteral("body"));
+        el.parentNode().removeChild(el);
+    }
+    settleDom(&rec, m.document());
+    QVERIFY(m.recordAuthoring({ rec }));
+    QVERIFY(qdomById(m.document(), QStringLiteral("body")).isNull());
+
+    QVERIFY(m.undo());                                   // brings the graphic back
+    QVERIFY(!qdomById(m.document(), QStringLiteral("body")).isNull());
+    QVERIFY(m.undo());                                   // ...then reverses the OLD move, safely
+    QCOMPARE(qdomById(m.document(), QStringLiteral("body")).attribute(QStringLiteral("x")).toDouble(), 10.0);
+    // The untouched neighbour never moved at any point in the cycle.
+    QCOMPARE(qdomById(m.document(), QStringLiteral("other")).attribute(QStringLiteral("x")).toDouble(), 60.0);
 }
 
 QTEST_MAIN(TestPeEngine)

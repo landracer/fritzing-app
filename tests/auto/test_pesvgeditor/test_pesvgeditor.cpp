@@ -119,6 +119,19 @@ static int countById(const QDomElement & parent, const QString & id)
 	return n;
 }
 
+// Subtree markup of one element, for byte-exact "nothing changed / it came back exactly" assertions. Qt6
+// QDomElement has NO toString() (only QDomNode::save), so every markup compare in this suite goes through
+// here -- same serialization the engine compares records with (peundo.cpp domMarkup).
+static QString markupOf(const QDomNode & n)
+{
+	if (n.isNull()) return QString();
+	QString s;
+	QTextStream ts(&s);
+	n.save(ts, 0);
+	ts.flush();
+	return s;
+}
+
 class TestPESvgEditor : public QObject
 {
 	Q_OBJECT
@@ -174,6 +187,25 @@ private slots:
 	void link_graphicIdsForViewHonoursDeclaredNames();
 	void highlight_ringsTheLinkedGraphicInEveryView();
 	void place_createsTheGraphicTheFzpDeclares();
+	// Undoable link authoring (S11): every raw-DOM write the linker performs -- a place click, a terminal
+	// drag, clearing an anchor, and a whole realizeAll() batch -- must come back with Ctrl+Z, as ONE step
+	// per user action, without disturbing the history that was already there.
+	void place_undoRemovesBothTheCreatedPadAndAnchor();
+	void place_undoOfARepositionedPadRestoresItsOldSpot();
+	void place_writesTheAnchorAndLeavesArtItCannotMove();
+	void place_noOpClickPushesNothingAndStaysClean();
+	void place_terminalDragIsUndoableAsOneStep();
+	void place_terminalDragBackToItsStartPushesNothing();
+	void clearTerminalFor_undoRestoresTheAnchorLocator();
+	void realizeAll_batchUndoRestoresTheWholeView();
+	// The batch can write two views at once, and the shell hands each view's records to THAT view's editor.
+	// Replaying tab A's records against tab B would delete or resurrect art the user never touched, so the
+	// per-view scoping is pinned with two live editors and byte comparisons on both after every step.
+	void realizeAll_recordsLandOnlyInTheViewTheyDescribe();
+	// The Edit menu / toolbar track history through the undoRedoChanged signal (PEMainWindow connects it to
+	// updateEditActions), so an undo that flips canUndo()/canRedo() without emitting it leaves the chrome
+	// lying -- "Undo" clickable over an empty history, "Redo" greyed after a step was taken back.
+	void undoRedo_announcesHistoryEnablement();
 	void textEdit_contentSizeFaceRoundTripAndUndo();
 	void textEdit_noOpDoesNotPushUndo();
 	void uniquePartFile_decollides();
@@ -3338,4 +3370,501 @@ void TestPESvgEditor::place_createsTheGraphicTheFzpDeclares()
 	         "place mode fell back to the 'pin' convention, leaving the declared link unrealized");
 }
 
+//// ---- undoable link authoring (S11) -------------------------------------
+//
+// The linker writes RAW QDom (a pad annulus and/or the terminal locator rect) -- there is no PEEdit primitive
+// to replay, and the typed tree is re-loaded right afterwards, which frees every handle a typed undo entry
+// could have held. The record that makes it undoable is a before/after snapshot keyed by the graphic's id
+// (PEEngine::PEDomChange, peundo.h), pushed as ONE Authoring entry per user action. The pure engine side is
+// golden-tested in test_peengine (domchange_* / domAuthoring_*); these drive the same thing through the real
+// editor, because the interesting failures here are wiring: a path that reloads with load() (clearing the
+// stack), a batch that lands on the wrong tab's stack, or a no-op that dirties the document.
+
+void TestPESvgEditor::place_undoRemovesBothTheCreatedPadAndAnchor()
+{
+	// One click writes BOTH halves of a schematic link (pad + declared anchor). It is ONE action, so one
+	// Ctrl+Z must take both back -- an undo that removed the pad and left a lone anchor would leave the cell
+	// reported one way and drawn another.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	const QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("schematicView"));
+	QDomElement pad;
+	if (!PELink::findGraphic(doc, QStringLiteral("connector0pin"), &pad))
+		QFAIL("expected connector0pin in the shipped schematic svg to strip for this test");
+	pad.parentNode().removeChild(pad);
+	QVERIFY(PELink::clearTerminal(doc, QStringLiteral("connector0terminal")));
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+	QVERIFY2(!ed.canUndo(), "a freshly loaded view has no history to undo");
+
+	// A link this view has to draw but cannot is exactly one problem -- that is the state the click fixes.
+	QMap<QString, QDomDocument> probe;
+	probe.insert(QStringLiteral("schematicView"), ed.document());
+	QCOMPARE(PELink::problemsIn(PELink::build(fzp.documentElement(), probe),
+	                            QStringLiteral("schematicView")), 1);
+
+	const QPointF where(3.25, 4.5);
+	ed.beginPlaceConnector(QStringLiteral("connector0"), QStringLiteral("connector0terminal"));
+	ed.handlePress(where);
+
+	QVERIFY2(!byId(ed.document(), QStringLiteral("connector0pin")).isNull(), "the click drew nothing");
+	QVERIFY2(ed.canUndo(), "the place click pushed no undo step -- the art is now irreversible");
+	QVERIFY2(ed.isDirty(), "the click wrote the raw svg, so the close prompt must fire");
+	probe.insert(QStringLiteral("schematicView"), ed.document());
+	QCOMPARE(PELink::problemsIn(PELink::build(fzp.documentElement(), probe),
+	                            QStringLiteral("schematicView")), 0);
+
+	QSignalSpy linkChanged(&ed, SIGNAL(linkStateChanged()));
+	QVERIFY(linkChanged.isValid());
+	ed.undo();
+	QVERIFY2(byId(ed.document(), QStringLiteral("connector0pin")).isNull(),
+	         "undo left the created pad in the svg -- undo of a create must DELETE it");
+	QVERIFY2(byId(ed.document(), QStringLiteral("connector0terminal")).isNull(),
+	         "undo left the created anchor behind -- one click is one undo step, both halves");
+	QVERIFY2(!ed.canUndo(), "pad + anchor must be ONE entry, not two");
+	QVERIFY(ed.canRedo());
+	QVERIFY2(ed.isDirty(), "undo is not a save: the document still differs from the file on disk");
+	// The link the user just took back is broken again, and the per-tab chip / dock must re-read that
+	// WITHOUT a tab switch. A stale dashboard would say "all links placed" over half-drawn art.
+	QCOMPARE(linkChanged.count(), 1);
+	probe.insert(QStringLiteral("schematicView"), ed.document());
+	QCOMPARE(PELink::problemsIn(PELink::build(fzp.documentElement(), probe),
+	                            QStringLiteral("schematicView")), 1);
+
+	ed.redo();
+	QCOMPARE(byId(ed.document(), QStringLiteral("connector0pin")).attribute(QStringLiteral("cx")).toDouble(),
+	         where.x());
+	QVERIFY(!byId(ed.document(), QStringLiteral("connector0terminal")).isNull());
+	QCOMPARE(countById(ed.document().documentElement(), QStringLiteral("connector0pin")), 1);
+	probe.insert(QStringLiteral("schematicView"), ed.document());
+	QCOMPARE(PELink::problemsIn(PELink::build(fzp.documentElement(), probe),
+	                            QStringLiteral("schematicView")), 0);
+}
+
+void TestPESvgEditor::place_undoOfARepositionedPadRestoresItsOldSpot()
+{
+	// THE asymmetry a created-or-not flag cannot express: the SAME click creates when there is no graphic and
+	// MOVES one when there is. Undo must restore the old coordinates -- deleting a pad the user did not
+	// create would be the worst possible undo bug, and it is exactly what a naive "undo deletes what the id
+	// points at" implementation does. The pcb view of the shipped resistor authors its pad as a circle
+	// (<circle cx='37.5' cy='43' r='27.5' fill='none' stroke-width='20'/>), which is the shape place mode
+	// nudges, so this runs the move half of that upsert against real library data.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("pcbView"));
+	const QDomElement original = byId(doc, QStringLiteral("connector0pin"));
+	if (original.isNull() || original.tagName() != QLatin1String("circle"))
+		QFAIL("expected a circle connector0pin in the shipped pcb svg for this test");
+	const QString cx0 = original.attribute(QStringLiteral("cx"));
+	const QString cy0 = original.attribute(QStringLiteral("cy"));
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("copper0")
+	                                         << QStringLiteral("copper1")
+	                                         << QStringLiteral("silkscreen"));
+	ed.setDocument(doc, QStringLiteral("pcbView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+
+	const QPointF where(cx0.toDouble() + 5.0, cy0.toDouble() + 7.0);
+	ed.beginPlaceConnector(QStringLiteral("connector0"), QString());
+	ed.handlePress(where);
+	QCOMPARE(byId(ed.document(), QStringLiteral("connector0pin")).attribute(QStringLiteral("cx")).toDouble(),
+	         where.x());
+	QVERIFY(ed.canUndo());
+
+	ed.undo();
+	const QDomElement restored = byId(ed.document(), QStringLiteral("connector0pin"));
+	QVERIFY2(!restored.isNull(),
+	         "undo of a repositioning DELETED an existing pad instead of moving it back");
+	// Byte-exact, not "close enough": the authored markup must come back verbatim, because this file is the
+	// netlist's geometry source of truth and the user never agreed to a re-format of it.
+	QCOMPARE(restored.attribute(QStringLiteral("cx")), cx0);
+	QCOMPARE(restored.attribute(QStringLiteral("cy")), cy0);
+	// Exactly one pad: a restore that APPENDED a second copy would leave two graphics sharing one id, and
+	// every id-based reader -- including the app's own loader and the linker -- would pick one at random.
+	QCOMPARE(countById(ed.document().documentElement(), QStringLiteral("connector0pin")), 1);
+	QVERIFY(!ed.canUndo());
+
+	ed.redo();                       // the editor's undo/redo are void; the DOM effect is what gets asserted
+	QCOMPARE(byId(ed.document(), QStringLiteral("connector0pin")).attribute(QStringLiteral("cx")).toDouble(),
+	         where.x());
+}
+
+void TestPESvgEditor::place_writesTheAnchorAndLeavesArtItCannotMove()
+{
+	// A shipped schematic pin is a <line> (the resistor's is x1='0.123472' y1='1.0922' x2='2.66347'
+	// y2='1.0922'), not a pad. ensurePin deliberately nudges only a circle and creates an annulus when
+	// nothing carries the id: it must NOT rewrite art it cannot move, because the bulk path (realizeAll)
+	// shares this same upsert -- a version that moved "the existing graphic" would yank every realized pad
+	// in the part to a viewBox centre. So the honest contract here is: the click always writes the declared
+	// ANCHOR where the user aimed, the library's own line is left byte-for-byte alone, and undo takes the
+	// anchor back without disturbing the line. Repositioning existing art is what selecting and dragging it
+	// is for (that path is the engine's own undoable Move).
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("schematicView"));
+	const QDomElement line = byId(doc, QStringLiteral("connector0pin"));
+	if (line.isNull() || line.tagName() != QLatin1String("line"))
+		QFAIL("expected a line connector0pin in the shipped schematic svg");
+	const QString lineMarkup = markupOf(line);
+	const QString anchorMarkup = markupOf(byId(doc, QStringLiteral("connector0terminal")));
+	if (anchorMarkup.isEmpty())
+		QFAIL("expected connector0terminal in the shipped schematic svg");
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+
+	QVERIFY(ed.placeConnectorAt(QStringLiteral("connector0"),
+	                            QStringLiteral("connector0terminal"), QPointF(2.5, 1.0)));
+	QVERIFY2(markupOf(byId(ed.document(), QStringLiteral("connector0terminal"))) != anchorMarkup,
+	         "the click moved no anchor -- the row would still read anchor-missing after being fixed");
+	QCOMPARE(markupOf(byId(ed.document(), QStringLiteral("connector0pin"))), lineMarkup);
+	QVERIFY(ed.canUndo());
+
+	ed.undo();
+	// The anchor was HERE before the click, so undo puts it back -- it must not delete it (that is the
+	// create/move asymmetry again, this time with one half created and the other half merely moved).
+	QCOMPARE(markupOf(byId(ed.document(), QStringLiteral("connector0terminal"))), anchorMarkup);
+	QCOMPARE(markupOf(byId(ed.document(), QStringLiteral("connector0pin"))), lineMarkup);
+	QVERIFY(!ed.canUndo());
+	QCOMPARE(countById(ed.document().documentElement(), QStringLiteral("connector0terminal")), 1);
+}
+
+void TestPESvgEditor::place_noOpClickPushesNothingAndStaysClean()
+{
+	// Clicking the spot a pad already occupies must not push history, must not dirty the part, and must not
+	// change a byte. QSettings-free and hand-built rather than a shipped part because the contract needs the
+	// written markup to be EXACTLY the markup already on disk: ensurePin writes coords with QString::number,
+	// so a fixture authored in the same plain decimal is the only way to pin "no attribute was rewritten".
+	// (A shipped pad authored "11.500" would be rewritten to "11.5" -- a cosmetic but real byte change, and
+	// this test would then be asserting the wrong thing.)
+	QDomDocument d;
+	if (!d.setContent(QStringLiteral(
+	         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+	         "<g id='copper0'>"
+	         "<circle id='connector0pin' cx='40' cy='30' r='2' fill='none' stroke='#F7BD13' stroke-width='1'/>"
+	         "</g></svg>")))
+		QFAIL("hand-built no-op fixture must parse");
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("copper0"));
+	ed.setDocument(d, QStringLiteral("pcbView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+	const QString before = ed.document().toString();
+	QVERIFY(!ed.canUndo());
+	QVERIFY(!ed.isDirty());
+
+	QVERIFY2(ed.placeConnectorAt(QStringLiteral("connector0"), QString(), QPointF(40, 30)),
+	         "placing onto the pad's own centre must succeed -- it is a legal no-op");
+
+	QVERIFY2(!ed.canUndo(), qPrintable(QStringLiteral(
+	    "a click that changed nothing pushed %1 undo step(s): Ctrl+Z would then eat the user's PREVIOUS real "
+	    "edit for a click that did nothing").arg(ed.undoCount())));
+	QVERIFY2(!ed.isDirty(), "a no-op must not make the part unsaved -- nothing was authored");
+	QCOMPARE(ed.document().toString(), before);
+}
+
+void TestPESvgEditor::place_terminalDragIsUndoableAsOneStep()
+{
+	// Dragging a terminal handle writes the connectorNterminal locator rect through PETerminal (raw DOM, no
+	// PEEdit primitive to replay) and reloads the typed tree. Before S11 this released into a document with
+	// NO undo entry at all, so a misplaced anchor could only be undone by closing without saving -- taking
+	// every other edit in the tab with it.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("schematicView"));
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+	ed.setTerminalEditing(true);
+
+	QPointF from;
+	if (!ed.terminalHandlePos(QStringLiteral("connector0"), &from))
+		QFAIL("expected a terminal handle for connector0 in the schematic view");
+	if (byId(ed.document(), QStringLiteral("connector0terminal")).isNull())
+		QFAIL("expected connector0terminal in the shipped schematic svg");
+	QVERIFY(!ed.canUndo());
+
+	const QPointF to = from + QPointF(2.0, 1.5);
+	ed.handlePress(from);            // takes the before-snapshot here
+	ed.handleMove(to);               // live write, no history
+	ed.handleRelease(to);            // settles it and pushes ONE step
+
+	QVERIFY2(ed.canUndo(), "a terminal drag pushed no undo step -- the anchor is now irreversible");
+	QVERIFY(ed.isDirty());
+	QCOMPARE(countById(ed.document().documentElement(), QStringLiteral("connector0terminal")), 1);
+	QPointF moved;
+	QVERIFY(ed.terminalHandlePos(QStringLiteral("connector0"), &moved));
+	QVERIFY2(qAbs(moved.x() - to.x()) < 1e-6 && qAbs(moved.y() - to.y()) < 1e-6,
+	         qPrintable(QStringLiteral("the drag did not reach the release point (%1,%2)")
+	                    .arg(moved.x()).arg(moved.y())));
+
+	ed.undo();
+	QPointF back;
+	QVERIFY(ed.terminalHandlePos(QStringLiteral("connector0"), &back));
+	QVERIFY2(qAbs(back.x() - from.x()) < 1e-6 && qAbs(back.y() - from.y()) < 1e-6,
+	         qPrintable(QStringLiteral("undo left the anchor at (%1,%2), expected the drag start (%3,%4)")
+	                    .arg(back.x()).arg(back.y()).arg(from.x()).arg(from.y())));
+	QVERIFY2(!byId(ed.document(), QStringLiteral("connector0terminal")).isNull(),
+	         "undo of a drag must MOVE the locator back, not delete it");
+	QVERIFY(!ed.canUndo());
+	QVERIFY(ed.canRedo());
+
+	ed.redo();
+	QPointF again;
+	QVERIFY(ed.terminalHandlePos(QStringLiteral("connector0"), &again));
+	QVERIFY2(qAbs(again.x() - to.x()) < 1e-6 && qAbs(again.y() - to.y()) < 1e-6,
+	         "redo did not put the anchor back where the drag ended");
+}
+
+void TestPESvgEditor::place_terminalDragBackToItsStartPushesNothing()
+{
+	// Clicking a handle and letting go -- or dragging it and putting it back exactly where it was -- writes
+	// nothing, so it must not consume an undo step. Each dead step is one real edit the user cannot get back,
+	// and every click-tap on a handle would be one.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("schematicView"));
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+	ed.setTerminalEditing(true);
+
+	QPointF from;
+	if (!ed.terminalHandlePos(QStringLiteral("connector0"), &from))
+		QFAIL("expected a terminal handle for connector0 in the schematic view");
+	const QString before = ed.document().toString();
+
+	ed.handlePress(from);
+	ed.handleRelease(from);                     // a tap: no move event at all
+	QVERIFY2(!ed.canUndo(), "a tap on a terminal handle pushed an undo step for nothing");
+
+	// A real release always follows a move to the same place, and the release commits the LAST live
+	// position (that is what the pointer is on), so "dragged away and brought back" is two moves and a
+	// release -- not a release at a stale point.
+	ed.handlePress(from);
+	ed.handleMove(from + QPointF(3.0, 3.0));    // dragged away ...
+	ed.handleMove(from);                        // ... brought back ...
+	ed.handleRelease(from);                     // ... and released there: still a no-op
+	QVERIFY2(!ed.canUndo(), "a drag that ended where it began pushed an undo step for nothing");
+
+	QVERIFY2(!ed.isDirty(), "a no-op drag must not make the part unsaved");
+	// Byte-identical, not merely equivalent: the live drag rewrote x/y on every move event, so a no-op has
+	// to be ROLLED BACK, not just left unrecorded -- otherwise the anchor sits at the furthest point the
+	// pointer wandered to while the file claims nobody changed it.
+	QCOMPARE(ed.document().toString(), before);
+}
+
+void TestPESvgEditor::clearTerminalFor_undoRestoresTheAnchorLocator()
+{
+	// Clearing an anchor is a DELETE of raw art. Undo must bring the rect back IN ITS OWN SLOT with its own
+	// coordinates -- not append a second element carrying the same id (two elements, one id: the app's loader
+	// and the linker would each pick one and disagree).
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("schematicView"));
+
+	const QDomElement beforeRect = byId(doc, QStringLiteral("connector0terminal"));
+	if (beforeRect.isNull()) QFAIL("expected connector0terminal in the shipped schematic svg");
+	const QString x0 = beforeRect.attribute(QStringLiteral("x"));
+	const QString y0 = beforeRect.attribute(QStringLiteral("y"));
+	const QString group0 = beforeRect.parentNode().toElement().attribute(QStringLiteral("id"));
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+
+	QVERIFY(ed.clearTerminalFor(QStringLiteral("connector0")));
+	QVERIFY2(byId(ed.document(), QStringLiteral("connector0terminal")).isNull(),
+	         "clear did not remove the locator");
+	QVERIFY2(ed.canUndo(), "clearing an anchor is a destructive edit with no undo step");
+	QVERIFY(ed.isDirty());
+
+	ed.undo();
+	const QDomElement restored = byId(ed.document(), QStringLiteral("connector0terminal"));
+	QVERIFY2(!restored.isNull(), "undo did not restore the cleared anchor");
+	QCOMPARE(restored.attribute(QStringLiteral("x")), x0);
+	QCOMPARE(restored.attribute(QStringLiteral("y")), y0);
+	QCOMPARE(restored.parentNode().toElement().attribute(QStringLiteral("id")), group0);
+	QCOMPARE(countById(ed.document().documentElement(), QStringLiteral("connector0terminal")), 1);
+	QVERIFY(!ed.canUndo());
+	QVERIFY(ed.canRedo());
+
+	ed.redo();
+	QVERIFY2(byId(ed.document(), QStringLiteral("connector0terminal")).isNull(),
+	         "redo left a restored anchor -- the cell must go back to needing placement");
+}
+
+void TestPESvgEditor::realizeAll_batchUndoRestoresTheWholeView()
+{
+	// The bulk path: "place all missing here" runs PELink::realizeAll, which can create 8 pins and 8 anchors
+	// across several views in one go. It must be ONE Ctrl+Z per view, and the shell must hand each view's
+	// records to THAT view's editor -- dropping them on the active tab would leave the other tabs' art stuck.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QDomDocument fzp = parseFileToDom(fzpPath);   // non-const: realizeAll stamps terminalId onto the <p>
+	QVERIFY(!fzp.isNull());
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+
+	QDomDocument schematic = docs.value(QStringLiteral("schematicView"));
+	for (int n = 0; n < 2; ++n) {           // strip both connectors so the batch has real work to do
+		QDomElement pin;
+		const QString pid = QStringLiteral("connector%1pin").arg(n);
+		if (PELink::findGraphic(schematic, pid, &pin)) pin.parentNode().removeChild(pin);
+		PELink::clearTerminal(schematic, QStringLiteral("connector%1terminal").arg(n));
+	}
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	ed.setDocument(schematic, QStringLiteral("schematicView"));
+	QVERIFY(!ed.canUndo());
+	const QString before = ed.document().toString();
+
+	QMap<QString, QDomDocument> one;
+	one.insert(QStringLiteral("schematicView"), ed.document());
+	const PELink::RealizeReport rep = PELink::realizeAll(fzp.documentElement(), one, fzp,
+	                                                     QStringLiteral("schematicView"));
+	QVERIFY2(rep.changed(), qPrintable(rep.summary()));
+	QVERIFY2(rep.changesByView.contains(QStringLiteral("schematicView")),
+	         "the batch reported no per-view records, so the shell has nothing to make it undoable");
+	QVERIFY2(!rep.changesByView.contains(QStringLiteral("pcbView")),
+	         "the batch recorded changes for a view it never touched -- that would corrupt another tab");
+
+	const QString authored = ed.document().toString();
+	QVERIFY2(authored != before, "the batch wrote nothing into the tree the editor owns");
+
+	QVERIFY2(ed.recordLinkAuthoring(rep.changesByView.value(QStringLiteral("schematicView"))),
+	         "the editor refused the batch records -- the bulk art is now irreversible");
+	QCOMPARE(ed.undoCount(), 1);   // the whole batch is ONE user action, not sixteen
+	QVERIFY(ed.isDirty());
+
+	ed.undo();
+	QCOMPARE(ed.document().toString(), before);   // every pin and anchor back, and nothing else touched
+	QVERIFY(!ed.canUndo());
+	QVERIFY(ed.canRedo());
+
+	ed.redo();
+	QCOMPARE(ed.document().toString(), authored);
+	QVERIFY2(countById(ed.document().documentElement(), QStringLiteral("connector0pin")) == 1,
+	         "redo duplicated a pad -- two graphics sharing one id is a broken part, not a redo");
+}
+
+
+
+// The batch writes BOTH a schematic and a pcb svg in one call, and the shell splits the records by view so
+// each lands on its own tab's undo stack. Two live editors, byte comparisons on both after every step: a
+// record that leaked across views would delete or resurrect art in a file the user never clicked.
+void TestPESvgEditor::realizeAll_recordsLandOnlyInTheViewTheyDescribe()
+{
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QDomDocument fzp = parseFileToDom(fzpPath);
+	QVERIFY(!fzp.isNull());
+	const QMap<QString, QDomDocument> loaded = loadViewDocs(fzpPath);
+
+	// One job per view: the resistor names connectorNpin in every view (verified: one occurrence each in
+	// schematic/resistor.svg and pcb/axial_lay_2_400mil_pcb.svg, so removing one really does unrealize it).
+	QDomElement gone;
+	QDomDocument schematic = loaded.value(QStringLiteral("schematicView"));
+	QVERIFY2(PELink::findGraphic(schematic, QStringLiteral("connector0pin"), &gone),
+	         "fixture: the schematic resistor must ship connector0pin");
+	gone.parentNode().removeChild(gone);
+	QDomDocument pcb = loaded.value(QStringLiteral("pcbView"));
+	QVERIFY2(PELink::findGraphic(pcb, QStringLiteral("connector1pin"), &gone),
+	         "fixture: the pcb layout must ship connector1pin");
+	gone.parentNode().removeChild(gone);
+
+	PESvgEditor sch, board;
+	sch.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	sch.setDocument(schematic, QStringLiteral("schematicView"));
+	board.setDefaultVisibleLayers(QStringList() << QStringLiteral("copper0") << QStringLiteral("copper1"));
+	board.setDocument(pcb, QStringLiteral("pcbView"));
+	QCOMPARE(sch.undoCount(), 0);
+	QCOMPARE(board.undoCount(), 0);
+
+	const QString schBefore = sch.document().toString(), boardBefore = board.document().toString();
+	QMap<QString, QDomDocument> docs;
+	docs.insert(QStringLiteral("schematicView"), sch.document());
+	docs.insert(QStringLiteral("pcbView"), board.document());
+
+	const PELink::RealizeReport rep = PELink::realizeAll(fzp.documentElement(), docs, fzp);   // every view
+	QVERIFY2(rep.changed(), qPrintable(rep.summary()));
+	QVERIFY2(rep.changesByView.contains(QStringLiteral("schematicView")),
+	         "no records for the schematic write -- that tab's art would be irreversible");
+	QVERIFY2(rep.changesByView.contains(QStringLiteral("pcbView")),
+	         "no records for the pcb write -- that tab's art would be irreversible");
+
+	const QString schAuthored = sch.document().toString(), boardAuthored = board.document().toString();
+	QVERIFY2(schAuthored != schBefore, "the batch wrote nothing into the schematic");
+	QVERIFY2(boardAuthored != boardBefore, "the batch wrote nothing into the pcb");
+
+	QVERIFY2(sch.recordLinkAuthoring(rep.changesByView.value(QStringLiteral("schematicView"))),
+	         "the schematic editor refused its records");
+	QVERIFY2(board.recordLinkAuthoring(rep.changesByView.value(QStringLiteral("pcbView"))),
+	         "the pcb editor refused its records");
+	QCOMPARE(sch.undoCount(), 1);       // one step each, not one per graphic
+	QCOMPARE(board.undoCount(), 1);
+
+	// Undo tab A: ONLY tab A moves. This is the assertion the whole per-view split exists to protect.
+	sch.undo();
+	QCOMPARE(sch.document().toString(), schBefore);
+	QCOMPARE(board.document().toString(), boardAuthored);
+
+	// Undo tab B: its own write comes back, and tab A stays where its own undo left it.
+	board.undo();
+	QCOMPARE(board.document().toString(), boardBefore);
+	QCOMPARE(sch.document().toString(), schBefore);
+}
+
+
+// The chrome (Edit menu, toolbar) does not poll the model; it re-reads canUndo()/canRedo() when the editor
+// announces undoRedoChanged -- which on the undo path travels out of syncSelection(), not out of undo()
+// itself. That is fine as an implementation detail and invisible to the shell, so what is pinned here is
+// the OBSERVABLE contract: after undo/redo the shell is told, exactly once-ish, and the flags it reads
+// back are the new ones. Drop syncSelection() from undo() (or its emit) and "Undo" stays lit over an
+// empty history while "Redo" stays greyed after a step was taken back.
+void TestPESvgEditor::undoRedo_announcesHistoryEnablement()
+{
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("schematicView"));
+	QDomElement pad;
+	if (!PELink::findGraphic(doc, QStringLiteral("connector0pin"), &pad))
+		QFAIL("expected connector0pin in the shipped schematic svg to strip for this test");
+	pad.parentNode().removeChild(pad);
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.beginPlaceConnector(QStringLiteral("connector0"), QString());
+	ed.handlePress(QPointF(3.25, 4.5));
+	QVERIFY2(!byId(ed.document(), QStringLiteral("connector0pin")).isNull(), "the click drew nothing");
+	QVERIFY(ed.canUndo());
+
+	QSignalSpy history(&ed, SIGNAL(undoRedoChanged()));
+	QVERIFY(history.isValid());
+
+	ed.undo();
+	QVERIFY2(history.count() >= 1,
+	         "undo changed the history without announcing it -- the menu keeps the previous enablement");
+	QVERIFY(!ed.canUndo());
+	QVERIFY(ed.canRedo());
+
+	ed.redo();
+	QVERIFY2(history.count() >= 2,
+	         "redo changed the history without announcing it -- Redo would stay lit over an empty tail");
+	QVERIFY(ed.canUndo());
+	QVERIFY(!ed.canRedo());
+}
 
