@@ -516,8 +516,11 @@ State-of-record at the time of writing:
   `PEItemPlan`'s per-view layer filter selects what is shown. That is what makes Save a **lossless** round-trip:
   geometry edits persist in full and **no view colour is ever baked into the file** (the whole point — the raw file
   is the single source of truth; colourisation was only ever a display transform). The old `colouriseForView`
-  display helper is retained (still golden-tested) but is no longer applied on the load path. Save is golden-tested
-  in `test_pesvgeditor` (`save_roundTripsThroughDisk`, `save_failsWithoutFilepath`).
+  display helper is retained (still golden-tested) but is no longer applied on the load path. Save's failure path is
+  golden-tested in `test_pesvgeditor` (`save_failsWithoutFilepath`). **The round-trip golden this paragraph used to
+  cite, `save_roundTripsThroughDisk`, does not exist on any branch** — a false capability claim found on 2026-12-18
+  by `python3 docs/internal/check-doc-goldens.py` while answering an external review, and cited in two docs at once.
+  Do not restore the sentence; write the test (open gap: external-review response §5 item 9).
 - **Parts Editor TOOLING roadmap (newest, the active front — read this to continue):** the sole-renderer spine
   (render/select/move/undo/save) is DONE and **committed + pushed** to `feature/vector-editor`; **R1**
   resize-that-actually-resizes is DONE: generic `resizeTo` live-writes the selected box from the grabbed edge, and
@@ -738,6 +741,10 @@ State-of-record at the time of writing:
   stays open by definition. Golden `geom_polygonShapeIsClosed` proves it with a pixel A/B (closed polygon
   inks strictly more than the identical open polyline) -- a `QPainterPath::Element`-type probe does NOT work
   (Qt6 `closeSubpath()` is not reliably observable that way, so an element-type golden passes on broken code).
+  **CORRECTION (2026-12-18): that golden was deleted with the self-paint stack and closure was never re-pinned on the
+  typed-tree engine.** `peengine/pegeom.cpp:357` still calls `out.closeSubpath()` with a comment naming this exact
+  bug, but the only `<polygon>` tests (`test_peengine.cpp:882`, `:939`) exercise move/resize, never the closing
+  segment. Behaviour believed, not proven — recorded as a gap, not as coverage.
   (c) **`PESelfPaintItem::boundingRect` now reads stroke-width through `styleOf` (attribute OR CSS `style=`)**,
   matching `paintOne`. boundingRect previously read only the `stroke-width` ATTRIBUTE; for style=-authored art
   the dirty-rect was smaller than the painted pixels, so a changed thickness left stale paint / bled into a
@@ -994,7 +1001,9 @@ State-of-record at the time of writing:
   whole run in `onCommand` (advance the running cursor per value) and in `anchor` (an H/V run resolves to its last
   single value on the held axis); set `m_lastCurve='L'` after an M/L/H/V run so a stray `S`/`T` reflects a line.
   Goldens `geom_pathHVRunDecodesFully`/`geom_pathAnchorsHVRun`/`geom_pathSmoothCurveReflects`/`geom_pathArcRunDecodes`,
-  all mutation-tested. **Meta (the real lesson the user kept driving at): every tab hit "the same class" because the
+  all mutation-tested. **Rename map + gap (2026-12-18):** the H/V-run decode survives as `path_implicitRepeatChainDecodes`,
+  but **no current test feeds an `S` or `T` command at all**, so the smooth-control reflection pinned here is unpinned on
+  the new engine (`peengine/pegeom.cpp:160`, `:184`). Names in this paragraph are historical; grep for the behaviour. **Meta (the real lesson the user kept driving at): every tab hit "the same class" because the
   SHARED decoder skipped a command's continuation; per-tab symptoms are one bug. Make the shared `onCommand`/`anchor`
   honour EVERY command's implicit-repeat run and the whole class goes away — don't chase per-tab symptoms.**
 
@@ -1157,7 +1166,16 @@ a whole session because of it. On `fix/panelizer-truth` (pre-merge) `auto.pro` l
   `ls tests/auto/test_*/*.moc tests/auto/test_*/*.o tests/auto/test_*/Makefile` must find nothing
   (fix with `git clean -fdX tests/`), and after adding a test,
   `strings <builddir>/<suite>/<suite> | grep -c <newSlotName>` must be >= 1.
-- **Mutation-test a claimed fix before calling it fixed.** Break the line you fixed, rebuild, and
+- **Check that the goldens named in the docs still exist: `python3 docs/internal/check-doc-goldens.py`.** It pulls
+  every backticked `verb_camelCase` token out of `AGENTS.md` and the PE design docs and reports the ones no
+  `void NAME()` defines. Triage rules are in its docstring: historical sections legitimately name tests of the
+  deleted self-paint stack (the rename map lives in `docs/design/pe-engine-rewrite.md`, "Golden names drift"), so a
+  hit there is a naming problem; a **present-tense** claim naming a missing test is a real defect. The first run found
+  three: `save_roundTripsThroughDisk` (cited twice, defined nowhere), polygon closure and `S`/`T` smooth-curve
+  reflection (both implemented in `pegeom.cpp`, both silently unpinned by the rewrite).
+- **Grep for a constant in BOTH cases before claiming a behaviour is untested.** `grep 'fdde68' tests/` finds nothing
+  and the nested-copper recolour looks unpinned; the tests spell it `#FDDE68`. Case-sensitive greps produce false
+  gaps, which are worse than no gaps because they read like findings. Break the line you fixed, rebuild, and
   name the golden that fails. If nothing fails, the test does not cover the fix (and if the mutant
   "survives" an unverified rebuild, suspect a stale binary — `make` says nothing when a 0-byte or
   up-to-date object is lying).

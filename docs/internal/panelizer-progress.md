@@ -145,6 +145,11 @@ dirty. `saveDocument()` helper drives `saveToPath` and updates the status bar; t
 `visibleLayers` filter. Confirmed the raw-load still **renders correctly** (pads show, per-view filter intact) —
 verified with a real `Xvfb :99` xcb capture (offscreen is flaky for raster here).
 
+> **Retracted 2026-12-18.** The `save_roundTripsThroughDisk` golden described below is **defined on no branch** — it
+> was lost with the self-paint stack and never rewritten, while the claim survived in two documents. Kept verbatim as
+> the log records it; the round-trip test itself is an open gap. Found by
+> `python3 docs/internal/check-doc-goldens.py`; see `external-review-2026-12-18-response.md` §7.4.
+
 **Golden tests (`test_pesvgeditor`).** `save_roundTripsThroughDisk` — load a circle pad at (10,10), move it to
 (30,10) via a real DOM edit, `saveToPath` to a `QTemporaryDir` file, **re-parse** the file into a fresh doc and
 assert `localBounds == (27,7,6,6)` (cx=30) and `fill == #cc0000` (byte-faithful, no colour leaked); `saved` spy
