@@ -12,8 +12,12 @@
 > stack it replaced (`peselfpaintitem`/`peitemplan`/`peprimitivegeom`/`petransform`) is **deleted** — absent
 > from disk and from `pri/partseditor.pri`. Do not go looking for it and do not add goldens to it.
 > **The live TODO is the numbered "Open, honestly" list in §6.0, which already scopes the next slice for each
-> item** — short version: link authoring is the only authoring path still outside undo; ruler chrome paints
-> *under* the artwork; the `.fzp` has no dirty flag of its own. The old-stack sweep is finished (`pepath.*`,
+> item** — short version: ruler chrome paints *under* the artwork; the `.fzp` has no dirty flag of its own.
+> **Link authoring is NOT on that list any more** — a place click, a terminal drag, clearing an anchor and a
+> bulk `realizeAll` are all undoable as of S11 (`docs/design/pe-engine-rewrite.md` §6g):
+> `PEUndo::Entry::Kind` gained `Authoring`, and `PELink` reports what it wrote as `PEDomChange` records.
+> Do not restate the old "the linker writes raw DOM so it cannot be taken back" claim — grep the enum first.
+> The old-stack sweep is finished (`pepath.*`,
 > the last file, went 2026-12-17 with the four goldens that exercised it). The paragraphs below this banner
 > are **contract + history, not a queue** — read the paragraph for the layer you are touching, because each
 > one records the trap that layer closes. Golden names quoted in those historical paragraphs sometimes predate
@@ -285,9 +289,14 @@
 > bench's tab switching (the exact same string + clipped column identified it), i.e. stale backing store, not
 > a layout bug. Identify an artifact by its CONTENT before theorising about its cause.
 > **Still unverified (honest):** the dock's live appearance and the literal dock→canvas place click (the
-> handler `placeConnectorAt` is driven directly by goldens through `handlePress`). Undo still waits on S8:
-> both bulk `realizeAll` and the place click write raw DOM and `reloadFromDocument` resets history, so a user
-> who places 8 pins cannot Ctrl+Z them — say this out loud rather than let a user discover it.
+> handler `placeConnectorAt` is driven directly by goldens through `handlePress`). ~~Undo still waits on S8:~~
+> **[Superseded 2026-12-18 by S11 — `docs/design/pe-engine-rewrite.md` §6g.]** It no longer waits. The claim
+> above was right about the symptom and half right about the cause: `reloadFromDocument` really did call
+> `m_model.load()`, which clears the stack (and dropped the selection), and it now calls `reload()` — but a
+> non-clearing reload alone still records nothing, so Ctrl+Z would have jumped back to the last *typed* edit
+> instead of the last placement. Both halves landed: place click, terminal drag, clearing an anchor and a bulk
+> `realizeAll` each push one `Entry::Kind::Authoring` (per view for the batch), pinned by the `place_*`,
+> `clearTerminalFor_*` and `realizeAll_batch*` goldens in `test_pesvgeditor`.
 
 > **S10b meta-lessons (first real user drive of the linker: two reported defects, both fixed, 79 tests):**
 > the user opened the PE, and reported (a) *"I had to toggle linker in view — set those on by default"*, and

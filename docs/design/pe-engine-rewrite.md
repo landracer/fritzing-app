@@ -295,24 +295,27 @@ deleted from disk and from `pri/partseditor.pri`.
 | S5 edit primitives (`peedit`) | DONE |
 | S6 undo (`peundo`) | DONE |
 | S7 DOM-mirror keystone + `PEModel` + **widget & shell wiring** | DONE |
-| S8 authoring — create / delete / duplicate / insert / layer-move / new part / import / save-as-variant / connectors + terminals | DONE (its only real remainder is item 1 below) |
+| S8 authoring — create / delete / duplicate / insert / layer-move / new part / import / save-as-variant / connectors + terminals | DONE — its last remainder (the link layer was outside undo) closed 2026-12-18 by §6g |
 | S9 delete the old stack | DONE — sweep completed 2026-12-17: `pepath.{h,cpp}`, the last file left, is gone with the four goldens that exercised it |
 | render correctness, the link layer, the per-view linker | DONE — §6b–§6f |
+| S11 undoable link authoring (`PEDomChange` + `Entry::Kind::Authoring`) | DONE — §6g |
 
 **Undo coverage — stated exactly, because several lines further down are out of date.**
-`PEUndo::Entry::Kind` is `{Move, Resize, Anchor, Stroke, Property, TextContent, Create, Delete, MoveToLayer}`:
+`PEUndo::Entry::Kind` is
+`{Move, Resize, Anchor, Stroke, Property, TextContent, Create, Delete, MoveToLayer, Authoring}`:
 structural authoring **is** reversible — `PEModel::domAppendChild` / `domRemoveById` / `domCloneAppend` push a
 `Create` / `Delete` entry and then call `reload()`, which rebuilds the typed tree but **keeps** history
 (`reload()` is not `load()`; only `load()` clears the stack). Goldens:
 `editor_createGraphicIsUndoableAndRedoable`, `editor_deleteGraphicRemovesAndRestoresInPlace`, and the R5c
-layer-move undo/redo test. **The one authoring path still outside undo is the connector link layer:**
-`PESvgEditor::placeConnectorAt` writes the pin/anchor straight into the DOM with no entry, and the bulk
-`PELink::realizeAll` path lands through `reloadFromDocument()` → `PEModel::load()`, which clears history.
-Any sentence below that says "reversible create/delete is S8" was written before those kinds landed.
+layer-move undo/redo test. **And since S11 (§6g) so is the connector link layer**: a place click, a terminal
+drag, clearing an anchor and a bulk `PELink::realizeAll` each push one `Authoring` entry — a raw-DOM write has
+no typed node to replay and no handle that survives the reload, so the record is a before/after snapshot of
+the graphic itself (`PEDomChange`), keyed by id. Any sentence below that says "reversible create/delete is
+S8", or that the linker's art "cannot be taken back", predates those kinds.
 
-**Verification.** 18/18 suites green (`tests/auto/auto.pro`): `test_peengine` 76, `test_pesvgeditor` 78,
+**Verification.** 18/18 suites green (`tests/auto/auto.pro`): `test_peengine` 86, `test_pesvgeditor` 88,
 `test_pealign` 26, `test_peviewwriter` 8, `test_peunits` 13, `test_peviewlayermap` 11, `test_pedfault` 7,
-`test_panelizer` 6, `test_gerberpreview` 8, plus the 9 Boost suites — 4,636 lines of parts-editor goldens in
+`test_panelizer` 6, `test_gerberpreview` 8, plus the 9 Boost suites — 5,499 lines of parts-editor goldens in
 `test_peengine` + `test_pesvgeditor` alone. App-level: the env-gated tab bench in
 `docs/design/pe-performance-guardrails.md` drives the real `PEMainWindow` through the real event loop —
 per-tab repaint 0–44 ms, no starvation `GAP`, no `MODAL` — and `PE_BENCH_HIGHLIGHT=1 PE_BENCH_SHOTS=<dir>`
@@ -330,17 +333,12 @@ golden that cannot fail.
 
 **Open, honestly — each with the next slice already scoped, so a fresh session does not have to re-derive it:**
 
-1. **Link authoring is the one authoring path outside undo.** `PESvgEditor::placeConnectorAt` writes the pin
-   and anchor straight into the DOM with no entry; bulk `PELink::realizeAll` lands via
-   `reloadFromDocument()` → `PEModel::load()`, which *clears* history. A user who places 8 pins cannot
-   Ctrl+Z them.
-   *Next slice:* make `PELink::ensurePin` / `ensureTerminal` report **created vs updated** (they are upserts
-   today and return a bare bool), push one `PEUndo::Entry::Kind::Create` per element actually created (the
-   kind already exists and `domAppendChild` proves the shape: element + parent + index, undo removes, redo
-   re-inserts), and give `realizeAll` a **non-clearing** reload — `PEModel::reload()` keeps history,
-   `load()` does not, and that difference is the whole bug. Write the golden first: place one pin, undo,
-   require the graphic *and* the `<p>`-declared anchor to be gone, redo, require both back — and mutation-test
-   it by dropping the push.
+1. ~~**Link authoring is the one authoring path outside undo.**~~ **CLOSED 2026-12-18 (S11, §6g).** A place
+   click, a terminal drag, clearing an anchor and a bulk `PELink::realizeAll` are all one Ctrl+Z each. The
+   scoped guess ("push one `Create` per element actually created") turned out to be the wrong shape — `Create`
+   cannot express *reposition* — and the shipped record is a before/after snapshot of the graphic keyed by id
+   (`PEDomChange` → `Entry::Kind::Authoring`). See §6g for why, and for the three bugs the goldens caught on
+   the way.
 2. **Ruler chrome paints in `drawBackground`, i.e. *under* the artwork**, so at high zoom, art covering the
    viewport edge hides the ruler there.
    *Next slice:* move the ticks + labels into the **ruler band child widgets** rather than to
@@ -868,4 +866,129 @@ The "before" column is the bug report itself: breadboard and schematic ringed, P
 count amber in a single shot — pcb copper is recoloured to `#fdde68`/`#f9a435` and authored `#f7bd13`, all
 within a few channel units of the ring's `#ffc400`, so a colour match there is a coin toss.
 
+
+
+## 6g. S11 — undoable link authoring (2026-12-18)
+
+Closes §6.0 open item 1. The linker is the authoring surface that writes the **raw DOM** instead of going
+through `PEEdit`: `PELink::ensurePin` / `ensureTerminal` and their callers (`PESvgEditor::placeConnectorAt`,
+`PEMainWindow::placeConnectorHere`, `PEMainWindow::realizeMissingLinks`) upsert `<circle>` / `<line>` / `<rect>`
+elements into a view's layer group, then refresh the typed tree.
+
+**Two halves, both required.** `PESvgEditor::reloadFromDocument()` called `m_model.load(document())`, and
+`load()` **clears the stack** — so the first change was the non-clearing `reload()`. That alone would only have
+made Ctrl+Z jump to the previous *typed* edit rather than the previous *placement*: nothing had ever recorded
+the write. **The record is the feature**; the reload was the trap that hid its absence.
+
+**The record: `PEDomChange`** (declared in `peundo.h` beside the typed `Entry`, implemented beside `PEUndo`):
+before/after snapshots of the graphic plus `beforeParentId` / `afterParentId` and `beforeIndex` / `afterIndex`;
+`settle()` closes it; `changed()` answers "is there anything here to remember". One
+`Entry::Kind::Authoring` holds a **list**, because the unit of undo is the user's action and not the element: a
+place click creates the pin *and* the declared locator, and `realizeAll()` is one action per view. Undo replays
+the list in reverse, redo forward, restoring by **id** — reusing the recorded node where it is still the live
+element with that id (the common case: only an attribute changed) and re-attaching the snapshot otherwise, into
+the current tree by the recorded parent id so a reload that rebuilt every node cannot strand it.
+
+**Why not `Kind::Create`, the shape §6.0 scoped.** `ensurePin` / `ensureTerminal` are **upserts**: the same
+click creates a graphic or moves one that exists. A create-recorded undo **deletes a pad the user only moved**.
+The snapshot describes what was there before the click, so both branches undo correctly — which also covers "the
+user moved a pad that has no anchor" (a reposition, nothing created) and "the user moved a graphic the engine
+cannot move" (an art change with nothing to record).
+
+**`settled` is load-bearing.** `before.isNull()` cannot mean both "there was nothing here" and "the snapshot was
+never finished": the first is a creation, the second must make the record **inert**, or cancelling a
+half-finished authoring step would delete the graphic the next time Ctrl+Z was pressed.
+
+**Cancel reuses undo's primitive.** `restoreDomChange()` is exported from the engine and the terminal drag's
+release-on-its-own-start-point calls it instead of writing coordinates again. Two measured reasons: rewriting a
+`<line>`'s `x1`/`x2` as `oldX + (newX - startX)` does not reproduce the original bytes when the author shipped
+the endpoints in the other order; and a schematic pin's locator is a `<rect>` **with no coordinates of its own**
+(it is positioned by its parent group's transform), so rewriting it lands in the wrong place while looking like
+it worked. A cancelled drag must be undone exactly, not re-derived.
+
+**A reload frees the typed tree, so typed entries are re-pointed rather than trusted.** `reloadFromDocument()`
+ends in `PEUndo::repointHandles()`: every entry is re-resolved by id, **including entries a previous reload made
+inert** — undo of a delete brings a graphic back, and a typed edit recorded after it must be replayable. An
+entry whose id no longer resolves becomes inert (`e.node = nullptr`; the typed `case`s all guard on it) instead
+of pointing at freed memory. Selection survives the same way, because `reload()` re-resolves it by id.
+
+**UI wiring.** `undo()` / `redo()` now emit `linkStateChanged()` and `dirtyChanged()`. After an undo the chip,
+the dock and the Links dashboard re-read the fzp + DOM and the row flips back to *Pin missing* without a tab
+switch; the dirty flag tracks the document instead of the last raw write. `PEModel::recordAuthoring()` dirties
+only on a change that was actually recorded, so a no-op click does not make a clean part unsaved.
+
+
+**No-op is not "record nothing".** A drag that ends where it began must also **roll its live writes back**.
+Recording nothing while leaving the anchor at the furthest point the mouse reached is exactly the reported bug
+shape: the document claims clean and the art is somewhere else.
+
+**Goldens.** Engine (`test_peengine`, +8): `domchange_snapshotSettleChangedMatrix`,
+`domAuthoring_createUndoRemovesRedoReinserts`, `domAuthoring_repositionUndoRestoresOldBox`,
+`domAuthoring_reparentUndoMovesBackToOldGroup`, `domAuthoring_batchIsOneStepAndRedoRestoresOrder`,
+`domAuthoring_noOpPushesNothingAndKeepsSelection`, `domAuthoring_reloadsRepointEarlierTypedEditsById`,
+`domAuthoring_untouchedEntrySurvivesReload`. Editor (`test_pesvgeditor`, +10):
+`place_undoRemovesBothTheCreatedPadAndAnchor`, `place_undoOfARepositionedPadRestoresItsOldSpot`,
+`place_writesTheAnchorAndLeavesArtItCannotMove`, `place_noOpClickPushesNothingAndStaysClean`,
+`place_terminalDragIsUndoableAsOneStep`, `place_terminalDragBackToItsStartPushesNothing`,
+`clearTerminalFor_undoRestoresTheAnchorLocator`, `realizeAll_batchUndoRestoresTheWholeView`,
+`realizeAll_recordsLandOnlyInTheViewTheyDescribe` (two live editors: undoing the schematic tab must leave the
+pcb tab's bytes alone, and vice versa), and `undoRedo_announcesHistoryEnablement` (the shell is told the
+history changed, and the flags it reads back are the new ones). The two
+`undoCount()` probes exist because `canUndo()` stays true once anything has ever been committed — "this action
+consumed no undo step" needs the count, and `PESvgEditor` had to expose one to be testable at all.
+
+**Mutation results.** M2 `restoreDomChange` uses `afterParentId` in both directions → killed by
+`domAuthoring_reparentUndoMovesBackToOldGroup`. M3 `PEDomChange::changed()` returns true whenever settled →
+killed by `domchange_snapshotSettleChangedMatrix` + `domAuthoring_noOpPushesNothingAndKeepsSelection`. M4 skip
+the cancel rollback in `handleRelease` → killed by `place_terminalDragBackToItsStartPushesNothing`, which
+compares the markup byte-for-byte. M5 `repointHandles` keeps an existing non-null node instead of re-resolving →
+killed by `domAuthoring_reloadsRepointEarlierTypedEditsById`. M6 `realizeAll` files every pin record under one
+hard-coded view instead of `cell.view` -> killed by `realizeAll_recordsLandOnlyInTheViewTheyDescribe`. M7 drop
+`syncSelection()` from `PESvgEditor::undo()` (the announcement the Edit menu listens for comes out of it) ->
+killed by `undoRedo_announcesHistoryEnablement`. **M1 survived, and that is recorded rather than
+hidden:** unwinding the batch forward instead of in reverse is not observable, because every record restores a
+*distinct* id and the linker never produces two records touching one element. The same fact bounds the design:
+**slot fidelity is exact for a single-record batch and only approximate for a batch that re-orders several
+siblings of one group**, each graphic returning to the index it recorded against the pre-batch tree. The linker
+creates or repositions in place, so that is unreachable today; a batch that genuinely re-orders siblings needs a
+whole-sibling-list snapshot, not a stack of index restores.
+
+**Meta-lessons.**
+1. **The shape written in the TODO was wrong, and the golden caught it before a user could.** §6.0 said "push
+   one `Create` per element actually created"; the first draft of the golden — place, then place again elsewhere,
+   then undo twice — showed what that means: the second undo deletes the pad the user only moved.
+   Upsert + undo ⇒ snapshot.
+2. **Shipped library data broke two assumptions.** A schematic connector's pin is a `<line>` (it has `x1/y1`, no
+   `cx`): an anchor centred on `cx` passed on a breadboard fixture and failed on the real resistor schematic.
+   And the locator the fzp declares for it is an **invisible** `<rect>` positioned by a group transform. Same
+   lesson as §6c/§6e — reproduce against the part, not the fixture.
+3. **`ensurePin` must not move art it cannot move.** The batch action feeds the same upsert, so "nudge the
+   existing graphic to the click" would have dragged every already-realized pad to a viewBox centre. An
+   un-movable graphic is left exactly where it is and the caller says *art changed, nothing to record*.
+4. **Two-sided state needs two fields.** `settle()` overwrote the single `parentId` with the after-group, so
+   undoing a re-parent re-attached the node where it already was — a silent no-op. Three tests failed in three
+   different ways before it was visible, one of them a wrong assertion in my own batch golden, which had been
+   green for exactly that reason.
+5. **`PESvgEditor::undo()` is `void`.** Assert the effects (history, markup, selection, dirty), not a return
+   value — a `QCOMPARE(editor.undo(), true)` golden is a compile error.
+6. **Qt6 `QDomElement` has no `toString()`** (only `QDomDocument` does); subtree comparison goes through
+   `QDomNode::save()` into a `QTextStream`, in the engine and in the suite (`markupOf()`).
+7. **A stale build directory invents failures.** One directory reported `test_svg` failing to link
+   `SvgFileSplitter::separateByLayer` while two others built it clean — and `test_svg` includes nothing this
+   slice touched. Fresh dir + fresh qmake before believing a red.
+8. **A fix I wrote and then deleted: check WHICH call site carries the guarantee.** `undo()` / `redo()` looked
+   as though they never emitted `undoRedoChanged()`, which is what the Edit menu (`PEMainWindow` connects it to
+   `updateEditActions()`) and the standalone tool listen to for enablement, and the AGENTS history says that
+   binding was once genuinely dead. So I added the emit plus a golden -- and the golden **survived** deleting my
+   emit, because `undo()` calls `syncSelection()`, which emits it unconditionally. The redundancy was harmless,
+   but a change that cannot be falsified is not a change: it came out, and the golden was rewritten to pin the
+   observable contract (after undo/redo the shell is told, and the flags it reads back are the new ones), which
+   M7 kills. A stale menu needs three things -- a signal, a call site that emits it, and a listener; verify all
+   three before adding a fourth.
+
+
+**Honest gaps.** History is **per view tab**: `realizeAll()` is one Ctrl+Z *per affected view*, not one step for
+the whole batch across views — each editor owns its stack, which is what each tab's Undo means. The `.fzp` side
+still has no dirty flag of its own (§6.0 item 4), so a metadata-only link edit does not prompt on close. And the
+dock→canvas gesture is exercised in goldens through `handlePress` rather than a real mouse (§6.0 item 3).
 
