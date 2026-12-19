@@ -216,6 +216,25 @@ QString PEModel::domCloneAppend(const QString & id, const QString & idPrefix, co
 	return newId;
 }
 
+// Record authoring a collaborator already applied to the DOM (see the header). The DOM was written by the
+// caller, so nothing here applies anything -- it only records HOW to put each graphic back, then re-reads
+// the typed tree so the new art becomes a real, selectable, hittable unit. reload() and not load(): load()
+// clears the undo stack, which is exactly what made link authoring irreversible.
+bool PEModel::recordAuthoring(const QVector<PEDomChange> & changes) {
+	QVector<PEDomChange> kept;
+	for (const PEDomChange & c : changes) {
+		if (c.changed()) kept.append(c);
+	}
+	if (kept.isEmpty()) return false;
+	PEUndo::Entry e;
+	e.kind = PEUndo::Entry::Kind::Authoring;
+	e.changes = kept;
+	e.id = kept.constFirst().id;      // the batch's identity for logs/labels: the first graphic it wrote
+	m_undo.push(e);
+	reload();
+	return true;
+}
+
 bool PEModel::setSelectedFillColorString(const QString & raw) {
 	PEGraphicsElement * n = m_scene.selected(); if (n == nullptr || raw.isEmpty()) return false;
 	const QString from = n->rawAttribute(QStringLiteral("fill")); if (from == raw) return true;
@@ -313,6 +332,16 @@ void PEModel::reload()
 	const QString sel = selectedId();
 	m_scene.setRoot(PEDocument::load(m_doc));
 	if (!sel.isEmpty()) { if (PEGraphicsElement * g = findByRawId(sel)) m_scene.select(g); }
+	// The rebuild just freed EVERY typed node, so any undo entry holding one is now holding freed memory --
+	// and the next Ctrl+Z would replay on it. Re-point the typed entries by id. Only an id that exists in the
+	// DOM is trustworthy: the loader also MINTS ids (a per-load counter, never written back), and inserting or
+	// removing a leaf shifts those, so re-pointing by a minted id could silently aim an old edit at a
+	// different graphic. Unresolvable entries go inert instead -- no crash, no edit of the wrong shape.
+	m_undo.repointHandles([this](const QString & id) -> PEGraphicsElement * {
+		if (id.isEmpty()) return nullptr;
+		if (findElementByIdDom(m_doc.documentElement(), id).isNull()) return nullptr;
+		return findByRawId(id);
+	});
 }
 
 } // namespace PEEngine

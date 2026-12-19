@@ -250,12 +250,16 @@ QList<Row> build(const QDomElement & fzpRoot, const QMap<QString, QDomDocument> 
 // ---- authoring: realize a declared link ------------------------------------
 
 bool ensurePin(QDomDocument & svgDoc, const QString & layerId, const QString & svgId,
-               QPointF center, qreal radius)
+               QPointF center, qreal radius, PEEngine::PEDomChange * change)
 {
     if (svgDoc.isNull() || svgId.isEmpty()) return false;
     // QDom::appendChild is non-const, so the group cannot be a const QDomElement (AGENTS 5).
     QDomElement group = layerGroup(svgDoc, layerId);
     if (group.isNull()) return false;      // never misfile a pin onto the svg root
+
+    // Snapshot BEFORE writing: whether a graphic already carried this id, and with what attributes, is
+    // exactly the information the write destroys.
+    PEEngine::PEDomChange rec = PEEngine::snapshotDom(svgDoc, svgId);
 
     QDomElement existing;
     if (findGraphic(svgDoc, svgId, &existing)) {
@@ -266,6 +270,7 @@ bool ensurePin(QDomDocument & svgDoc, const QString & layerId, const QString & s
             existing.setAttribute(QStringLiteral("cx"), QString::number(center.x()));
             existing.setAttribute(QStringLiteral("cy"), QString::number(center.y()));
         }
+        if (change) { PEEngine::settleDom(&rec, svgDoc); *change = rec; }
         return true;
     }
 
@@ -282,13 +287,19 @@ bool ensurePin(QDomDocument & svgDoc, const QString & layerId, const QString & s
                                                                      : QStringLiteral("#F7BD13"));
     pad.setAttribute(QStringLiteral("stroke-width"), QString::number(qMax(radius * 0.5, 0.0001)));
     group.appendChild(pad);
+    if (change) { PEEngine::settleDom(&rec, svgDoc); *change = rec; }   // before was null => a create
     return true;
 }
 
 bool ensureTerminal(QDomDocument & svgDoc, const QString & layerId, const QString & terminalId,
-                    QPointF center)
+                    QPointF center, PEEngine::PEDomChange * change)
 {
-    return PETerminal::setTerminalRect(svgDoc, layerId, terminalId, center);
+    // The rect writer lives in PETerminal (it is shared with the terminal-handle drag), so the snapshot
+    // wraps the call rather than reaching into it: same before/after record whatever shape the write takes.
+    PEEngine::PEDomChange rec = PEEngine::snapshotDom(svgDoc, terminalId);
+    const bool ok = PETerminal::setTerminalRect(svgDoc, layerId, terminalId, center);
+    if (change) { PEEngine::settleDom(&rec, svgDoc); *change = rec; }
+    return ok;
 }
 
 bool declareTerminal(QDomDocument & fzpDoc, const QString & connectorId,
@@ -312,12 +323,15 @@ bool declareTerminal(QDomDocument & fzpDoc, const QString & connectorId,
     return false;
 }
 
-bool clearTerminal(QDomDocument & svgDoc, const QString & terminalId) {
+bool clearTerminal(QDomDocument & svgDoc, const QString & terminalId, PEEngine::PEDomChange * change) {
     QDomElement el;
     if (!findGraphic(svgDoc, terminalId, &el)) return false;
     QDomNode parent = el.parentNode();
     if (parent.isNull()) return false;
+    PEEngine::PEDomChange rec = PEEngine::snapshotDom(svgDoc, terminalId);
     parent.removeChild(el);
+    // `after` stays null -- that IS the record of a removal, so undo puts the rect back in its slot.
+    if (change) { PEEngine::settleDom(&rec, svgDoc); *change = rec; }
     return true;
 }
 
@@ -472,18 +486,23 @@ RealizeReport realizeAll(const QDomElement & fzpRoot,
                 const int perRow = qMax(1, qMin(kPerRowHint, int(vb.width() / step)));
                 const QPointF center(vb.center().x() - (perRow * step) / 2.0 + (n % perRow) * step + step / 2.0,
                                      vb.center().y() + (n / perRow) * step);
-                if (!ensurePin(doc, cell.layerId, cell.svgId, center, radius)) {
+                PEEngine::PEDomChange pinChange;
+                if (!ensurePin(doc, cell.layerId, cell.svgId, center, radius, &pinChange)) {
                     rep.failures << QStringLiteral("%1: no layer group '%2' to draw %3 into")
                                         .arg(what, cell.layerId, cell.svgId);
                     continue;
                 }
                 ++rep.pinsCreated;
+                if (pinChange.changed()) rep.changesByView[cell.view].append(pinChange);
                 // One cell can need BOTH: build() reports PinMissing first, so an anchor declared on a pin
                 // that did not exist yet is still missing once the pin appears.
-                if (!cell.terminalId.isEmpty()
-                    && ensureTerminal(doc, cell.layerId, cell.terminalId, center)
-                    && declareTerminal(fzpDoc, row.connectorId, cell.view, cell.terminalId)) {
-                    ++rep.anchorsCreated;
+                if (!cell.terminalId.isEmpty()) {
+                    PEEngine::PEDomChange anchorChange;
+                    const bool anchored = ensureTerminal(doc, cell.layerId, cell.terminalId, center, &anchorChange);
+                    if (anchorChange.changed()) rep.changesByView[cell.view].append(anchorChange);
+                    if (anchored && declareTerminal(fzpDoc, row.connectorId, cell.view, cell.terminalId)) {
+                        ++rep.anchorsCreated;
+                    }
                 }
                 viewDocs[cell.view] = doc;
                 continue;
@@ -492,11 +511,13 @@ RealizeReport realizeAll(const QDomElement & fzpRoot,
             // AnchorMissing: the pin is drawn, so anchor to its real centre.
             QPointF center = vb.center();
             graphicCenter(doc, cell.svgId, &center);
-            if (!ensureTerminal(doc, cell.layerId, cell.terminalId, center)) {
+            PEEngine::PEDomChange anchorChange;
+            if (!ensureTerminal(doc, cell.layerId, cell.terminalId, center, &anchorChange)) {
                 rep.failures << QStringLiteral("%1: no layer group '%2' to anchor %3 into")
                                     .arg(what, cell.layerId, cell.terminalId);
                 continue;
             }
+            if (anchorChange.changed()) rep.changesByView[cell.view].append(anchorChange);
             declareTerminal(fzpDoc, row.connectorId, cell.view, cell.terminalId);
             ++rep.anchorsCreated;
             viewDocs[cell.view] = doc;

@@ -736,13 +736,33 @@ void PESvgEditor::reloadFromDocument(bool markDirty)
 	// the Save/Discard prompt the moment this returns.
 	const bool dirty = markDirty || m_dirty || m_model.dirty();
 	clearSnapState();
-	m_model.load(document());
-	m_selectedId.clear();
+	// reload(), NOT load(). load() clears the undo stack, and this was the only path back into the model
+	// after bulk link authoring -- so "create every missing graphic" silently discarded the user's whole
+	// edit history along with any chance of taking the batch back. The out-of-band writes were made through
+	// m_model.documentMut(), so the model's own document is already current; only the typed tree is stale.
+	m_model.reload();
 	m_dirty = dirty;
 	m_needInitialFit = true;
 	rebuildScene();
+	syncSelection();          // mirror the tree's selection (reload re-resolves it by id) rather than drop it
 	emit dirtyChanged(dirty);
 	emit undoRedoChanged();
+}
+
+bool PESvgEditor::recordLinkAuthoring(const QVector<PEEngine::PEDomChange> & changes)
+{
+	// The batch is already in the DOM (PELink wrote it); all that is left is to make it ONE undo step and
+	// re-read the canvas. recordAuthoring does the reload and drops records that changed nothing, so a
+	// batch that turned out to be a no-op neither dirties the document nor pushes history.
+	if (!m_model.recordAuthoring(changes)) return false;
+	m_dirty = true;
+	rebuildScene();
+	drawTerminalHandles();
+	syncSelection();
+	emit dirtyChanged(true);
+	emit undoRedoChanged();
+	emit linkStateChanged();
+	return true;
 }
 
 void PESvgEditor::setVisibleLayers(const QStringList & layerGroupIds)
@@ -753,6 +773,7 @@ void PESvgEditor::setVisibleLayers(const QStringList & layerGroupIds)
 
 bool PESvgEditor::canUndo() const { return m_model.canUndo(); }
 bool PESvgEditor::canRedo() const { return m_model.canRedo(); }
+int PESvgEditor::undoCount() const { return m_model.undoCount(); }
 
 QString PESvgEditor::defaultUnits()
 {
@@ -1191,13 +1212,18 @@ bool PESvgEditor::createPinFor(const QString & cid, QPointF scenePoint, qreal ra
 	// layer group, so a pin can never be misfiled onto the svg root where the layer filter would hide it.
 	const QDomElement group = terminalLayerGroup();
 	if (group.isNull() || cid.isEmpty()) return false;
+	PEDomChange change;
 	if (!PELink::ensurePin(m_model.documentMut(), group.attribute(QStringLiteral("id")),
-								authoredGraphicIdFor(cid), scenePoint, radius))
+								authoredGraphicIdFor(cid), scenePoint, radius, &change))
 		return false;
-	m_dirty = true;                      // the raw svg is the source of truth, and this just wrote to it
-	emit dirtyChanged(true);
+	const bool recorded = m_model.recordAuthoring({ change });
+	// Dirty only when something actually moved: a click that landed the pad on its own existing spot must
+	// not make the tab look unsaved (AGENTS: a seed must not look like an edit). When recorded, the model
+	// has already re-read the typed tree; when not, the DOM is unchanged and the tree is still current.
+	if (recorded) { m_dirty = true; emit dirtyChanged(true); }
 	rebuildScene();                      // the new graphic becomes a selectable unit immediately
 	drawTerminalHandles();
+	if (recorded) emit undoRedoChanged();
 	emit linkStateChanged();
 	return true;
 }
@@ -1205,12 +1231,17 @@ bool PESvgEditor::createPinFor(const QString & cid, QPointF scenePoint, qreal ra
 bool PESvgEditor::clearTerminalFor(const QString & cid)
 {
 	if (cid.isEmpty()) return false;
-	if (!PELink::clearTerminal(m_model.documentMut(), PETerminal::terminalIdForConnector(cid))) return false;
-	m_dirty = true;
-	emit dirtyChanged(true);
-	m_model.reload();
+	PEDomChange change;
+	if (!PELink::clearTerminal(m_model.documentMut(), PETerminal::terminalIdForConnector(cid), &change)) return false;
+	// Undoable: deleting the anchor a routing depends on is exactly what a user reaches Ctrl+Z for. The
+	// record reads "this graphic was here, now it is gone", so undo puts the rect back in its own slot.
+	// The reload fallback covers the case the record refused (nothing genuinely changed) so the tree can
+	// never be left pointing at a DOM that no longer has the rect.
+	if (!m_model.recordAuthoring({ change })) m_model.reload();
+	else { m_dirty = true; emit dirtyChanged(true); }
 	drawTerminalHandles();
 	emit linkStateChanged();
+	emit undoRedoChanged();
 	return true;
 }
 
@@ -1226,19 +1257,35 @@ bool PESvgEditor::placeConnectorAt(const QString & cid, const QString & terminal
     if (group.isNull()) return false;          // never author outside a layer group
     QDomDocument & doc = m_model.documentMut();
     const QString layerId = group.attribute(QStringLiteral("id"));
+    // Both writers are UPSERTS and the records come out of them: the same click can create a pad or move
+    // one that already exists, and undo has to know which. Restoring the pre-click box for a move versus
+    // deleting the graphic for a create is the difference between "undo the placement" and "delete the
+    // user's pad" -- which is exactly what a created-or-not bool could never have got right.
+    QVector<PEDomChange> written;
+    PEDomChange pinChange;
     // Named for what the fzp declares for THIS view, not for the "pin" convention: on a part whose copper
     // graphic is connector0pad, creating connector0pin would leave the declared link just as unrealized
     // as before the click.
-    if (!PELink::ensurePin(doc, layerId, authoredGraphicIdFor(cid), scenePoint, PELink::pinRadius(doc)))
+    if (!PELink::ensurePin(doc, layerId, authoredGraphicIdFor(cid), scenePoint, PELink::pinRadius(doc), &pinChange))
         return false;
+    if (pinChange.changed()) written.append(pinChange);
 
     bool anchored = false;
-    if (!terminalId.isEmpty()) anchored = PELink::ensureTerminal(doc, layerId, terminalId, scenePoint);
+    if (!terminalId.isEmpty()) {
+        PEDomChange anchorChange;
+        anchored = PELink::ensureTerminal(doc, layerId, terminalId, scenePoint, &anchorChange);
+        if (anchorChange.changed()) written.append(anchorChange);
+    }
 
-    m_dirty = true;                            // the raw svg is the source of truth, and this wrote to it
-    emit dirtyChanged(true);
+    // ONE Ctrl+Z takes the whole click back -- pad and anchor together, because one click is one action.
+    // recordAuthoring also reloads the typed tree, which is what turns the new pad into a selectable,
+    // hit-testable unit instead of DOM the engine cannot see. Dirty is set ONLY when the batch recorded:
+    // a click that landed the pad exactly where it already was must not make the tab look unsaved.
+    const bool recorded = m_model.recordAuthoring(written);
+    if (recorded) { m_dirty = true; emit dirtyChanged(true); }
     rebuildScene();                            // the new graphic becomes a selectable unit immediately
     drawTerminalHandles();
+    if (recorded) emit undoRedoChanged();
     emit linkStateChanged();
     emit connectorPlaced(cid, anchored ? terminalId : QString());
     return true;
@@ -1463,6 +1510,9 @@ void PESvgEditor::handlePress(const QPointF & scenePos)
 		if (!cid.isEmpty()) {
 			m_dragging = true; m_dragMoved = false; m_dragTerminalId = cid; m_dragSceneStart = scenePos;
 			QPointF cur; terminalHandlePos(cid, &cur); m_termFrom = m_termTo = cur;
+			// Grab the pre-drag DOM NOW. The drag writes the anchor rect on every mouse move, so by release
+			// the values an undo needs are gone -- this snapshot is the only record of where it started.
+			m_termChange = snapshotDom(m_model.document(), PETerminal::terminalIdForConnector(cid));
 			// Two-way sync, as the old PE had it: grabbing a handle tells the shell WHICH connector, so the
 			// Connectors dashboard selects that row instead of leaving the user to match them up by eye.
 			emit connectorActivated(cid);
@@ -1595,17 +1645,40 @@ void PESvgEditor::handleRelease(const QPointF & scenePos)
 		const QString cid = m_dragTerminalId; m_dragTerminalId.clear();
 		const QPointF to = m_termTo, from = m_termFrom;
 		const QDomElement group = terminalLayerGroup();
+		// The record taken at press is consumed here either way: a drag that ends where it began wrote
+		// nothing, and a stale record must never be settled by the NEXT gesture.
+		PEDomChange dragChange = m_termChange;
+		m_termChange = PEDomChange();
 		if (to == from || group.isNull()) {
-			if (!group.isNull())
+			// Nothing to record -- but the LIVE drag rewrote the rect on every mouse-move event, so a no-op
+			// has to be ROLLED BACK, not merely left unrecorded: releasing where you pressed would otherwise
+			// leave the anchor sitting at the furthest point the pointer wandered to. Restore the pre-drag
+			// markup verbatim with the same primitive undo uses; re-deriving it by writing `from` back would
+			// leave cosmetically different numbers (and, for a locator rect, a half-size offset) in a file the
+			// user never changed. A handle with no rect at press snapshotted before == null, so a rect the tap
+			// created comes back out too -- a tap must not author art.
+			if (!dragChange.id.isEmpty()) {
+				restoreDomChange(m_model.documentMut().documentElement(), dragChange, /*forward=*/false);
+			} else if (!group.isNull()) {
 				PETerminal::setTerminalRect(m_model.documentMut(), group.attribute("id"),
 				                            PETerminal::terminalIdForConnector(cid), from);
+			}
 			m_model.reload(); syncSelection(); updateSelectionVisual();
 			emit linkStateChanged();   // the dashboard re-reads PELink::build off this
 			return;
 		}
 		PETerminal::setTerminalRect(m_model.documentMut(), group.attribute("id"),
 		                            PETerminal::terminalIdForConnector(cid), to);
-		m_model.reload(); syncSelection(); updateSelectionVisual();
+		// Settle the press snapshot against where the drag ended: THAT is the record of the whole drag, and
+		// it goes on the stack as one step (not one per mouse-move event). A drag that lands back on its own
+		// start point settles to no change and pushes nothing -- a seed must not look like an edit.
+		settleDom(&dragChange, m_model.document());
+		const bool recorded = m_model.recordAuthoring({ dragChange });
+		if (!recorded) m_model.reload();
+		else m_dirty = true;                 // the anchor moved in the raw svg; the close prompt must fire
+		syncSelection(); updateSelectionVisual();
+		if (recorded) emit dirtyChanged(true);
+		emit undoRedoChanged();
 		emit linkStateChanged();   // the dashboard re-reads PELink::build off this
 		return;
 	}
@@ -1951,6 +2024,15 @@ void PESvgEditor::undo()
 	m_dirty = m_model.dirty();
 	syncSelection();
 	rebuildScene();
+	// Undo can create or destroy a LINK (place / clear / drag an anchor are all undoable now), so the
+	// per-tab chip and the linker dock must re-read PELink::build rather than keep counting a state the
+	// canvas no longer has.
+	emit dirtyChanged(m_dirty);
+	emit linkStateChanged();
+	// undoRedoChanged() is NOT emitted here: syncSelection() above is what announces history
+	// changes to the shell (PEMainWindow connects it to updateEditActions), and
+	// undoRedo_announcesHistoryEnablement pins that it does -- an extra emit here would just
+	// double every menu refresh.
 }
 void PESvgEditor::redo()
 {
@@ -1958,6 +2040,10 @@ void PESvgEditor::redo()
 	m_dirty = m_model.dirty();
 	syncSelection();
 	rebuildScene();
+	emit dirtyChanged(m_dirty);
+	emit linkStateChanged();
+	// undoRedoChanged() travels from syncSelection() above -- see undo(); it is not repeated
+	// here, and undoRedo_announcesHistoryEnablement pins that the shell still hears about it.
 }
 
 

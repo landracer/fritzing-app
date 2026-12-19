@@ -1283,11 +1283,30 @@ void PEMainWindow::realizeMissingLinks()
 	if (m_linkWidget) m_linkWidget->showRealizeReport(report);
 
 	if (report.changed()) {
-		// Re-read every view so the newly drawn pins appear. reloadFromDocument() keeps the dirty flag set
-		// (setDocument() would clear it and the user could close the tab and lose the art just created).
+		// Re-read ONLY the views the batch actually wrote, and hand each its own records so the batch lands
+		// on that tab's undo stack as ONE step. A plain reloadFromDocument() refreshes the canvas but leaves
+		// the writes irreversible -- which is exactly what this path used to be, and why "create every
+		// missing graphic" could not be taken back.
 		Q_FOREACH (ViewLayer::ViewID viewID, m_viewOrder) {
+			const QString name = ViewLayer::viewIDXmlName(viewID);
+			if (!report.changesByView.contains(name)) continue;
 			PESvgEditor * editor = editorFor(viewID);
-			if (editor) editor->reloadFromDocument();
+			if (editor == nullptr) {
+				// Loud on purpose: linkViewDocs() falls back to the loaded view svg when a tab has no
+				// editor, so a write to that view lands in a document nothing renders -- the batch is lost
+				// and an invisible loss is the one outcome worse than a refusal.
+				DebugDialog::debug(QString("PE realizeMissingLinks: '%1' reported writes but has no editor "
+				                           "tab -- those graphics cannot reach the canvas").arg(name));
+				continue;
+			}
+			if (!editor->recordLinkAuthoring(report.changesByView.value(name))) {
+				// The batch reported writes for this view but produced no restorable records. The DOM write
+				// still stands, so the canvas must at least be re-read; and the gap is logged, because a
+				// silent step in history is what this function used to be unconditionally.
+				DebugDialog::debug(QString("PE realizeMissingLinks: '%1' reported writes with no undo "
+				                           "records -- refreshing the view without history").arg(name));
+				editor->reloadFromDocument();
+			}
 		}
 	}
 	refreshLinkDashboard();
@@ -1352,9 +1371,12 @@ void PEMainWindow::placeAllInCurrentView()
 	const PELink::RealizeReport report
 		= PELink::realizeAll(m_fzpDocument.documentElement(), docs, m_fzpDocument, view);
 
-	// Re-read so the new art appears. This also marks the editor DIRTY: a raw-DOM write never touches the
-	// model's own flag, and a clean flag here would let the tab close and silently lose the pins.
-	editor->reloadFromDocument();
+	// Fold the batch into THIS tab's undo history as ONE step and re-read the tree. This also marks the
+	// editor DIRTY: a raw-DOM write never touches the model's own flag, and a clean flag here would let the
+	// tab close and silently lose the pins just drawn. If the batch reported writes but handed back no
+	// records (it should not), still fall back to the plain refresh so the canvas is never left stale.
+	const QVector<PEEngine::PEDomChange> changes = report.changesByView.value(view);
+	if (!editor->recordLinkAuthoring(changes) && report.changed()) editor->reloadFromDocument();
 	refreshLinkDashboard();
 	if (statusBar()) statusBar()->showMessage(report.summary());
 	DebugDialog::debug(QString("PE placeAllInCurrentView(%1): %2").arg(view, report.summary()));

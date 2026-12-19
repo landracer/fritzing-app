@@ -101,6 +101,11 @@ public:
 	bool redo();
 	bool canUndo() const { return m_undo.canUndo(); }
 	bool canRedo() const { return m_undo.canRedo(); }
+	// How many entries the history holds, and where the cursor sits in it. A "this action changed nothing, so
+	// it must not have cost a step" contract cannot be pinned with canUndo(): once anything at all has been
+	// committed, that stays true regardless of what just happened. The COUNT is what must not grow.
+	int undoCount() const { return m_undo.count(); }
+	int undoPosition() const { return m_undo.pos(); }
 	bool dirty() const { return m_undo.dirty(); }
 
 	const QDomDocument & document() const { return m_doc; }
@@ -116,6 +121,16 @@ public:
 	bool domRemoveById(const QString & id);
 	// Duplicate: deep-clone the element id == `id` (de-collided), append to its parent at slot+0; reload; new id.
 	QString domCloneAppend(const QString & id, const QString & idPrefix, const QPointF & offset = QPointF());
+
+	// Record authoring a COLLABORATOR has ALREADY applied to m_doc, as ONE undoable step, then reload the
+	// typed tree. This is the seam for the connector link layer (PELink), which writes raw QDom -- a pad
+	// graphic plus the terminal locator rect -- so there is no PEEdit primitive to replay and no typed handle
+	// that would survive the reload. One entry per USER ACTION, not one per element: a place click that draws
+	// a pin and its anchor must come back with a single Ctrl+Z. Changes that report themselves unchanged are
+	// dropped, so a click that landed a pin exactly where it already was pushes nothing (a seed must not look
+	// like an edit). False when nothing was recorded. Reload, NEVER load: load() clears the undo stack, and
+	// clearing it is precisely why a batch of placed pins used to be irreversible.
+	bool recordAuthoring(const QVector<PEDomChange> & changes);
 
 	// Re-load the typed tree from the current m_doc (after an authoring DOM edit) and re-bind sources, so
 	// the tree reflects the new structure. The selection is re-resolved by id; existing-node edits before

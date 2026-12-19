@@ -83,9 +83,18 @@ public:
 	// DOM write does NOT touch the model's own dirty flag, so preserving wasDirty is not enough; the
 	// caller is declaring "something changed", which is what markDirty means. Pass false only for a pure
 	// refresh that genuinely wrote nothing.
-	// The undo history is reset -- bulk link authoring writes raw DOM, not engine ops, so it has no
-	// reversible op to record yet (see pe-engine-rewrite.md S8).
+	//
+	// History SURVIVES this: it re-reads the tree (PEModel::reload), it does not re-LOAD the part. It used
+	// to call load(), which clears the undo stack -- so every bulk link authoring batch that came through
+	// here was irreversible the moment it hit the canvas. When the caller has the write's change records,
+	// call recordLinkAuthoring() instead so the batch can actually be undone.
 	void reloadFromDocument(bool markDirty = true);
+	// Fold a batch of link authoring that PELink already applied to THIS editor's document into the undo
+	// history as ONE step, then re-read the tree. The shell calls it with the per-view records from
+	// PELink::realizeAll; the editor's own place/clear/drag paths take the same route internally. False when
+	// the records describe no actual change (nothing pushed, nothing marked dirty) -- a no-op must not look
+	// like an edit.
+	bool recordLinkAuthoring(const QVector<PEEngine::PEDomChange> & changes);
 	void setConnectors(const QStringList & connectorIds);   // the view's connector ids, for terminal-handle authoring (C)
 	// The graphic id(s) the fzp declares for each connector IN THE VIEW THIS EDITOR SHOWS, keyed by
 	// connector id -- resolved by the shell through PELink::graphicIdsForView, because this editor owns
@@ -288,6 +297,10 @@ public:
 	// True when there is an undoable move committed.
 	bool canUndo() const;
 	bool canRedo() const;
+	// How many entries the history holds (NOT how many are still undoable). A no-op contract -- "this click
+	// changed nothing, so it must not have cost a step" -- cannot be pinned with canUndo()/canRedo(), which
+	// say nothing once anything else was ever committed: this is the number that must not grow.
+	int undoCount() const;
 
 	// ---- R5: create tools --------------------------------------------------------
 	// Append a new primitive of `kind` ("rect", "circle", "ellipse", "line", "polyline", "polygon") to the
@@ -654,6 +667,10 @@ private:
 	QString m_placeTerminalId;
 	// The in-flight terminal-drag endpoints (termFrom set at press, termTo at release).
 	QPointF m_termFrom, m_termTo;
+	// The anchor graphic as it was when the handle was grabbed. A drag writes the rect on every mouse move,
+	// so the pre-drag DOM has to be captured ONCE at press -- by release there is nothing left to read it
+	// from, and that is exactly the record undo needs (pe-engine-rewrite.md 6.0 item 1).
+	PEEngine::PEDomChange m_termChange;
 	QVector<QGraphicsEllipseItem *> m_terminalItems;   // the visible handles (scene chrome), rebuilt on demand
 	QVector<QGraphicsRectItem *> m_highlightItems;     // the connector highlight ring (scene chrome)
 };

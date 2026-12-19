@@ -21,6 +21,8 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef PELINKSTATUS_H
 #define PELINKSTATUS_H
 
+#include "peengine/peundo.h"   // PEEngine::PEDomChange -- the record of what an authoring write did, so it can be undone
+
 #include <QDomDocument>
 #include <QDomElement>
 #include <QMap>
@@ -146,6 +148,13 @@ QString actionLabel(const Cell & cell);
 int problemsIn(const QList<Row> & rows, const QString & viewXmlName);
 
 // ---- authoring: realize a declared link ------------------------------------
+//
+// Every writer here takes an optional PEDomChange OUT-PARAM, and it is the whole reason they can be
+// undone. These are UPSERTS: the same call can create a graphic or reposition one that already exists,
+// and those two need OPPOSITE undo records -- delete what was created, but put the OLD coordinates back
+// for a reposition. A `bool` return cannot tell them apart, which is exactly why link authoring shipped
+// outside the undo stack. The record must be filled HERE, at the moment of the write: the attribute
+// values an undo needs are gone as soon as setAttribute runs.
 
 // The layer group element with this id, or a null element.
 QDomElement layerGroup(const QDomDocument & svgDoc, const QString & layerId);
@@ -155,11 +164,11 @@ QDomElement layerGroup(const QDomDocument & svgDoc, const QString & layerId);
 // pe-engine-rewrite.md 6b(1)). Returns false having written nothing when no such layer group
 // exists: a pin misfiled on the svg root is invisible to the layer filter and unusable by the app.
 bool ensurePin(QDomDocument & svgDoc, const QString & layerId, const QString & svgId,
-               QPointF center, qreal radius);
+               QPointF center, qreal radius, PEEngine::PEDomChange * change = nullptr);
 
 // Create or reposition the tiny terminal locator rect inside layerId.
 bool ensureTerminal(QDomDocument & svgDoc, const QString & layerId, const QString & terminalId,
-                    QPointF center);
+                    QPointF center, PEEngine::PEDomChange * change = nullptr);
 
 // Stamp terminalId onto the <p> of connectorId whose layer belongs to viewXmlName, so the fzp and
 // the svg agree once an anchor exists. Idempotent; false when that <p> does not exist.
@@ -168,7 +177,8 @@ bool declareTerminal(QDomDocument & fzpDoc, const QString & connectorId,
 
 // Drop a view's terminal locator (the old PE's removeTerminalPoint). The connector stays declared;
 // only this view's anchor goes away, so the cell returns to AnchorMissing.
-bool clearTerminal(QDomDocument & svgDoc, const QString & terminalId);
+bool clearTerminal(QDomDocument & svgDoc, const QString & terminalId,
+                   PEEngine::PEDomChange * change = nullptr);
 
 // ---- realizing a whole batch of declared links ------------------------------
 
@@ -188,6 +198,11 @@ struct RealizeReport {
     int pinsCreated;
     int anchorsCreated;
     QStringList failures;               // "connector3 pcbView: no layer group 'copper1'"
+    // Per view, in write order, what this batch actually did to that view's svg. A batch is authored
+    // through the same upserts a single click uses, so it must be undoable the same way -- and the shell
+    // needs it SPLIT BY VIEW because each view is a different editor with a different undo stack. A
+    // report that says "created 8 pins" while the user has nothing to undo is just a log line.
+    QMap<QString, QVector<PEEngine::PEDomChange> > changesByView;
 
     RealizeReport() : pinsCreated(0), anchorsCreated(0) {}
     bool changed() const { return pinsCreated > 0 || anchorsCreated > 0; }
