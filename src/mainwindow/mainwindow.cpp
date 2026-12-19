@@ -637,6 +637,10 @@ MainWindow::~MainWindow()
 		LockManager::releaseLockedFiles(m_fzzFolder, m_fzzFiles);
 		FolderUtils::rmdir(m_fzzFolder);
 	}
+	// Null-initialised in the header rather than guarded per-subclass, because this line is the second half
+	// of a pair with createEditMenuActions() and the two are not in the same file: any MainWindow subclass
+	// that does not build the Edit menu (the Parts Editor) would otherwise hand delete a garbage pointer.
+	// delete nullptr is a no-op, so the main window's behaviour is unchanged.
 	delete m_undoShortcut;
 }
 

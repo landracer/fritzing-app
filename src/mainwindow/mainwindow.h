@@ -185,7 +185,7 @@ public:
 	void getPartsEditorNewAnd(ItemBase * fromItem);
 	void addDefaultParts();
 	void clearCurrentSketchContent();
-	void init(ReferenceModel *referenceModel, bool lockFiles);
+	virtual void init(ReferenceModel *referenceModel, bool lockFiles);
 	void showFileProgressDialog(const QString & path);
 	void setFileProgressPath(const QString & path);
 	void clearFileProgressDialog();
@@ -728,7 +728,11 @@ protected:
 	QUndoGroup *m_undoGroup = nullptr;
 	QUndoView *m_undoView = nullptr;
 
-	QShortcut *m_undoShortcut;
+	// Initialised to null like the neighbours above: it is created only in createEditMenuActions(), which
+	// the Parts Editor's init() override never calls, and ~MainWindow deletes it unconditionally -- so an
+	// uninitialised member here is a wild delete (SIGSEGV in ~MainWindow from ~PEMainWindow) for every
+	// parts-editor window that gets closed.
+	QShortcut *m_undoShortcut = nullptr;
 
 	QPointer<SketchAreaWidget> m_breadboardWidget;
 	QPointer<class BreadboardSketchWidget> m_breadboardGraphicsView;

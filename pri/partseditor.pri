@@ -46,17 +46,39 @@ HEADERS += \
     \
     src/partseditor/pemainwindow.h \
     src/partseditor/pemetadataview.h \
+    src/partseditor/peunits.h \
+    src/partseditor/peviewlayermap.h \
+    src/partseditor/pealign.h \
+    src/partseditor/pesvgeditor.h \
+    src/partseditor/pesvgpartloader.h \
     src/partseditor/pehistoryentrydialog.h \
     src/partseditor/pecommands.h \
+    src/partseditor/peviewwriter.h \
+    src/partseditor/pefzputil.h \
+    src/partseditor/peterminal.h \
+    src/partseditor/pelinkstatus.h \
+    src/partseditor/pelinkwidget.h \
+    src/partseditor/pelinkpanel.h \
+    src/partseditor/pelinkchip.h \
     src/partseditor/peconnectorsview.h \
-    src/partseditor/pesvgview.h \
-    src/partseditor/petoolview.h \
     src/partseditor/peutils.h \
-    src/partseditor/pegraphicsitem.h \
     src/partseditor/kicadmoduledialog.h \
     src/partseditor/hashpopulatewidget.h \
     src/partseditor/baseremovebutton.h \
     src/partseditor/tageditorwidget.h \
+    src/partseditor/peengine/pepaint.h \
+    src/partseditor/peengine/pelength.h \
+    src/partseditor/peengine/petransform2d.h \
+    src/partseditor/peengine/pelayoutstate.h \
+    src/partseditor/peengine/penode.h \
+    src/partseditor/peengine/pedocument.h \
+    src/partseditor/peengine/perenderstate.h \
+    src/partseditor/peengine/pegeom.h \
+    src/partseditor/peengine/pescene.h \
+    src/partseditor/peengine/peedit.h \
+    src/partseditor/peengine/peundo.h \
+    src/partseditor/peengine/pemodel.h \
+    src/partseditor/peengine/peengine.h
 
 
 SOURCES += \
@@ -83,13 +105,35 @@ SOURCES += \
      \
     src/partseditor/pemainwindow.cpp \
     src/partseditor/pemetadataview.cpp \
+    src/partseditor/peunits.cpp \
+    src/partseditor/peviewlayermap.cpp \
+    src/partseditor/pealign.cpp \
+    src/partseditor/pesvgeditor.cpp \
+    src/partseditor/pesvgpartloader.cpp \
     src/partseditor/pehistoryentrydialog.cpp \
     src/partseditor/pecommands.cpp \
+    src/partseditor/peviewwriter.cpp \
+    src/partseditor/pefzputil.cpp \
+    src/partseditor/peterminal.cpp \
+    src/partseditor/pelinkstatus.cpp \
+    src/partseditor/pelinkwidget.cpp \
+    src/partseditor/pelinkpanel.cpp \
+    src/partseditor/pelinkchip.cpp \
     src/partseditor/peconnectorsview.cpp \
-    src/partseditor/pesvgview.cpp \
-    src/partseditor/petoolview.cpp \
     src/partseditor/peutils.cpp \
-    src/partseditor/pegraphicsitem.cpp \
     src/partseditor/kicadmoduledialog.cpp \
     src/partseditor/hashpopulatewidget.cpp \
     src/partseditor/tageditorwidget.cpp \
+    src/partseditor/peengine/pepaint.cpp \
+    src/partseditor/peengine/pelength.cpp \
+    src/partseditor/peengine/petransform2d.cpp \
+    src/partseditor/peengine/pelayoutstate.cpp \
+    src/partseditor/peengine/penode.cpp \
+    src/partseditor/peengine/pedocument.cpp \
+    src/partseditor/peengine/perenderstate.cpp \
+    src/partseditor/peengine/pegeom.cpp \
+    src/partseditor/peengine/pescene.cpp \
+    src/partseditor/peengine/peedit.cpp \
+    src/partseditor/peengine/peundo.cpp \
+    src/partseditor/peengine/pemodel.cpp
+    

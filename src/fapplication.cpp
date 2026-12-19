@@ -22,6 +22,8 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "debugdialog.h"
 #include "utils/misc.h"
 #include "mainwindow/mainwindow.h"
+#include "model/modelbase.h"
+#include "partseditor/pemainwindow.h"
 #include "fsplashscreen.h"
 #include "version/version.h"
 #include "dialogs/prefsdialog.h"
@@ -1012,6 +1014,13 @@ bool FApplication::loadReferenceModel(const QString &  databaseName, bool fullLo
 	if (ok && dbExists) {
 		referenceModel->loadFromDB(dbPath);
 	}
+	if (ok) {
+		// A handful of application parts ship only inside the binary and are not in the parts library, so the
+		// database cannot supply them and anything referencing them reported them missing at startup. It can
+		// only tell which ones are genuinely absent once the db has been read, so this runs last (and is a
+		// no-op on a full load, where ':/resources/parts' was already walked).
+		referenceModel->loadMissingApplicationParts();
+	}
 	return ok;
 }
 
@@ -1408,6 +1417,18 @@ int FApplication::startup()
 {
 	//DebugDialog::setEnabled(true);
 
+	// Unattended runs must never block on a modal dialog. ModelBase::loadFromFile reports missing parts with
+	// QMessageBox::exec(), so on a box whose library is missing a few generic module ids the launch just sits
+	// there until someone clicks OK -- which reads as a multi-minute startup hang to anything timing it, and
+	// stalls CI / the parts-editor tab bench indefinitely. PE_BENCH_TABS is the PE tab bench; FRITZING_UNATTENDED
+	// is the general switch. This switch leaves interactive behaviour alone; separately, bin/palette loading no
+	// longer raises the box at all (PaletteModel sets m_reportMissingModules = false), so a normal launch of a
+	// complete install shows no missing-parts dialog whatsoever.
+	if (!qgetenv("PE_BENCH_TABS").isEmpty() || !qgetenv("FRITZING_UNATTENDED").isEmpty()) {
+		ModelBase::setModalReportsEnabled(false);
+		DebugDialog::debug(QStringLiteral("unattended run: modal missing-part reports suppressed"));
+	}
+
 	QString splashName = ":/resources/images/splash/splash_screen_start-EDA.png";
 	QDateTime now = QDateTime::currentDateTime();
 	if (now.date().month() == 4 && now.date().day() == 1) {
@@ -1492,6 +1513,31 @@ int FApplication::startup()
 	connect(m_updateDialog, SIGNAL(enableAgainSignal(bool)), this, SLOT(enableCheckUpdates(bool)));
 	connect(m_updateDialog, SIGNAL(installNewParts()), this, SLOT(installNewParts()));
 	checkForUpdates(false);
+
+	// Parts-editor tab-switch bench (diagnostic only; env-gated so a normal launch never sees it). Opens the
+	// parts editor on a named .fzp and times every view-tab switch through the real event loop, then exits.
+	// See PEMainWindow::startTabBench for why this exists (the symptom is invisible to the offscreen tests).
+	{
+		const QString benchFzp = QString::fromLocal8Bit(qgetenv("PE_BENCH_FZP"));
+		const QString benchLog = QString::fromLocal8Bit(qgetenv("PE_BENCH_TABS"));
+		if (!benchFzp.isEmpty() && !benchLog.isEmpty()) {
+			int rounds = qgetenv("PE_BENCH_ROUNDS").toInt();
+			auto * pe = new PEMainWindow(m_referenceModel, nullptr);
+			pe->init(m_referenceModel, false);
+			if (pe->openPartPath(benchFzp)) {
+				pe->show();
+				pe->startTabBench(benchLog, rounds > 0 ? rounds : 3);
+			}
+			else {
+				QFile f(benchLog);
+				if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+					f.write(QStringLiteral("bench: could not open %1\n").arg(benchFzp).toUtf8());
+				}
+				delete pe;
+				return 1;
+			}
+		}
+	}
 
 	return 0;
 }
@@ -2068,8 +2114,11 @@ void FApplication::gotOrderFab(QNetworkReply * networkReply) {
 		QSettings settings;
 		settings.setValue(ORDERFABENABLED, QVariant(true));
 	}
-	networkReply->manager()->deleteLater();
+	// Same ordering rule as VersionChecker::finished: the reply is a child of its manager, so destroying the
+	// manager first deletes the reply from under the deleteLater queued for it (heap corruption / SIGABRT).
+	QNetworkAccessManager * orderFabManager = networkReply->manager();
 	networkReply->deleteLater();
+	if (orderFabManager != nullptr) orderFabManager->deleteLater();
 }
 
 QList<MainWindow *> FApplication::orderedTopLevelMainWindows() {

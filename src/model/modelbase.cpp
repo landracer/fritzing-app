@@ -434,12 +434,22 @@ bool ModelBase::loadInstances(QDomDocument & domDocument, QDomElement & instance
 			}
 		}
 
-		FMessageBox* msgBox = FMessageBox::createCustom(nullptr, QMessageBox::Warning,
-		                                                QObject::tr("Fritzing", "dialog title"), mainMessage);
-		msgBox->setDetailedText(detailedInfo);
-		msgBox->enableClipboardButton(true);
-		msgBox->exec();
-		delete msgBox;
+		// modalReportsEnabled() is false for unattended runs (see modelbase.h): exec() would sit on a click
+		// nobody is there to make, which looks exactly like a startup hang. Same information, debug log instead.
+		if (modalReportsEnabled()) {
+			FMessageBox* msgBox = FMessageBox::createCustom(nullptr, QMessageBox::Warning,
+			                                                QObject::tr("Fritzing", "dialog title"), mainMessage);
+			msgBox->setDetailedText(detailedInfo);
+			msgBox->enableClipboardButton(true);
+			msgBox->exec();
+			delete msgBox;
+		}
+		else {
+			// Reached from two directions: an unattended run (nobody to click) and bin/palette loading (app
+			// content an end user cannot act on). Either way the list must stay findable for support.
+			DebugDialog::debug(QString("unable to find %1 part(s); logged without a dialog:\n%2")
+			                   .arg(missingModules.count()).arg(detailedInfo));
+		}
 	}
 
 
@@ -713,6 +723,18 @@ void ModelBase::renewModelIndexes(QDomElement & parentElement, const QString & c
 
 void ModelBase::setReportMissingModules(bool b) {
 	m_reportMissingModules = b;
+}
+
+// Default true: a person at the keyboard must be told when a part is missing. Anything unattended clears this
+// (see the note in modelbase.h) because exec() would block on a click that is never coming.
+bool ModelBase::sModalReportsEnabled = true;
+
+void ModelBase::setModalReportsEnabled(bool enabled) {
+	sModalReportsEnabled = enabled;
+}
+
+bool ModelBase::modalReportsEnabled() {
+	return sModalReportsEnabled;
 }
 
 ModelPart * ModelBase::genFZP(const QString & moduleID, ModelBase * referenceModel) {

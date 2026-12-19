@@ -4,6 +4,961 @@
 > we, where are we going" file for the panelizer / Gerber-preview
 > effort. Update at the end of every working session. Newest-first.
 
+> **⚠️ Entries are dated snapshots and are never rewritten — so read the date before you trust the file
+> names.** The parts-editor entries in this log describe the **self-paint stack**
+> (`peselfpaintitem` / `peitemplan` / `peprimitivegeom` / `petransform` / `pepath`), **all of which has since
+> been deleted**; the editor now runs on the typed-tree engine `src/partseditor/peengine/*`. Suite counts
+> quoted inside old entries ("all 15 test suites green", "17 suites", …) are that session's snapshot — the
+> current count is **18** (`tests/auto/auto.pro` is the only authority, AGENTS §5). **Live parts-editor
+> status, open list and next slices: `docs/design/pe-engine-rewrite.md` §6.0.**
+
+---
+
+## 2026-11-13 — Session 40 (R1 landed + data-loss recovery verified; committed to protect the spine)
+
+R1 was implemented on the sole-renderer spine: generic `PEPrimGeom::resizeTo(el, from, to)` replaces the rect-only
+`resizeRect`, `isResizable` drives grips, and `PESvgEditor` now live-writes the resized box during a grip drag rather
+than translating the item. `<circle>` was deliberately made **not box-resizable**: it has only one `r`, so it only
+moves; `<path>` remains node-edited through `editPathAnchor`.
+
+Root cause was confirmed against Qt behavior: `QRectF` does not make an invalid/zero-size box valid, and the previous
+polyline/polygon bounds accumulation used degenerate per-point rectangles. `localBounds` now accumulates min/max over
+the point list, so polygon resize works correctly.
+
+During this effort, an earlier destructive `git checkout --` on an uncommitted sole-renderer path permanently erased
+Slice-D `pathAnchors`/`editPathAnchor` source from the working tree. The backup at
+`/run/media/sysadmin/Backups/home/Documents/git/fritzing-app` was used to verify that the reconstructed path functions
+match the recovered behavior: same `PEPath::fromD` decode, same cursor-tracking relative/absolute re-encode, same
+empty/undecodable rejection. The only meaningful difference was the intended R1 change from `resizeRect` to generic
+`resizeTo`/`isResizable`.
+
+**Safety change:** the feature tree is now committed and pushed to `landracer/feature/vector-editor`; scratch notes,
+screenshots, `dist/`, `bt_dbg/`, and embedded `parts/` are ignored. Future sessions must not use destructive Git
+restore commands against uncommitted work — commit first.
+
+
+## 2026-11-12 — Session 39 (tooling/feature scope review → roadmap handoff; NOT an implementation session)
+
+User QA'd the new sole-renderer editor and listed what's still missing to make it *useful*. This session did **not**
+implement the fixes — it root-caused each gap and wrote the handoff roadmap the next session builds against.
+**The master plan now lives in `docs/design/pe-editor-roadmap.md` — read that first.**
+
+Findings (root causes, verified against code):
+- **Resize jumps instead of resizing.** `PESvgEditor::handleMove` *translates* the item for a grip-drag (same as a
+  body-move), and `handleRelease` commits `PEPrimGeom::resizeRect(el, origin+totalDelta)`. So a corner-drag moves the
+  whole shape by the delta rather than growing it from the grabbed edge. Fix: during a resize-drag compute the live box
+  from `m_resizeOrigin` + per-edge delta and preview the *resized* geometry (not a translate), commit on release.
+- **No zoom UI.** `PESvgEditorView` has no `wheelEvent`; only `fitToWindow()`. Need Ctrl+wheel (or plain wheel) zoom
+  anchored under the cursor + a zoom slider, and to keep `kGripPx/viewScale` chrome sizing correct across zoom.
+- **No measurement system.** `peunits.{h,cpp}` already converts px↔in/mm at 90 dpi (`pxToUnits`/`pxToUnitsStr`);
+  it is NOT surfaced in the UI. Need a unit readout/selector (in/mm/mil) for the selection box + cursor coordinates.
+- **No drag-in alignment guides.** Nothing snaps/aligns a dragged element to sibling geometry (center/edge alignment,
+  gap-even spacing) or to a grid. New pure helper + golden tests.
+- **No create/toolbox path.** Slice D (create-primitive + add-connector DOM-native) never landed — there is no way to
+  *add* a rect/circle/line/path/text or drop an existing shape/footprint/part into the view. The old create tooling
+  is dead in `src/partseditor/obsolete/` (`resizablerectitem`, `cornerhandler`, old `partseditorview*`) — reference
+  only, must be re-implemented DOM-native against `PESvgEditor`.
+- **Metadata + Icon tabs blank, and Schematic svg not showing (root cause found).**
+  `PEMainWindow::setInitialItem(nullptr)` falls back to `m_referenceModel->retrieveModelPart("generic_ic_dip_8_300mil")`
+  — **that exact moduleId is not in the bundled tree** (the real generic is `generic_sip_2_300mil`, plus
+  `generic_small_6V_solar_panel_2`), so with no palette item the load returns early / has no data → Metadata blank and
+  the Icon tab has nothing to render. (When a real part *is* opened, all 4 `<iconView>/<breadboardView>/
+  <schematicView>/<pcbView>` load via `loadViewDocument` reading each `<layers image="…/xxx.svg">` resolved against
+  `<partsroot>/svg/<family>`.) Fix path: pick a real default moduleId, and confirm `setInitialItem`→`loadViewDocument`
+  actually populates each `viewDocument(viewID)` and calls `editor->setDocument` for schematic too.
+
+**State:** all Slice A–H work still on `feature/vector-editor`, **uncommitted** (user holds commits). Suite green as
+before (`test_pesvgeditor` 36/36, etc.). Next session: open `docs/design/pe-editor-roadmap.md`, work slices R1→R6.
+
+---
+
+## 2026-11-12 — Session 38 (Slice G + H: all four views hosted in-app; legacy branch confirmed gone; review/debug build)
+
+With Slice F (save + raw source of truth) landed, this session *hooked the pieces together* in the real app and
+confirmed the integration is complete — the editor is no longer a standalone-only surface.
+
+**What was already in place (A–E landed):** `PEMainWindow` (`src/partseditor/pemainwindow.cpp`) now overrides
+`init`/`initSketchWidgets` to build a central `QTabWidget` with **one `PESvgEditor` per view** (`m_viewOrder` =
+Breadboard / Schematic / PCB / Icon), each owning its own `QDomDocument` (the sole model of that graphic), plus the
+reused **Metadata** and **Connectors** tabs and the docks. `setInitialItem` still uses `ModelPart`/`ReferenceModel`
+*only to locate the `.fzp`* (path, moduleId, properties) — the graphic never goes through `SketchWidget`/`ItemBase`.
+`loadViewDocument(viewID)` reads each view's `<layers image>` svg into that view's doc and hands it to its editor via
+`setDocument` (raw DOM + per-view filter — **not** `colouriseForView`); `setCurrentViewId` switches tabs + `fitToWindow`.
+
+**Slice G (breadboard + schematic parity) — verified:** the host is view-agnostic: `loadViewDocument`/`viewDocument`
+switch on `ViewLayer::ViewID` identically for all four, so breadboard/schematic render+edit through the exact same
+`PESvgEditor`/`PEPrimGeom` spine proven for PCB. The save path (`saveAs`) iterates `m_viewOrder`, writing each view's
+*live* editor doc via `PEViewWriter::writeViewSvg` and repointing that view's `<layers image>` — so every view round-trips.
+
+**Slice H (retire the legacy path) — confirmed done:** `git grep` for `PEGraphicsItem`/`loadPartFromClass`/
+`PEBlankPart`/`PESvgImport` in `src/partseditor` returns **only comment mentions**, and `pri/partseditor.pri` references
+**none** of the old cluster files (they were deleted in Slice E). The only surviving `SketchWidget` hits are the
+`initSketchWidgets(bool)` override *name* (kept so the base-class seam compiles) and explanatory comments.
+
+**Review/debug build (this session):**
+- Built a **debug** (`CONFIG+=debug`, `-g`) full app from a fresh dir → `DONE_DBG_0`, **no compile/link errors**,
+  **no warnings** on the changed files (`pesvgeditor`, `pesvgpartloader`, `mainwindow`). Debug binary `Fritzing` ≈ 250 MB.
+- Smoke-launched the debug binary under **Xvfb :99 + xcb**: the app **stays up, no crash** — splash "Fritzing EDA"
+  renders, bin loading proceeds (the "Unable to find 2 part(s)" popup is a *data* message from the bundled part
+  library, not a code fault).
+- Integrity sweep: **no diagnostic residue** (`editor_diag`/`TEMP DIAG`/`polygonFillsLikeClosedPath` gone); the only
+  `closeSubpath` hits are legitimate `QPainterPath::closeSubpath` calls; `petransform.cpp` is **net-neutral** (the
+  speculative polygon change stayed reverted); `colouriseForView` exists only as its own definition — **not called on
+  the load path**.
+- Full test aggregate green from a fresh dir (unchanged from Session 37): `test_pesvgeditor` **36/36**, panelizer 6,
+  gerberpreview 8, peviewlayermap 11, peviewwriter 8; all Boost suites "No errors detected".
+
+**State:** the sole-renderer Parts Editor (render + select + move + resize + node-edit + undo/redo + save) is wired
+end-to-end in the real app across all four views, on `feature/vector-editor`, still **uncommitted** per workflow. The
+remaining verification is interactive **human QA** (drive a real part through select→move→resize→node-edit→undo→Save→reopen
+in the GUI) — the spine is proven headless/golden and the app launches clean.
+
+---
+
+## 2026-11-12 — Session 37 (Slice F: Save wired + raw-source-of-truth DOM)
+
+Made the standalone `peditor` actually **persist** edits. Before this, every move/resize/node-edit lived only in
+memory — close the app and it was gone. `peditor` had Undo/Redo but no Save at all, and `PESvgEditor` had no
+write path.
+
+**Decision (raw source of truth).** The editor must treat the on-disk `.svg` as the single source of truth so a
+Save is a *lossless* round-trip. Investigated: the old `PESvgPartLoader::loadPart` recoloured the loaded DOM on
+load (`colouriseForView` → `fixColorRecurse`/`setStrokeOrFill`). But library svgs **already author** each layer's
+colour per layer-group (e.g. the copper group's pads are authored `stroke:#f7bd13`/`rgb(255,191,0)`), so that
+load-time recolour was rewriting already-correct colours — and worse, a naive Save would have baked the *view*
+colour into the file. So `loadPart` now returns the svg in its **raw on-disk bytes** (no recolour on load);
+`PEItemPlan`'s per-view layer filter still selects which layer group is shown. Colourisation (`colouriseForView`)
+is retained (its 3 goldens still pass) but is no longer applied on the load path.
+
+**Controller (`pesvgeditor.cpp/.h`).** Added `bool PESvgEditor::saveToPath(path)` — serialise the owned DOM with
+`toString(0)` (byte-faithful, no re-indent) and write UTF-8 via the app's `TextUtils::writeUtf8` (the same helper
+the app's own model/save uses); on success set `m_filepath`, clear `m_dirty`, re-emit `dirtyChanged(false)`/
+`undoRedoChanged()`, emit the new `saved(path)` signal; on empty-path/write-failure return false and leave state
+untouched.
+
+**GUI (`tools/peditor/main.cpp`).** File menu gained **Save** (Ctrl+S → writes back to the opened file) and
+**Save As…** (Ctrl+Shift+S → `QFileDialog::getSaveFileName`). A `closeEvent` now prompts Save/Discard/Cancel when
+dirty. `saveDocument()` helper drives `saveToPath` and updates the status bar; the dirty `*` title already tracked
+`dirtyChanged`.
+
+**Raw-open path.** `openSvg` (raw `.svg`) and `loadFzp` (fzp → svg) now both hand the editor the RAW DOM +
+`visibleLayers` filter. Confirmed the raw-load still **renders correctly** (pads show, per-view filter intact) —
+verified with a real `Xvfb :99` xcb capture (offscreen is flaky for raster here).
+
+**Golden tests (`test_pesvgeditor`).** `save_roundTripsThroughDisk` — load a circle pad at (10,10), move it to
+(30,10) via a real DOM edit, `saveToPath` to a `QTemporaryDir` file, **re-parse** the file into a fresh doc and
+assert `localBounds == (27,7,6,6)` (cx=30) and `fill == #cc0000` (byte-faithful, no colour leaked); `saved` spy
+fires once with the path. `save_failsWithoutFilepath` — no currentFilepath + no path arg → returns false, no
+`saved` signal. Suite grew 34 → **36**, all green.
+
+**Gotcha hit:** `pesvgeditor.cpp` now includes `../utils/textutils.h` (relative form, matching every other app
+source) — the bare `#include "textutils.h"` broke the app build's include path. Fixed before merging.
+
+**Verification (fresh dirs):** full `Fritzing` app compiles+links clean; aggregate `auto.pro` builds all suites
+green (test_pesvgeditor **36/36**, panelizer 6, gerberpreview 8, peviewlayermap 11, peviewwriter 8; Boost suites
+"No errors detected"). Standalone `peditor` builds clean and Save round-trips under xcb.
+
+---
+
+## 2026-11-11 — Session 36 (Slice E: dead-code sweep — delete the entire legacy QtSvg-isolation cluster)
+
+Slices A–D landed the self-paint renderer + chrome and made `PEMainWindow` drive `PESvgEditor`. That left the
+*old* double-render machinery orphaned. This session proved that reachability and removed it.
+
+**Reachability audit (evidence before deletion).** From the live root `PEMainWindow`: it uses `PESvgEditor`,
+`PEConnectorsView`, `PEMetadataView`, `PEViewWriter`, `PEHistoryEntryDialog`, `PECommands` — and the connector
+handling routes through `../connectors/connector.h` (the app-wide `Connector`), **not** the partseditor
+`PEConnector`. The legacy cluster was reachable only via one chain: `PEMainWindow` → `m_peToolView` (`PEToolView`)
+→ `PEGraphicsItem` → `PEDocument`/`PEElement` → `PEPrimitive`/`PEBlankPart`/`PESvgImport`. But `m_peToolView` was
+**never assigned** `new PEToolView` anywhere (only a null-guarded `if (m_peToolView) ... initConnectors` at
+pemainwindow.cpp:686 that can never fire) — so the whole cluster is unreachable dead code. `peditor` (standalone)
+uses only the new units. Confirmed by grep: every mention of the orphan classes outside the cluster's own files was
+a comment or that dead field.
+
+**Deleted (`git rm`):** `pegraphicsitem.{h,cpp}`, `pesvgview.{h,cpp}`, `pedocument.{h,cpp}`, `peprimitive.{h,cpp}`,
+`peconnector.{h,cpp}`, `peblankpart.{h,cpp}`, `pesvgimport.{h,cpp}`, `petoolview.{h,cpp}`, and the
+`tests/auto/test_pedocument/` suite.
+
+**Kept live:** `pesvgeditor`, `peselfpaintitem`, `peitemplan`, `peprimitivegeom`, `petransform`, `pepath`,
+`pesvgpartloader`, `peviewwriter`, `peconnectorsview`, `pemetadataview`, `peutils`, `peunits`, `peviewlayermap`,
+`pehistoryentrydialog`, `pecommands`, `hashpopulatewidget`, `tageditorwidget`, `kicadmoduledialog`,
+`baseremovebutton`.
+
+**`pemainwindow` cleanup:** removed the vestigial `class PEToolView;` fwd-decl + `PEToolView * m_peToolView` member
++ the dead `if (m_peToolView) m_peToolView->initConnectors(...)` line + `#include "petoolview.h"`.
+
+**Coverage preserved:** `test_pedocument` was a *mixed* suite — orphan `PEDocument`/`PEElement`/`PEPrimitive` model
+tests **and** the live `PEPath` decode goldens. Before deleting the suite I ported the 4 live `PEPath` cases
+(`path_decodes_commands_and_args`→`pePath_decodesCommandsAndArgs`, `path_is_relative_aware`→`pePath_isRelativeAware`,
+`path_round_trip_is_stable`→`pePath_roundTripIsStable`, `path_invalid_is_not_ok`→`pePath_invalidIsNotOk`) into
+`test_pesvgeditor` (Boost→QtTest). `PEPath` stays live (now driving `PEPrimGeom::editPathAnchor`), so no coverage
+was lost — `test_pesvgeditor` grew to **34** tests.
+
+**Cleanup:** `pri/partseditor.pri` trimmed to the live unit set (note: `peunits.cpp` kept — live `peutils.cpp` calls
+it); `tests/auto/auto.pro` SUBDIRS dropped `test_pedocument`.
+
+**Verification (fresh dirs):** full `Fritzing` app links clean + launches offscreen; aggregate `auto.pro` builds all
+14 remaining suites green — QtTest `test_pesvgeditor` **34/34**, `test_panelizer` 6, `test_gerberpreview` 8,
+`test_peviewlayermap` 11, `test_peviewwriter` 8; all Boost suites "No errors detected".
+
+---
+
+
+Slices A–C made the self-paint render + hit-test + move/undo correct. This session lifted `PEGraphicsItem`'s
+selection **chrome** onto the self-paint surface: a dashed marquee, 8 resize grips for `<rect>`, and decoded
+**path anchors** as draggable node grips — all committing through the existing `PEPrimGeom` ops, undo-tested.
+
+**Pure half (`peprimitivegeom`):** ported `PEElement::pathAnchors`/`editPathAnchor` (pedocument.cpp) into
+`PEPrimGeom::pathAnchors(el)` (decoded segment end-anchors, absolute user units) and
+`PEPrimGeom::editPathAnchor(el, index, anchor)` (rewrite one segment's anchor in place, **preserving the source's
+abs/rel convention** — a relative segment's new args are `anchor - cursor`, so a round-trip stays lossy-free and
+the `d` stays lowercase when it started that way). Backed by `PEPath` (already linked in `pri/partseditor.pri` and
+the test `.pro`). 4 new golden tests (`geom_pathAnchorsAbsolute`, `geom_editPathAnchorAbsoluteRoundtrip`,
+`geom_editPathAnchorRelativeConvention`, `geom_pathAnchorsEmptyForNonPathAndBadD`) lock the decode/edit semantics
+(absolute + relative-convention-preserving; empty for non-path / bad `d`).
+
+**Root-cause fix (`peitemplan`):** `isEditableGraphic` required `localBounds(el).isValid()`, but `localBounds` is
+deferred (empty) for `<path>` — so **a `<path>` was never selectable/movable**. Fixed: a `<path>` is editable iff
+its anchors decode (`!pathAnchors(el).isEmpty()`); other kinds keep the `localBounds` rule. Paths are now
+first-class selectable/editable, edited node-by-node (not by bbox — a `d` is not a box).
+
+**Controller half (`pesvgeditor`):** the selection now draws a dashed, cosmetic (zoom-independent, `pen`
+`setWidth(0)`+`setCosmetic`) marquee of the element's absolute bounds; a `<rect>` gets the **8 grips** (corners +
+edge midpoints); a `<path>` gets a square node mark at **each** decoded anchor. Grip size is `kGripPx / m_view
+->transform().m11()` so it stays a constant on-screen size and stays grabbable at any zoom. `handlePress` gives a
+grabbed grip/node of the *current* selection priority over re-hitting the body:
+- rect grip drag → on release `resizeRect(el, toBox)` where `toBox` moves only the grabbed edge(s);
+- path node drag → on release `editPathAnchor(el, i, scenePos)`;
+- otherwise body drag → `moveBy(el, delta)` (unchanged from C).
+`handleMove` previews via `item->setPos(delta)`; `handleRelease` folds the release point into the delta. Undo is
+now a **tagged** `UndoEntry` (Move: delta; Resize: from→to box; Anchor: segmentIndex + from→to anchor) so each
+kind replays/reverses exactly. `handlePress/Move/Release` made **public** (they're the controller entry points the
+thin `PESvgEditorView` forwards to; public = directly testable).
+
+**Crash caught + fixed:** `rebuildScene()` does `m_scene->clear()`, which deletes the chrome items too, but
+`m_handles` still held the dangling pointers → the next `updateSelectionVisual()` dereferenced freed memory
+(SIGSEGV at `QGraphicsItem::scene()`). Fix: after `clear()`, null `m_selection` AND `clear()` `m_handles` so the
+teardown loop never sees freed items.
+
+**Tests:** `test_pesvgeditor` now **links `pesvgeditor.cpp`** (no longer pulls QtSvg; the suite already had the
+widget stack). Two new controller tests (`chrome_rectGripResizeRoundTrip`, `chrome_pathAnchorNodeEditRoundTrip`)
+drive the real `PESvgEditor::handlePress/Move/Release` and assert the DOM edit + undo/redo round-trip. Suite green at
+**30/30**.
+
+**Verification (fresh dirs):** `test_pesvgeditor` 30/30; QtTest `test_panelizer` 6 / `test_gerberpreview` 8 /
+`test_peviewlayermap` 11 green; Boost `test_folderutils` "No errors detected". Full app `Fritzing` links clean and
+launches offscreen; standalone `peditor` builds + renders the real part to PNG (same bytes, no regression).
+
+**Next (E):** dead-code sweep of `pri/partseditor.pri` + confirm no stale QtSvg refs (likely already clean).
+
+---
+
+
+Slice B landed the self-paint render; this session made the **interaction** correct and golden-tested it, and
+caught a real `PEItemPlan` bug in the process.
+
+**Hit-test moved to a testable seam:** the editor's smallest-area selection logic was a file-local `static
+hitTestId(...)` in `pesvgeditor.cpp` (untestable headless). Moved it verbatim to **`PESelfPaintItem::hitTestId
+(scene, point)`** (public static), and `PESvgEditor::handlePress` now calls it. Returns the id of the
+smallest-area id-bearing (`data(0)`) item whose `boundingRect()` contains the point — so a pad drawn over a
+bigger layer box selects the pad, not the layer.
+
+**Root-cause bug Slice C caught — `PEItemPlan::plan` dropped top-level editable leaves.** The flat-pad
+interaction test (`<svg><circle id='pad'/></svg>`, a primitive that is a DIRECT child of `<svg>`) planned to
+**empty** — the old `plan` top loop descended INTO groups but never emitted a top-level leaf, so any primitive
+directly under `<svg>` (a flat part) was silently un-selectable/un-movable. Fixed: the top level now applies the
+same rule set to each root child (emit editable leaf / emit whole opaque group / descend into a
+group-with-editables), keeping the `visibleLayers` filter for top-level layer groups; `walk()` handles nested
+levels identically. The pre-existing nested-copper tests still pass (nesting had masked the bug).
+
+**New Slice C golden tests (`test_pesvgeditor`, now 24/24 green):**
+- `interaction_smallestAreaHitSelectsPadOverLayerBox`: a pad over a big layer box — hit at the pad centre
+  returns the pad id; off-pad on the box returns the layer; outside everything returns empty.
+- `interaction_moveCommitThenUndoRoundTrips`: select pad → `moveBy(el, delta)` (what `handleRelease` commits) →
+  rebuild → pad is now hit at the new spot and gone from the old, attrs rewritten; `moveBy(el, -delta)` (undo)
+  → back at the original spot. Proves the idempotent-flatten move/undo cycle is lossless (no double-bake).
+
+**Verification (fresh dirs):** `test_pesvgeditor` 24/24. QtTest `test_panelizer`/`test_gerberpreview`/
+`test_peviewlayermap` green. Standalone `peditor` builds clean and renders a real part (`parts/core/
+10x2-Epaper-Breakout-Board-v11.fzp`) to PNG with real substrate/silkscreen/copper colors — the flatten→self-paint
+path works on real part data. (The `auto.pro` aggregate link flakes documented in AGENTS.md §5 recurred — empty
+`.o`/`undefined reference to main`, NOT my change; standalone suites are green.)
+
+**Next (D–E):** D = selection chrome + 8 grips + path-anchor node edit (lift `PEGraphicsItem`'s chrome, DOM
+commit via existing `moveBy`/`resize`/`editPathAnchor`). E = dead-code sweep of `pri/partseditor.pri`.
+
+---
+
+## 2026-11-11 — Session 33 (Slice B: PESvgEditor rewired to self-paint — QtSvg-item path deleted)
+
+Session 32 landed `PESelfPaintItem` standalone. This session rewired `PESvgEditor` to use it and deleted the
+QtSvg-item isolation that caused the double-draw.
+
+**What changed in `PESvgEditor`:**
+- `rebuildScene()` now: `PEItemPlan::plan(root, visibleLayers)` → for each planned unit, `findById` the
+  element, `PETransform::flatten(el)` (idempotent: bake the inherited ancestor+own transforms into absolute
+  geometry attrs, drop the `transform`), then bind ONE `PESelfPaintItem` (editable leaf → `data(0)=id`,
+  selectable; opaque group → whole-subtree paint, not selectable). Added `petransform.h` + `peselfpaintitem.h`.
+- Deleted `QSvgRenderer`, `QGraphicsSvgItem`, `setElementId`, `applyDocToRenderer`, `m_renderer`,
+  `m_itemBasePos`, and the `transformForElement` mapping. Items carry identity transform (geometry is absolute
+  post-flatten), so `handleMove` previews by `item->setPos(sceneDelta)` and `handleRelease` commits
+  `PEPrimGeom::moveBy(el, sceneDelta)` + `rebuildScene()`. `undo`/`redo` call `rebuildScene()` directly.
+- **Key correctness point:** because planned elements are flattened to absolute (== scene) coords, the
+  scene-space drag delta maps straight onto the raw attrs (no inverse-transform needed) — the old
+  `item->mapFromScene` round-trip is gone and correct-by-construction.
+
+**Design decision (transform model):** chose **flatten-at-load** (the same idempotent bake `PEDocument::
+flattenInPlace` uses) over carrying per-item ancestor transforms. Simpler + removes an entire class of
+double-apply bugs (I traced two while prototyping). `PESelfPaintItem::setElement(element)` now takes just the
+element; item transform is always identity.
+
+**Verification (fresh dirs):** `test_pesvgeditor` now 22/22 green (added `pipeline_*` tests: nested-copper pad
+renders exactly once; flatten bakes an ancestor `translate` into absolute geometry and the composed render
+lands at the baked spot, old local spot stays blank). Standalone `tools/peditor` builds clean. Full app
+(`phoenix.pro`) links clean into `build-full/Fritzing`.
+
+
+## 2026-11-11 — Session 32 (Slice A: self-paint renderer `PESelfPaintItem` — the real double-draw fix)
+
+Session 31's hybrid `PEItemPlan` itemization is the correct *decision*, but it still feeds `PESvgEditor` a
+renderer (`QGraphicsSvgItem::setElementId`) that structurally cannot honor "draw only this subtree": Qt's
+`QSvgRenderer::render(p, elementId)` repaints the **whole doc clipped to that element's bbox** (proven), so a
+whole-group item + a leaf inside it still double-paint. Fix per `docs/design/pe-selfpaint-renderer.md`: stop
+using QtSvg item isolation; **self-paint** each planned unit into a `QPainterPath`.
+
+**Landed Slice A** (engine only; `PESvgEditor` is NOT yet rewired — that is Slice B):
+- `src/partseditor/peselfpaintitem.{h,cpp}` — a `QGraphicsObject` that decodes the primitives it *owns*
+  (one editable leaf, or the whole subtree of an opaque group) via `PETransform::shapeFromElement`, and in
+  `paint()` fills/strokes **only those** with each primitive's own fill/stroke/width. No clip-and-repaint, so
+  two items can never paint the same pixels — the double-draw class is structurally impossible.
+- Wired into `pri/partseditor.pri`; `test_pesvgeditor` switched to `QTEST_MAIN` (needs a QGuiApplication to
+  raster) + `-platform offscreen`, now linking `petransform`/`pepath`/`svgpath*`/`textutils`/`textmetrics`/
+  `misc`.
+- 3 new golden tests (20 total, all green): the keystone asserts a self-paint item for a pad paints the pad's
+  pixels and leaves a disjoint sibling's pixels (and the midpoint) untouched white — the exact thing QtSvg got
+  wrong.
+**Next (Slice B):** rewire `PESvgEditor::rebuildScene` to build `PESelfPaintItem`s from `PEItemPlan::plan`
+and delete the `QGraphicsSvgItem`/`setElementId` path.
+
+
+## 2026-11-11 — Session 31 (unify to a single hybrid render — kill the PCB double-draw)
+
+Session 30's "backdrop + on-top leaves" fix made Breadboard/Schematic show, but **PCB now painted its pads
+twice**: the copper layer group was drawn whole as the backdrop **and** each pad drew again as its own leaf
+item on top. The user confirmed the duplicate visibly. Root cause: two disjoint itemization strategies (whole-
+group backdrop *and* per-leaf) over the same subtree.
+
+**Decision (user-aligned): a single hybrid itemization, not two overlapping ones.** The DOM is walked once and
+each *disjoint* subtree becomes exactly one item:
+1. **editable leaf** (id'd primitive with computable bounds: rect/circle/ellipse/line/polyline/polygon) →
+   its own item, `data(0)=id` → selectable/movable.
+2. **opaque group** (subtree holds *no* editable graphic — breadboard body, pcb's non-id'd art, and any
+   `<path>`/`<text>` which are deferred) → rendered **whole** as one item, **no `data(0)`** → shows faithfully
+   but not selectable (breadboard element-editing deferred by design).
+3. **group that *does* contain editable descendants** (schematic's id'd art, pcb's `copper1 > connector0pad`) →
+   **descend** so each editable child becomes a rule-1 leaf.
+
+Because a group is either rendered whole OR descended into (never both), every id appears at most once →
+**no element is painted twice**. Empirically grounded: id-coverage per view on the sample part — pcb 7/58
+pads id'd (descend → pads editable), schematic 18/26 id'd (mostly editable art), breadboard 7/97 (only pin
+rings → opaque whole unit, correctly non-editable). `visibleLayers` still filters top-level groups (the fzp's
+`<layer layerId=...>` list; e.g. breadboard's top group `breadboard` ∈ `[breadboard]` → kept).
+
+**Refactor:** the pure decision logic moved out of `PESvgEditor::rebuildScene` into a new widget-free unit
+`src/partseditor/peitemplan.{h,cpp}` (`PEItemPlan::plan(root, visibleLayers) -> QVector<{id, editable}>`), so
+it is golden-tested headlessly without the QGraphicsView/QSvgRenderer stack. `rebuildScene` now just maps each
+planned entry to one `QGraphicsSvgItem` (editable leaves get `setPos(boundsOnElement.topLeft())` + `data(0)`;
+opaque groups get none). `hitTestId`/drag/undo unchanged (still keyed on `data(0)=id`).
+
+**Verified:** `test_pesvgeditor` extended with 3 goldens — `plan_decomposesGroupWithEditableLeaf_noGroupDup`
+(pads descended, group id NOT leaked → no double-draw), `plan_opaqueGroupRenderedWholeUneditable` (breadboard
+body → one non-editable whole item), `plan_noIdAppearsTwice` (the no-duplication guarantee) — **17 passed, 0
+failed**. Full app builds clean from a fresh dir; full test suite green (9 Boost + 3 QtTest + pesvgeditor).
+Offscreen harness screenshots confirm: **PCB** shows 7 gold pads + outline + holes with **no duplication**;
+**Breadboard** now shows the logo + pin rings (was blank) as a non-selectable unit. Added a `PED_SHOT` env +
+`argv[2]=view` capture hook to `tools/peditor` (grab central widget to PNG + quit) for CI-able visual diffing.
+
+---
+
+## 2026-11-10 — Session 30 (fix: breadboard/schematic rendered blank — non-id'd artwork was never itemised)
+
+After Session 29 the four view tabs existed and **PCB** rendered, but **Breadboard/Schematic showed blank**.
+Root cause (confirmed by an offscreen harness that itemised each view and rendered it to PNG): `PESvgEditor::
+rebuildScene` only created a `QGraphicsSvgItem` for elements that **have an `id`**. In a real part the *visible*
+artwork differs per view:
+- PCB's visible content is the **pads** (`<circle id="connectorNpad">`) → id'd, valid bounds → itemised → visible.
+- Breadboard's board body / logo / silkscreen are `<path>`/`<line>` with **no id**, and its only id'd leaves are
+  the (invisible `fill=none`) pin rings → almost nothing itemised → blank.
+- Schematic's visible rect/lines likewise mostly lack ids (its id'd `connectorNterminal` rects are `0×0`) → blank.
+
+Fix: `rebuildScene` now draws a **backdrop** `QGraphicsSvgItem` per top-level layer group (`setElementId(group.id)`
+renders the whole `<g>` subtree, so id-less artwork paints), at `z = -1`; the id'd **addressable leaves** still get
+their own on-top items for select/move exactly as before. Overlap is exact so there is no visual artefact, and the
+`m_visibleLayers` filter still governs which layer groups show.
+
+Verified offscreen (same harness, since removed): all four tabs now produce a **valid scene rect** and render full
+artwork to PNG — breadboard shows the red board body + flame logo + pin labels, schematic the symbol + pin lines +
+"E-Paper Eval Board" text, pcb the outline + silkscreen + gold pads, icon correct. No scaffolding left in code
+(`src/fapplication.{cpp,h}` back to 0 changes vs HEAD; `debugOpenFzp`/`debugLoadFzp`/`debugDumpScene`/`PE_DEBUG`
+gone). App builds clean from scratch; full test suite green.
+
+---
+
+## 2026-11-10 — Session 29 (feature: PE shows ALL four views as tabs, not just Breadboard)
+
+After the Session-28 fix the PE opened and the (single) graphic tab rendered — but only the **Breadboard** view
+was visible, because the design had exactly **one** `PESvgEditor` ("Graphic" tab) whose content silently swapped to
+whatever `m_currentViewId` was (default Breadboard), with **no way to switch views**. Rebuilt around **Option A:
+one `PESvgEditor` tab per view** (Breadboard / Schematic / PCB / Icon) — matching the original Fritzing PE layout
+(a `QTabWidget` of view tabs) while keeping the sole-renderer implementation (no SketchWidget/ItemBase).
+
+Changes (`src/partseditor/pemainwindow.{h,cpp}`):
+- Replaced the single `PESvgEditor * m_editor` with `QHash<ViewLayer::ViewID, PESvgEditor *> m_editors`.
+  `initSketchWidgets` now loops `m_viewOrder`, builds one editor per view, tags it with a `peViewId` dynamic
+  property, stores it in `m_editors`, and `addTab`s it (tab label from `viewName(viewID)`). Tab order: the four
+  view tabs, then Metadata, then Connectors (verified offscreen: `tabCount=6`).
+- `loadViewDocument(viewID)` feeds the parsed view DOM into *that view's* editor (`editorFor(viewID)`), not a
+  shared one. `setCurrentViewId(viewID)` now *switches tabs* — finds the tab whose editor's `peViewId` matches and
+  `setCurrentIndex` to it + `fitToWindow`. `tabWidget_currentChanged(index)` maps the current editor tab back to
+  its `peViewId` → updates `m_currentViewId` and fits.
+- **Save correctness:** the SVG now serializes from the editor's *live* document (`editorFor(viewID)->document()`),
+  not the stale `m_*Document` master (each `PESvgEditor::setDocument` stores a *copy*, and edits mutate that copy —
+  so the master would have gone stale). `PEViewWriter::writeViewSvg` already documents "the QDomDocument the
+  PESvgEditor edits in place" as the source of truth; this matches it.
+
+Verified offscreen via a temporary `debugOpenFzp`/`debugLoadFzp` harness (since removed): loading a real core fzp
+gives `tabCount=6` with all four editor tabs holding non-null, populated docs (children 2/1/3/2) → every view
+renders, not just Breadboard. All debug scaffolding removed (`src/fapplication.{cpp,h}` back to 0 changes vs HEAD);
+no `debugOpenFzp`/`debugLoadFzp`/`PE_DEBUG` remain in code. App builds clean from scratch; full test suite green.
+
+---
+
+## 2026-11-10 — Session 28 (fix: PE opened blank + crashed on close — `init` never built the tabs; svg path wrong)
+
+The Session-27b `init` override stopped the *open* crash but the editor still showed nothing and closing the
+window crashed the app. Root-caused both by building a temporary offscreen harness (`PE_DEBUG_OPEN_FZP` env →
+construct a `PEMainWindow`, `init`, load a core part, show+close under gdb) — the app idles offscreen (the
+parts-DB load + `loadSomething` spin), so the harness returned early after exercising the PE path. Findings:
+
+1. **Blank canvas:** `PEMainWindow::init` set `m_tabWidget = createTabWidget()` directly and never called
+   `initSketchWidgets`, so `m_editor` (and the Metadata/Connectors views) were never created → no Graphic tab.
+   Fix: `init` now delegates to `initSketchWidgets(false)`, and `initSketchWidgets` now assigns
+   `m_tabWidget = createTabWidget()` (previously it only did `setCentralWidget(createTabWidget())`, leaving the
+   base's `m_tabWidget` null — which is why `addTab()` (which derefs `m_tabWidget`) crashed under gdb
+   (`QTabWidget::insertTab` SIGSEGV) the first time it was reached).
+2. **Empty view docs:** even with the Graphic tab present, `loadViewDocument` resolved `<layers image>` against
+   the fzp's own directory (`<partsroot>/core`), so `pcb/x.svg` looked in `core/pcb/x.svg` (nonexistent) →
+   `return false` → empty doc → blank. `<layers image>` is relative to the parts **svg tree** for that family:
+   `<partsroot>/svg/<family>` (e.g. `parts/svg/core/pcb/...`). Fixed to
+   `QDir(fzpDir.absolutePath() + "/../svg/" + fzpDir.dirName())`. Runtime probe now shows all four views load
+   (pcbView children=8, etc.) and `editor=ok`, and close no longer crashes.
+3. **Close-crash:** `MainWindow::closeEvent` (the base, if reached) derefs null `m_binManager`. `PEMainWindow`
+   already overrides `closeEvent` and forwards to `QMainWindow::closeEvent` directly (not the legacy base), so
+   with the tabs now built the clean close path holds (harness exits cleanly, no SIGSEGV).
+
+**Build hazard note (AGENTS.md §5, hit twice this session):** a foreground `make`/`qmake6` that my exec timeout
+killed mid-run left a truncated **0-byte** `mainwindow.o`/`pecommands.o` in the build dir; the *next* incremental
+`make` treated it as up-to-date and linked with `undefined reference to MainWindow::triggerSimulator()` /
+`ChangeFzpCommand::...`. It is NOT a source defect — the tree compiles fine from scratch. Discipline that works:
+`rm -rf` the build dir, `qmake6`, then build **detached** (`nohup bash -c 'make …' &`) and poll for completion
+instead of running a foreground build that the tool times out.
+
+---
+
+## 2026-11-04 — Session 27b (fix: crash on Parts Editor open — legacy `init` spine no longer runs in PE)
+
+After wiring `PESvgEditor` as the sole renderer (Session 27 line), opening a part in the Parts Editor crashed.
+Root cause: `openNewPartsEditor` calls `peMainWindow->init(...)`, which is the base `MainWindow::init`
+(`src/mainwindow/mainwindow.cpp:480`). That method is the *legacy* spine — it unconditionally calls
+`initWelcomeView()` (creates the Welcome landing tab), `initProgrammingWidget()` (a legacy `SketchAreaWidget`
+"Code" tab), `initMenus()`→`createActions/createMenus` (all the per-view menu actions), `moreInitDock()`
+→`createDockWindows()` (LayerPalette/HtmlInfoView/BinManager docks bound to `m_windowMenu`), and then
+**dereferences the null legacy graphics views**: `m_breadboardGraphicsView->setItemMenu(...)`,
+`m_pcbGraphicsView->...`, `createZoomOptions(m_breadboardWidget)`, and `connectPairs()` which connects
+signals to `m_pcbGraphicsView`/`m_schematicGraphicsView`. In the sole-renderer PE path those members are never
+created (our `initSketchWidgets` is a deliberate no-op), so they are null → null deref → crash.
+
+Fix (minimal, honest): `MainWindow::init` is now **virtual**; `PEMainWindow` overrides it with a lean
+implementation that does *only* what the sole-renderer window needs:
+1. set `m_referenceModel`;
+2. create the central `QTabWidget` host (our `createTabWidget`, single "Graphic" page via `setInitialView`);
+3. create `QUndoView` + `QUndoGroup` and pin `m_undoGroup->setActiveStack(m_undoStack)` (so PE's commands push
+   onto the window's stack). No welcome/programming/layer-palette/bin-manager/menu/graphics-view wiring.
+
+`setInitialView` (already overridden) builds the Graphic/Metadata/Connectors tabs; `setInitialItem` then loads
+the part. With `init` overridden, none of the 96 legacy `m_*GraphicsView`/`m_*Widget` derefs in the base
+`init` run for PE, so the crash is gone.
+
+Verified: clean rebuild → app links, launches offscreen without crash; all 15 test suites green (`test_pesvgeditor`
+14/14, `test_peviewwriter` 8/8, plus the 13 Boost/QtTest suites). Working tree now committed as a `feature/*` branch.
+
+---
+
+
+## 2026-11-04 — Session 27 (fully-live: each graphic is a top-level movable/selectable live item — §B.1 realized)
+
+Follow-up to the user report "the additions like add a line or circle, none of that works as I'd expect." Root
+cause (beyond Session-26's invisibility): each `PEGraphicsItem` was a **child overlay** of the whole-view
+`QGraphicsSvgItem` (`new PEGraphicsItem(..., itemBase)` + `setPos(itemBase->pos()+topLeft)`), and
+`PEGraphicsItem : QObject, QGraphicsRectItem` defaulted to movable=false. So an individual shape could not be
+grabbed — only the whole svg (the `itemBase`) moved. This is the last step of §B.1 ("the item *is* the graphic,
+selectable and draggable directly"): make each modeled graphic a **standalone, movable, selectable** item.
+
+- **`PEGraphicsItem`:** added an `m_interactive` mode (default off → legacy overlay behavior unchanged for any
+  non-interactive use). `setInteractive(true)` sets `ItemIsMovable|ItemIsFocusable|ItemIsSelectable` and shows the
+  marquee (+ path anchors for `<path>`). `mousePressEvent`: for an interactive item, a press **selects** it
+  (`highlightSignal` → `highlightSlot` dims the others, revealing grips); if the press is on a path-node/terminal
+  grip it takes over for grip-drag (unchanged handlers); otherwise it defers to Qt's built-in movable drag.
+  `mouseReleaseEvent`: on a body-drag, converts the px scene-delta into **user-unit** px→units and emits a new
+  `graphicMoveDelta(item, deltaUnits)` signal.
+- **`PEMainWindow`:** `makePegi` now creates the item **without a parent** (top-level in the scene) and calls
+  `setInteractive(true)` + `setDocBounds(...)` for **every** kind (was: only `<path>` got docBounds/anchors).
+  New slot `pegiGraphicMoveDelta` forwards the user-unit delta into the **existing** `moveGraphic`/
+  `MoveGraphicCommand` → `PEElement::moveBy` (which already translates rect/line/circle/ellipse/polyline/polygon/
+  **and path** anchors), so dragging any shape edits its real SVG geometry, undoably. `initSvgTree`'s per-element
+  loop dropped the now-redundant path-only docBounds/anchor special-casing.
+- **Deferred (unchanged):** group-as-unit selection (flatten-and-drop drops group as an object — a group's
+  children stay separate live items; see §B.2 cost), a distinct resize handle for non-rect kinds (move is wired;
+  resize stays rect-via-`resizeGraphic`), and a focus-clear affordance so the selected item deselects.
+- `test_pedocument` **56** (unchanged; the live wiring is not headless-unit-testable). Full aggregate still green;
+  app links. **Caveat to watch:** because `moveGraphic` re-runs `initSvgTree` (rebuilding all pegis), selection
+  does not currently persist across a move (focus is cleared on rebuild) — the shape lands correctly, but you
+  re-click to select again. Fine for now; revisit if it feels janky.
+
+## 2026-11-03 — Session 26 (parts-editor usability: readable connectors panel + visible primitive creation)
+
+User reported the new parts editor "seems non-functional": the right-side Connectors panel was grey-on-grey
+text, and the rect/circle/etc. create buttons appeared to do nothing, with no on-screen alignment/measuring.
+Root-caused both and landed the two tractable fixes (alignment/measuring stays unbuilt — see
+`docs/design/vector-editor.md` deferred list).
+
+- **Grey-on-grey (real styling bug).** The app-wide `fritzing.qss` `#PEMainWindow { color:#fff; background:#666 }`
+  (the dark theme) is what the connectors panel's `QLabel`/spinbox text *inherits*, but the panel itself paints
+  light (`#PEToolView { background:#d9d9d9 }`). The intended per-view palette (`resources/styles/newpartseditor.qss`)
+  is loaded **nowhere** (its `setStyleSheet` calls are commented out in `petoolview.cpp`/`peconnectorsview.cpp`),
+  so labels had no dark color → white-on-light, unreadable. Fix: extend the live `fritzing.qss` `#PEToolView`
+  block with scoped dark-text rules (`#PEToolView QLabel/QGroupBox/QCheckBox { color:#323232 }`,
+  `#PEToolView QDoubleSpinBox { background:#fff; color:#000 }`) so the panel text is readable regardless of theme.
+- **Primitive creation was effectively invisible (real gap).** `PEMainWindow::createPrimitiveRequested`
+  (a) early-returned *silently* when no graphic tab was active (e.g. the Welcome landing) — added a
+  `DebugDialog` note; (b) always dropped the new element at document **0,0** with **no fill/stroke**, so the P10
+  self-render item drew nothing → looked dead. Fix: seed created primitives with a **visible default**
+  (`stroke="#000000" stroke-width="1" fill="none"`, matching Fritzing's black-on-white symbol convention) and
+  **center the new graphic on the current view's visible rect** (px→mm via the new `PEUtils::convertUnits(QPointF)`
+  overload). Also bumped `m_fileIndex` per created graphic so repeat-adds get **unique ids** (was: every graphic
+  reused the same id, so only the first ever rendered/updated). `test_pedocument` 55 → **56** (golden asserting
+  `PEPrimitive::make` seeds the visible default stroke; all 56 green; full aggregate still green; app links).
+- **Out of scope this pass (unchanged):** on-canvas alignment/measuring (rulers, grid, snapping, smart guides)
+  is still unbuilt; numeric-coordinate editing remains the terminal-point x/y spinboxes only.
+
+
+## 2026-11-02 — Session 25 (P8 LANDED: pure transform-resolution model; §B.2(b) resolved)
+
+The open P8-prerequisite decision was **how to handle a `<g transform=…>` a child inherits**. We resolved
+§B.2 in favor of **(b) flatten-and-drop at load**: bake the inherited transform into the element's own
+geometry attrs and *drop* the `transform` attribute, so the stored DOM == what was displayed and a later
+`moveBy`/`editPathAnchor` operates in one absolute space (the latent mis-alignment on move the Session-24
+diagnosis flagged is now structurally impossible). Landed as a **pure, golden-tested module** (no live/wiring
+change — the surface swap is P9):
+
+- **New files:** `src/partseditor/petransform.{h,cpp}` (pure Qt: `QDomElement`/`QTransform`/`QRegularExpression`
+  only; no widget, no `QGraphicsItem`). API: `parseTransform` (string→`QTransform`, multi-primitive,
+  left-to-right compose), `inheritedTransform` (fold the ancestor `<g>` chain + own `transform`), `bakeInto`
+  (map a resolved transform into the element's attrs: rect/image via `mapRect`; line/polyline/polygon per
+  point; circle center + r only under pure translate (else r dropped, documented); ellipse center + per-axis
+  radii; text anchor; `<path>` decoded through `PEPath`/`SVGPath*` and re-encoded absolute), and `flatten`
+  (bake + `removeAttribute("transform")`). Wired into `pri/partseditor.pri` (HEADERS+SOURCES, all-explicit
+  `$$absolute_path()`) and `tests/auto/test_pedocument/test_pedocument.pro` (absolute-path source/header entries
+  — no globs, per the qmake path-keying hazard in AGENTS.md §5).
+- **Tests:** `test_pedocument` 37 → 45 (8 new: translate-bakes-rect + post-flatten moveBy; line both ends;
+  polygon every point; text anchor; path absolute anchor baked + transform dropped; no-group-transform is a
+  no-op (returns false); circle under scale drops `r`; and the parseTransform unit test incl. invalid string
+  → false). All 45 green headless.
+- **Non-lossless cases documented (not silent):** circle→non-translate drops radius (ellipse not storable as
+  r); `<path>` re-encode normalizes abs/rel → absolute (geometry exact, encoding normalized). Both are
+  deliberate trade-offs, not bugs.
+- **App still builds** clean at HEAD+P8 (`make -j$(nproc)` → `build/Fritzing`). The app is unchanged behaviorally —
+  `PETransform` is not yet called from `initSvgTree` (that is P9).
+- **Next (P9):** swap the live surface — `initSvgTree` calls `PETransform::flatten` per element and builds a live
+  self-rendering item per `PEElement`; `PEGraphicsItem`'s hit-rect overlay role is deleted. P10 rewires the
+  existing `Move/Resize/EditPathAnchor` commands to the live item's document-unit deltas; P11 is Welcome-landing
+  + toolbar entry.
+
+### Session 25 follow-up — P9 landed (flatten wired into the live surface)
+
+P9 wired P8's `PETransform` into the live editor *as a pure model operation* (the self-rendering item is P10):
+
+- `PEDocument::flattenInPlace()` (pure, in `pedocument.cpp`): bakes each **leaf** graphic's nearest `<g>`
+  transform into its own geometry attrs and drops it; **groups are skipped** (a `<g transform>` contributes
+  context only; flattening it would compound under the live re-walk). Runs in DOM order (parents before
+  leaves) so each leaf bakes a still-present parent transform, then the parent is identity → **idempotent**
+  across the per-edit re-walk.
+- `pemainwindow.cpp::initSvgTree`: now `typed.build(doc); typed.flattenInPlace();` before overlay creation,
+  and `getPixelBounds(element)` (signature dropped the `FSvgRenderer&` param) reads the element's own
+  (now absolute) attrs per kind — **no more renderer-bounds-then-scale-to-pixels**. This was the §B.2 latent
+  bug: the overlay's local coords and `moveBy`'s user-unit coords were different spaces; now both are the
+  svg's absolute user-unit space, so a graphic under a transformed `<g>` no longer snaps when dragged.
+- `test_pedocument` 45 → 47 (2 new `flattenInPlace` cases: leaf baked into group space + group transform kept;
+  no-transform doc is byte-stable). All green.
+- **App builds** clean (`build/Fritzing`); full aggregate test suite stays green (`auto.pro` all pass;
+  `test_pedocument` 47/47). Behavior change is the §B.2 correctness fix only; rendering path (renderer +
+  baked `QGraphicsSvgItem`) untouched until P10.
+
+### Session 25 follow-up — P10 landed (live self-rendering item; baked-fill overlay retired)
+
+P10 turned `PEGraphicsItem` into a true **self-rendering** item (docs/design/vector-editor.md §F.5): the item
+paints the element's own geometry instead of a baked blue fill over a static raster.
+
+- `PETransform::shapeFromElement(element, QPainterPath&)` (new, pure + golden-testable): per-kind geometry ->
+  `QPainterPath`. rect/image -> rect; line -> hairline; circle/ellipse -> addEllipse; polyline/polygon ->
+  move+line-to each vertex; path -> decoded through the app's own `SVGPathLexer`/`SVGPathParser`/`SVGPathRunner`
+  (byte-consistent, curve-aware: M/L/H/V/C/S/Q/T + Z, abs+relative resolved against a running cursor via a
+  file-local `Q_OBJECT` adapter `PEPathShapeAdapter` connected with the `SIGNAL`/`SLOT` string form).
+- `PEGraphicsItem::paint` now calls `shapeFromElement(m_element, shape)`, applies the element's `fill`/`stroke`/
+  `stroke-width`/`fill-rule`, and `drawPath(shape)` — **no more `QGraphicsRectItem::paint` baked blue fill**. The
+  hit-test `shape()` is the inherited `QGraphicsRectItem::shape()` (the constructor rect == the flattened bounds),
+  so display and hit-testing read the *same* absolute attrs the command layer edits. Terminal/anchor grip overlays
+  unchanged (they map doc-unit anchors into the local rect via `m_docBounds`).
+- **§5 hazard + fix (important):** the first P10 cut declared `PEPathShapeAdapter` (a `Q_OBJECT` class) in the
+  **header**. A `Q_OBJECT` header wired into the aggregate build re-triggers the qmake path-keying hazard from
+  AGENTS.md §5 — the aggregate `auto.pro` build emitted duplicate/mis-keyed `moc_<x>.o` rules and ~5 unrelated
+  Boost suites failed to link (`undefined reference to main` / `TextUtils::*`). A clean-HEAD aggregate build was
+  green, so the header-`Q_OBJECT` was the cause. **Fix:** define `PEPathShapeAdapter` **file-local in
+  `petransform.cpp`** (class + its `onCommand` slot) and end the file with `#include "petransform.moc"`. qmake
+  runs `moc -f petransform.cpp -o petransform.moc` (a per-source rule that does *not* key on a shared header), so
+  the meta-object lands in this one TU. A plain `QObject` (no `Q_OBJECT`) does *not* route the connected slot —
+  moc is genuinely required — hence the `.moc` approach. With it, the aggregate build is green again.
+- `test_pedocument` 47 → **55** (8 new: shapeFromElement per-kind — rect, circle/ellipse, line hairline,
+  polygon/polyline point-list, path absolute+relative, cubic tight bounds, unmodelled returns false — plus a
+  live-render round-trip proving the shape follows a `moveBy`). All green; full aggregate suite green; app links.
+- **Known limitation (documented):** Qt 6 `QPainterPath` has no close-segment element type, so a `<polygon>` is
+  modeled as an open point-list (identical to `<polyline>` over the same points); close-state is not observable.
+
+## 2026-11-02 — Session 24 (Roadmap REOPENED — re-scoped to a true live vector editor)
+
+User ran the HEAD build and saw nothing new in the parts editor — and was right to. Root-cause: P0–P7
+built the *model/engine* (typed DOM, commands, undo, units) but the **live surface was never an editor**.
+The part renders as one baked `QGraphicsSvgItem`, and each graphic gets an invisible
+`PEGraphicsItem : QGraphicsRectItem` **hit-target overlay** (`makePegi` → `scene->addItem`, positioned at
+the baked-transform bounds from `getPixelBounds`). A graphic and its handle are decoupled by construction,
+so no command wiring makes it feel editable. The editor is also reachable only via the main window's
+`Part` menu → "Edit (new parts editor)", so authoring a footprint in-app was effectively impossible.
+
+**Decision (user): fully-live/flattened.** Every modeled primitive becomes a live self-rendering editable
+`QGraphicsItem`; `<g>` groups contribute baked-transform context only. This is the lower-risk path because
+it is what already renders correctly: `PEDocument::build` flattens to a flat `QList<PEElement>` and
+`getPixelBounds` already bakes each element's inherited transform (`matrix.mapRect(r)`). Engine (PEDocument/
+PEElement/PEPath/PEPrimitive/PEConnector/PEUnits + pecommands + 37 golden tests) is **reused**; the
+baked-preview + overlay path is what we replace.
+
+Doc rewrite only this pass (`docs/design/vector-editor.md` §B.1, §B.2, §C, §F.5, §G, §H). Roadmap re-opened
+as **P8–P11**. **Open before P8:** §B.2 — on move of a graphic under a transformed group, rewrite local
+attrs by the inverse-transformed delta (a) vs. flatten-and-drop-the-transform at load (b, recommended).
+No code changed; no tests changed; build/tests unchanged (still 12 green).
+
+
+## 2026-11-01 — Session 23 (P7 units + history + sanitize hardening)
+
+Closed out the roadmap: isolated the unit math into a pure, testable core, and made graphic move/resize
+undoable + persisted (not just overlay-grip moves).
+
+- **Units (pure):** `PEUnits` (`src/partseditor/peunits.{h,cpp}`, core+xml only) carries the px↔user-unit
+  math that `PEUtils` used to do inline (`/90` for inches, `*25.4/90` for mm; unknown unit = identity).
+  `PEUtils::convertUnits`/`unconvertUnits`/`convertUnitsStr` now *delegate* to it — byte-for-byte identical
+  behavior, but the math is now golden-testable (PEUtils itself drags QWidget/Connector/graphicsutils).
+- **Move/resize (pure + live):** `PEElement::moveBy(delta)` translates a graphic's geometry attrs per kind
+  (rect x/y, line x1..y2, circle/ellipse cx/cy, text x/y, every polyline/polygon point; a `<path>` re-encodes
+  each anchor in the source's own abs/rel convention — a relative arg is target-cursor, and shifting both by
+  delta shifts the target by delta, so relative encoding is preserved). `PEElement::resizeRect(to)` replaces
+  a `<rect>`'s box (defined for rect only; the other kinds store a position, not a size). Live: new
+  `PEMainWindow::moveGraphic`/`resizeGraphic` model ops (find-by-id → mutate → rewrite svg+fzp → re-init
+  overlay, mirroring `editPathAnchor`) and `MoveGraphicCommand`/`ResizeGraphicCommand`, pushed from
+  `itemMovedSlot`/`resizedSlot`. `PEPrimitive::kindForElement` (made public) recovers an element's kind from
+  its tag so the live ops dispatch per kind.
+- **Golden tests:** 10 new `test_pedocument` cases (in/mm conversions + round-trip stability; unknown-unit
+  identity; moveBy rect/line/polygon/path; moveBy group returns false; resizeRect rect + non-rect false;
+  kindForElement mapping). Suite 27 → 37.
+
+**Verified:** full app clean rebuild exit 0 (16 MB binary, 0-byte-object count 0); aggregate test build
+exit 0; all 12 suites green (pedocument 37, panelizer 6/0, gerberpreview 8/0, 9 others "no errors"). The
+first P7 build link failed identically to the documented false failure — 20 truncated 0-byte `.o` files
+from a foreground make that hit the 30s tool timeout and was killed mid-compile; a clean `rm -rf build &&
+qmake6 && make -j` went green. Not a regression; documented in the onboarding notes.
+
+**Roadmap status: P0–P7 complete.** Remaining follow-ups (not started, only when a concrete need arises): a
+live unit-toggle UI (the `PEUtils::Units` toggle isn't exposed in `PEToolView`/`PESvgView` yet — today
+`"mm"` is the fixed default), and a live numeric-coordinate input field (the model already supports
+coordinate edits via `moveGraphic`/`resizeGraphic`; only the grip-drag trigger is wired today).
+
+
+## 2026-10-31 — Session 22 (P6 SVG import + create-from-blank)
+
+
+Made authoring a part from nothing (or from an arbitrary SVG) possible inside the editor.
+
+- **Judged existing code first (per "reuse if good, else write from scratch").** The only existing
+  "import-ish" surfaces are `S2S` (`src/utils/s2s.cpp` — a *schematic-to-schematic* 0.1in-grid re-lay
+  that *requires* an existing `.fzp` and bails if already converted) and the foreign-format converters
+  (`Kicad2Svg`/`GedaElement2Svg`/`KicadModule2Svg`). None of them import an arbitrary SVG into a new part
+  or create a blank part, so P6 is written fresh (the doc's §C note already calls the static SVG path the
+  "core missing capability").
+- **create-from-blank (`PEBlankPart`, `src/partseditor/peblankpart.{h,cpp}`):** `newModuleID()`,
+  `buildModule(doc, moduleID, title)` (a minimal valid fzp `<module>`: version/date/label/author/title/
+  tags/properties + the four `<view><layers image><layer layerId/></layers></view>` + empty `<connectors/>`),
+  and `blankViewSvg(layerName, box)` (a blank `<svg>` with one empty `<g id=layerName>`). DPI constants
+  inlined as literals so the model stays core+xml-only (no QtWidgets drag).
+- **svg-import (`PESvgImport`, `src/partseditor/pesvgimport.{h,cpp}`):** `parse`/`normalize`/`normalizeToString`
+  — foreign svg → one canonical `<g id=layerName>` (rename the source's single group, else wrap bare
+  top-level graphics), strip `gorn`, byte-stable; parse failure returns input unchanged. Both keyed by the
+  layer xml-name string (like `PEConnector`), decoupled from `ViewLayer`.
+- **Live wiring:** new File-menu actions `createBlankPart()` / `importSvgFile()` in `PEMainWindow` build/
+  normalize into `m_fzpDocument` + per-view svg files (via `layersForView(viewID).first()` →
+  `viewLayerXmlNameFromID`) and `reload()`.
+- **Golden tests:** 6 new `test_pedocument` cases (blank module valid; blank view svg has layer group;
+  import renames single group; import wraps bare graphics; import strips gorn + idempotent; parse-failure
+  passthrough). Suite 21 → 27.
+
+**Verified:** full app build exit 0 (16 MB binary, 0-byte-object count 0); aggregate build exit 0; all
+12 suites green. One live-code brace slip (the inserted slots ate `pathAnchorChangedAux`'s signature line)
+was caught by the compiler and fixed before green.
+
+Next: P7 (units + history + sanitize hardening — unit-aware numeric inputs; full command coverage).
+
+
+## 2026-10-31 — Session 21 (P5 library-at-hand: full browse/search of the library in-editor)
+
+
+Made "use an existing part as base" first-class inside the parts editor:
+
+- **Root gap:** `PEMainWindow::initDock()` had the whole `HtmlInfoView` + `BinManager` block *commented
+  out*, so the editor window had **no part browser at all**. Even the commented version only ever opened
+  the single fixed `:/resources/bins/pe.fzb` with `hideTabBar()`.
+- **Fix:** `initDock()` now constructs `m_infoView = new HtmlInfoView(); m_infoView->init(false)` and
+  `m_binManager = new BinManager(...)`, then calls **`initStandardBins()`** (every discoverable bin —
+  core + contrib + user — *and* the Search bin) and `hideTempPartsBin()`. `moreInitDock()` already docks
+  `m_binManager`/`m_infoView` when non-null, so they now appear as editor docks.
+- **No new routing needed:** selecting a library part and choosing "Edit Part (new parts editor)…" fires
+  `BinManager::editSelectedNew` → `getPartsEditorNewAnd` → `openNewPartsEditor`, which `qobject_cast`s
+  the top-level widget to this `PEMainWindow` and calls `setInitialItem()` on it — the base part swaps in
+  place. The inherited signal path was already correct; it just had no palette to fire from.
+
+**Verified:** full app build exit 0 (16 MB binary, 0-byte-object count 0); aggregate build exit 0; all
+12 suites green (`test_pedocument` 21 tests). Note: a fresh clean rebuild was required — the first
+attempt's `make` had been SIGTERM-killed mid-compile, leaving 19 stale 0-byte `.o` files that made an
+incremental link fail with 565 bogus undefined references (not a real regression; a clean rebuild was green).
+
+Next: P6 (SVG import — import arbitrary SVG, normalize/sanitize into the model; create-from-blank path).
+
+
+## 2026-10-30 — Session 20 (P3 create-tool trigger + P4 connector authoring, live)
+
+
+Closed the remaining live gaps and the P4 feature:
+
+- **Create-tool trigger (P3 wire-up):** `PEToolView` gained a graphic-tools row (rect/circle/ellipse/
+  line/path/polyline/polygon buttons + "add connector from selected graphic"). Buttons emit
+  `createPrimitiveRequested(kind)` / `addConnectorRequested()`. `PEMainWindow::createPrimitiveRequested`
+  maps the kind → `PEElementKind`, builds a default 10×10 element via `PEPrimitive::make` (id
+  `moduleID.counter`), and pushes `AddPrimitiveCommand` → `addPrimitive` (from Session 19).
+- **P4 connector semantics:** new pure `PEConnector` (`src/partseditor/peconnector.{h,cpp}`):
+  `ensureConnectors`/`authorConnector`/`rebindGraphic`/`graphicSvgId`/`terminalId` over the fzp
+  `<connector><views><view><p svgId terminalId/></view></views></connector>` block, keyed by the fzp
+  `<view>` xml name (caller passes `ViewLayer::viewIDXmlName`). `PEMainWindow::addConnectorRequested`
+  binds a new connector to the first graphic element's svg id, refreshes `initConnectors(true)` +
+  `updateAssignedConnectors()`. The terminal handle rides on that graphic via the P2 node-edit grips.
+- Golden tests: connector authoring readable, rebind + terminalId round-trip, ensure-container-once;
+  suite now 21 tests, all green.
+
+**Verified:** (full app + aggregate build at commit time — see commit). Local commits only on
+`feature/vector-editor` (not pushed yet).
+
+Next: P5 (library-at-hand: full browse/search of the embedded `parts/` library in-editor).
+
+
+## 2026-10-30 — Session 19 (P2/P3 live wiring: path grips + primitive create/delete, live)
+
+Wired the live layer the P2/P3 model ops were built for (the "select → drag → undo" and "create →
+insert → undo" flows that were inert data ops before):
+
+- **Path node-edit live:** `PEElement::pathAnchors()` (new) returns resolved segment end-points.
+  `PEGraphicsItem` for a `path` element now paints one grip per anchor (doc→item pixel mapping via
+  `m_docBounds`), hit-tests the nearest grip on press, and on drag maps item-local pixel → document
+  units, emitting `pathAnchorMoved` (live feedback) / `pathAnchorChanged` (committed). `PEMainWindow`
+  slots `pegiPathAnchor*` → `pathAnchorChangedAux` → `EditPathAnchorCommand` → `editPathAnchor`
+  (DOM `d` rewrite + re-`initSvgTree`/re-render + `updateChangeCount`). Mirrors `MoveTerminalPointCommand`.
+- **Primitive create/delete live:** `AddPrimitiveCommand`/`DeletePrimitiveCommand` carry the element's
+  serialized XML + parent svg id; `PEMainWindow::addPrimitive` re-parses and `importNode`+`appendChild`s
+  it into the view's `QDomDocument`, `removePrimitive` removes by id, both re-`initSvgTree` + count.
+- Golden tests: `pathAnchors` returns segment end-points (absolute + relative-resolved) and empty for
+  non-path; suite now 18 tests, all green.
+
+**Note:** the primitive *tool trigger* (a toolbar action invoking `addPrimitive`) is still unwired —
+this landed the command + DOM-writeback layer the tool will call.
+
+**Verified:** full app build exit 0 (binary produced); aggregate build exit 0; all 12 suites pass; no
+0-byte objects. Local commits only on `feature/vector-editor` (not pushed yet).
+
+Next: P4 (connector semantics authored in-app; terminal handle as a node-edit special case), and wire
+the create-tool toolbar action to `addPrimitive`.
+
+
+## 2026-10-30 — Session 18 (P3: typed primitive-creation builder PEPrimitive)
+
+Landed the **primitive-creation model op** (pure). The **live** parts editor has *no* element-creation
+path at all — the old editor's `addRectToSvg`/etc. are parked in `src/partseditor/obsolete/`. `PEPrimitive`
+(`src/partseditor/peprimitive.{h,cpp}`):
+
+- `make(doc, kind, id, cssClass, geometry…)` builds the Fritzing-convention DOM `<rect>`/`<line>`/
+  `<circle>`/`<ellipse>`/`<polyline>`/`<polygon>`/`<path>`/`<text>` element with the right attributes
+  (rect/line carry `fill='none'` like the old editor; path carries `d`; text a text node). Group/Unknown
+  are not creatable → null element.
+- `addTo(doc, parent, …)` appends the built element to `parent` in document order so `PEDocument.build`
+  reads it back typed (P0/P1 model stays the source of order/kind).
+- Golden tests: create rect/line/circle → re-read typed (kind + bounds); `addTo` appends + round-trips;
+  non-creatable kind → null. Suite now 15 tests, all green.
+
+Pure data; nothing in the live app calls it yet — the tool-driven creation wiring is a later layer.
+
+**Verified:** (full app + aggregate build at commit time — see commit). Local commits only on
+`feature/vector-editor` (not pushed yet).
+
+Next: the live layer wiring (path grips → `editPathAnchor`; create-tool → `PEPrimitive::addTo`) + undo
+command, then P4 (connector semantics: `connectorXpin`/`terminal` authored in-app).
+
+
+## 2026-10-30 — Session 17 (P2: node-edit model operation editPathAnchor, pure)
+
+Completed the *editing* half of P2 as a **pure model operation** (no widget yet). `PEElement::editPathAnchor
+(segmentIndex, anchor)` (`src/partseditor/pedocument.cpp`): if the element is a `<path>`, decode its `d`
+via `PEPath::fromD`, walk segments recomputing the running cursor, replace segment `segmentIndex`'s anchor
+(absolute → literal coords; relative → delta off the cursor at that point), and return the re-serialized
+`d`. `PEPath::fromSegments` added so the edited segment list can be re-serialized.
+
+- Still behavior-neutral for the live app: nothing calls it yet. It is the exact operation the live
+  per-node mouse grip will call; the `QUndoCommand` wrapper + `PEGraphicsItem` grip is the remaining P2 wiring.
+- Golden tests: absolute edit (anchor replaced in place), relative edit (delta encoded), non-path → empty.
+- Suite is now 11 tests, all green.
+
+**Verified:** full app `phoenix.pro` build + fresh clean aggregate build of all 12 suites green (see commit).
+Local commits only on `feature/vector-editor` (not pushed yet).
+
+Next: wire the live per-node grip (select path → grips from `anchors()`; drag → `editPathAnchor` → command).
+
+
+## 2026-10-30 — Session 16 (P2: typed path model 'd' <-> segment list, round-trip stable)
+
+Landed the **data half** of P2 (node editing). `src/partseditor/pepath.{h,cpp}`:
+
+- `PEPath::fromD(d)` decodes an SVG path `d` into an ordered `QVector<PEPathSegment>` (command char +
+  relative flag + args), reusing the app's existing `SVGPathLexer`/`SVGPathParser` (byte-for-byte
+  consistent parsing with how Fritzing renders/gerbers a path). `serialize()` rebuilds `d`; `anchors()`
+  and `PEPathSegment::anchor/points` resolve each segment's anchor + control points to absolute user
+  units against the running cursor (H/V fill the missing axis).
+- **Deliberate divergence from `SvgFileSplitter::simpleParsePath`:** we do NOT append the synthetic
+  `FakeClosePathChar` ('x') — the typed model carries only real segments. The leading `M` normalization
+  matches the app. Round-trip (`fromD` → `serialize` → `fromD`) is asserted stable.
+- Pure data; no live grip yet. Golden tests: decode commands/args, relative-awareness, round-trip
+  stability, invalid → not-ok. Wired into `pri/partseditor.pri`; `test_pedocument.pro` now also compiles
+  the `svgpath*`/`textutils`/`textmetrics` chain it needs.
+
+**Verified:** (running full app + aggregate build at commit time — see below). Local commits only on
+`feature/vector-editor` (not pushed yet).
+
+Next: finish P2 — interactive node grip (select path → grips; drag edits the segment; commit via
+`QUndoCommand`), reusing the existing PE selection/undo plumbing.
+
+
+## 2026-10-30 — Session 15 (P1: typed model becomes the live editor's source of element order/kind)
+
+Wired the typed model into the **live** parts editor (still behavior-identical). `PEMainWindow::initSvgTree`
+now builds a `PEDocument` from the (gorn-processed, renderer-cleaned) `svgDocument` and iterates
+`pe.elements()` to create each `PEGraphicsItem`, instead of re-walking the DOM inline.
+
+- The old inline depth-first `traverse` walk + the `if (tag rect) … else if (tag …) else continue;` tag
+  gate are gone; `kind != PEElementKind::Unknown` is now the gate (exactly equivalent: `kindForTag` returns
+  Unknown for any tag outside the same list). Same order, same `getPixelBounds`/`makePegi`, same z++ order,
+  same terminal-point wiring → **what's on screen is unchanged**.
+- New golden `order_matches_live_traverse`: `PEDocument` element sequence == a manual depth-first/document-order
+  walk over a nested tree mixing modeled/unmodeled tags — the invariant that makes the refactor safe.
+- `pedocument.cpp` now compiled into the app (added to `pri/partseditor.pri` in Session 14).
+
+**Verified:** full app `phoenix.pro` build green (`app make exit=0`, `Fritzing` binary, no `error:`); fresh
+clean aggregate `-j` build of all 12 suites → **12 pass / 0 fail, no 0-byte `.o`**. Local commits only on
+`feature/vector-editor` (not pushed yet).
+
+Next (P2): node editing — `d` ⇄ segment list, anchor/handle grips, drag edits `d` via a command.
+
+
+## 2026-10-29 — Session 14 (P0: typed DOM model + byte-stable round-trip golden)
+
+Started **P0** (docs/design/vector-editor.md section F phase 1). Built the **inert** typed view over a
+part's `QDomDocument` — no live wiring, app behavior unchanged — plus the **round-trip contract** golden.
+
+- `src/partseditor/pedocument.{h,cpp}` — `PEElement` (kind/id/class + rect-only attribute-read bounds)
+  and `PEDocument.build(doc)` walking the DOM **depth-first, document order** — exactly matching the live
+  `initSvgTree` traversal (root `<svg>` and each `<g>` **are** modelled nodes, mirroring the empty-but-present
+  `svg`/`g` branches that fall through in `pemainwindow.cpp:1459-1471`). `toXml()` is a pure `QDomDocument::toString()`
+  so a build/toXml cycle is byte-stable. `findById`/`byKind`/`connectorPins`/`connectorIndex` queries.
+- `tests/auto/test_pedocument/test_pedocument.cpp` (Boost, all-explicit `$$absolute_path()` `.pro`) —
+  round-trip byte-stable golden, kind/id/class extraction (`connector7pin` → index 7, class `pin`), and
+  "unknown tag not dropped" (polygon survives; Unknown for root svg).
+- Wired into `pri/partseditor.pri` (active `pe*` block) and `tests/auto/auto.pro` SUBDIRS.
+
+**Verified:** fresh clean aggregate `-j20` build of all **12** suites, **12 pass / 0 fail**, **no 0-byte `.o`**
+(the all-explicit `.pro` convention held — no path-keying regression). Still on `feature/vector-editor`;
+local commits only (per user: wait on pushing until the feature coheres).
+
+Next (P1): promote `PEElement` into editable `QGraphicsItem`s and wire `PEDocument` into `PEMainWindow::setInitialItem`
+so the live editor drives off the typed model.
+
+
+## 2026-10-29 — Session 13.1 (Re-scope: parts editor as de-facto A-to-Z design tool)
+
+User re-scoped the effort. **Not** "port svgedit/Inkscape" — those are **reference implementations**.
+Goal: make the live parts editor a de-facto-standard **schematic + parts design** editor covering the
+full A-to-Z flow:
+
+1. **Start from existing** — open any library part as the base (already half-built: PE extends
+   MainWindow and spawns a `BinManager` with `resources/bins/pe.fzb` at `pemainwindow.cpp:500`;
+   `setInitialItem` at `:698` already loads an existing `ModelPart`; enhance to browse/search the
+   full embedded `parts/` library inside the editor).
+2. **Edit the graphics** — real in-app vector editing (the core new layer; see §B of the doc).
+3. **Import/export SVG** — export already exists (`exportSvg`/`exportNormalizedSVG`/`fritzing2eagle`);
+   arbitrary-SVG import + normalize is the open half.
+4. **Save as part / create from blank** — persistence already works; add the blank-part path.
+
+The doc (`docs/design/vector-editor.md`) was rewritten to this A-to-Z framing with phases P0–P7
+(P0 typed DOM model + round-trip golden; P1 real item model; P2 node editing; P3 primitives;
+P4 connector semantics; P5 library-at-hand; P6 SVG import; P7 units/history/sanitize). No code yet;
+still spec-only. Still `feature/vector-editor`.
+
+---
+
+
+## 2026-10-29 — Session 13 (Parts editor assessment → vector-editor plan)
+
+Deep read of the **live** parts editor (`src/partseditor/pemainwindow.cpp` + `pe*` views; the old
+`partseditor*`/`svgview` editor is parked in `src/partseditor/obsolete/`, commented out in
+`pri/partseditor.pri`) plus the three reference repos the user pointed at:
+`fritzing/Fritzing-Schematic-an-Inkscape-Extension` (a 1,552-line Inkscape `EffectExtension`
+*generator* that bakes a conformant `#schematic`/`#symbol`/`connectorXpin`+`connectorXterminal`
+symbol), `inkscape` (the full upstream vector editor), and `svgedit` (a ~19k-LOC JS vector engine
+whose `core/` is the model we port, and which already ships an `ext-connector` mirroring Fritzing's
+connector side/marker model).
+
+**Finding:** the live parts editor is a *metadata* editor with a **static** SVG preview + one
+per-element terminal-point handle (`PEGraphicsItem` = a `QGraphicsRectItem` overlay built in
+`initSvgTree()`/`initConnectors()`). It has **never** had primitive creation or path/node editing —
+that is why part graphics require external Inkscape or the parametric plugin.
+
+**Direction chosen by the user:** full faithful port of svgedit's editing model (freehand +
+path-node editing with bezier handles + primitives + text + layers + undo) into the Qt `pe*` editor.
+
+**Spec:** `docs/design/vector-editor.md` — phased P0 (typed DOM model + golden round-trip, inert) →
+P1 (real `QGraphics*Item`s) → P2 (node editing — the slice that removes the Inkscape dependency) →
+P3 (primitive creation) → P4 (connector semantics) → P5 (units/history/sanitize). No code written
+yet; this session is the plan + doc only.
+
 ---
 
 

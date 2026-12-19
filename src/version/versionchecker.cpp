@@ -85,8 +85,13 @@ void VersionChecker::finished(QNetworkReply * networkReply)
 		m_networkReply = nullptr;
 	}
 
-	networkReply->manager()->deleteLater();
+	// Ordering matters: the reply is a CHILD of its manager, so the manager must never be destroyed first --
+	// that deleted the reply from under this code and then delivered the reply's own deleteLater to freed
+	// memory (glibc "corrupted size vs. prev_size", SIGABRT inside ~QNetworkAccessManager; reproduced on
+	// every launch that reaches the version feed, and it took the parts editor down with it).
+	QNetworkAccessManager * manager = networkReply->manager();
 	networkReply->deleteLater();
+	if (manager != nullptr) manager->deleteLater();
 }
 
 void VersionChecker::parseXml()
