@@ -20,6 +20,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <QtTest/QtTest>
 
+#include <QFileInfo>
 #include <QRegularExpression>
 
 #include <limits>
@@ -279,6 +280,112 @@ private slots:
         QCOMPARE(placed.size(), 4);
         for (const PanelizerEngine::PlacedBoard * pb : placed) {
             QVERIFY2(!pb->rotated90, "a square instance must be reported unrotated");
+        }
+        qDeleteAll(placed);
+    }
+
+    void layout_heterogeneousFootprintsStayOwnSource() {
+        // THE blend-mode golden (external review 2026-12-18-response.md §5 item 13 -- the one
+        // artifact the review named as gating the claim). Blend mode packs MIXED sources, so the
+        // property that decides whether the output is a panel or a pile of one board's artwork is
+        // not "does it pack" but "does each placement still carry its OWN source's footprint --
+        // and therefore, at the emit boundary, its own source's .fzz". layout() builds two
+        // parallel arrays (a LegacyPanelItem and a SourceBoard per copy) and sorts a third, so one
+        // index slip hands every instance the FIRST source's size and path: the panel still packs,
+        // still measures right, and every board on it is the same artwork.
+        //
+        // Geometry is chosen so one source MUST be turned to fit -- the rotation the packer really
+        // performs in blend mode, and the moment a wrong footprint would show itself:
+        //   panel 100 x 120 mm, 5 mm rails -> usable 90 x 110 mm, 2 mm gutter.
+        //   "wide.fzz" 88 x 30 mm, 2 copies, rotation FORBIDDEN -> two full-width bands
+        //     (90 x 32 mm with gutter), so nothing can ever sit beside them.
+        //   "tall.fzz" 20 x 80 mm, 1 copy -> upright it needs 82 mm of height and ~46 mm remain
+        //     below the two bands, so it fits ONLY rotated (80 x 20 mm lying flat).
+        PanelizerEngine::SourceBoard wide = makeSource(88.0, 30.0, /*copies*/ 2, /*allowRotate90*/ false);
+        wide.fzzPath = QStringLiteral("/boards/wide.fzz");
+        PanelizerEngine::SourceBoard tall = makeSource(20.0, 80.0, /*copies*/ 1, /*allowRotate90*/ true);
+        tall.fzzPath = QStringLiteral("/boards/tall.fzz");
+        const PanelizerEngine::PanelSpec spec = makeSpec(100.0, 120.0);
+
+        QList<PanelizerEngine::PlacedBoard*> placed;
+        QString err;
+        const bool ok = PanelizerEngine::layout({ wide, tall }, spec, placed, &err);
+        QVERIFY2(ok, qPrintable(QStringLiteral("mixed-source layout failed: %1").arg(err)));
+        QCOMPARE(placed.size(), 3);
+
+        // The fixture itself must be heterogeneous, or every assertion below can pass on a panel
+        // that is really one board tiled three times.
+        QVERIFY2(!(wide.boardSizeInches == tall.boardSizeInches)
+                 && !(qFuzzyCompare(wide.boardSizeInches.width(),  tall.boardSizeInches.height())
+                      && qFuzzyCompare(wide.boardSizeInches.height(), tall.boardSizeInches.width())),
+                 "fixture broken: two sources sharing a footprint would prove nothing about blend mode");
+
+        // -- 1. identity: every instance names the source it came from, copy counts held.
+        int wideCount = 0, tallCount = 0;
+        for (const PanelizerEngine::PlacedBoard * pb : placed) {
+            if (pb->source.fzzPath == wide.fzzPath)      ++wideCount;
+            else if (pb->source.fzzPath == tall.fzzPath) ++tallCount;
+            else QVERIFY2(false, qPrintable(QStringLiteral("a placement carries a source nobody asked for: %1")
+                                                .arg(pb->source.fzzPath)));
+        }
+        QCOMPARE(wideCount, 2);
+        QCOMPARE(tallCount, 1);      // a third 'wide' here IS the blend-mode failure mode
+
+        // -- 2. footprint: each instance's box is its OWN source's size, swapped iff rotated.
+        for (const PanelizerEngine::PlacedBoard * pb : placed) {
+            const bool   isWide = pb->source.fzzPath == wide.fzzPath;
+            const QSizeF own    = isWide ? wide.boardSizeInches : tall.boardSizeInches;
+            const QSizeF other  = isWide ? tall.boardSizeInches : wide.boardSizeInches;
+            const QSizeF want   = pb->rotated90 ? QSizeF(own.height(), own.width()) : own;
+            const QRectF got    = rectOf(pb);
+            QVERIFY2(qAbs(got.width() - want.width()) < 1e-9 && qAbs(got.height() - want.height()) < 1e-9,
+                     qPrintable(QStringLiteral("'%1' was placed with a %2 x %3 box; its own footprint is %4 x %5 "
+                                               "(the other source here is %6 x %7 -- wearing it would emit one "
+                                               "board's art on every placement)")
+                                    .arg(QFileInfo(pb->source.fzzPath).fileName())
+                                    .arg(got.width()).arg(got.height())
+                                    .arg(own.width()).arg(own.height())
+                                    .arg(other.width()).arg(other.height())));
+        }
+
+        // -- 3. the forced rotation landed on exactly the board that needs it.
+        int rotated = 0;
+        for (const PanelizerEngine::PlacedBoard * pb : placed) {
+            if (pb->source.fzzPath == tall.fzzPath)
+                QVERIFY2(pb->rotated90, "tall.fzz cannot fit upright in what is left -- it must be the rotated one");
+            else
+                QVERIFY2(!pb->rotated90, "wide.fzz forbids rotation; a rotated instance means allowsFlip leaked");
+            if (pb->rotated90) ++rotated;
+        }
+        QCOMPARE(rotated, 1);
+
+        // -- 4. mixed footprints still obey the rails and each other.
+        const QRectF usable(spec.borderInches, spec.borderInches,
+                            spec.panelSizeInches.width()  - 2 * spec.borderInches,
+                            spec.panelSizeInches.height() - 2 * spec.borderInches);
+        for (const PanelizerEngine::PlacedBoard * pb : placed) {
+            const QRectF r = rectOf(pb);
+            QVERIFY2(usable.contains(r.topLeft()) && usable.contains(r.bottomRight()),
+                     qPrintable(QStringLiteral("'%1' escapes the rails at %2,%3 (%4 x %5)")
+                                    .arg(QFileInfo(pb->source.fzzPath).fileName())
+                                    .arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height())));
+        }
+        for (int i = 0; i < placed.size(); ++i) {
+            for (int j = i + 1; j < placed.size(); ++j) {
+                // The packer inflates each board by one gutter right/bottom, so the GUTTERED boxes
+                // must be disjoint -- not merely the art boxes. Against a single source this proves
+                // nothing (every instance reserves identical area); with mixed footprints it is the
+                // geometric proof that each instance reserved its OWN area, not a shared one.
+                const QRectF a = rectOf(placed[i]).adjusted(0, 0, spec.gutterInches, spec.gutterInches);
+                const QRectF b = rectOf(placed[j]).adjusted(0, 0, spec.gutterInches, spec.gutterInches);
+                const QRectF both = a.intersected(b);
+                QVERIFY2(both.width() <= 1e-9 || both.height() <= 1e-9,
+                         qPrintable(QStringLiteral("'%1' and '%2' overlap inside their gutter by %3 x %4 -- one of "
+                                                   "them was packed with the other's footprint")
+                                        .arg(QFileInfo(placed[i]->source.fzzPath).fileName())
+                                        .arg(QFileInfo(placed[j]->source.fzzPath).fileName())
+                                        .arg(both.width()).arg(both.height())));
+            }
         }
         qDeleteAll(placed);
     }
