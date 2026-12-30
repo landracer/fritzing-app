@@ -29,6 +29,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QPointF>
 #include <QRectF>
 #include <QPainterPath>
+#include <QPainterPathStroker>
 #include <QTransform>
 #include <functional>
 #include <memory>
@@ -91,6 +92,9 @@ private slots:
     void path_fullCircleArcIsDiscNotPacMan();
     void path_nearFullArcStaysAtEndpoints();
     void path_relativeArcWithHoleDecodes();
+    void geom_polygonClosesAndPolylineStaysOpen();
+    void path_smoothCubicReflectsPriorControl();
+    void path_smoothQuadReflectsPriorControl();
     void geom_resistorBodyNineLinesBecomeNineNodes();
     // ---- S4: scene + hit-test + selection ----
     void scene_nestedTransformRectSelectsAndMoves();
@@ -583,6 +587,166 @@ void TestPeEngine::path_relativeArcWithHoleDecodes() {
     QVERIFY(!p.contains(QPointF(3.2766, 3.7516)));   // hole centre not filled
     QVERIFY(p.contains(QPointF(2.5, 2.95)));         // body filled
 }
+// Compare a decoded path against a hand-built expectation, element by element. The
+// expectation is built with the SAME Qt calls the engine calls (moveTo/lineTo/cubicTo/
+// quadTo), so what is pinned is WHICH CONTROL POINTS the decoder handed Qt -- not Qt's
+// internal element layout, which is not under test and has already fooled us once
+// (AGENTS: a QPainterPath::Element-type probe passes on broken code in Qt6).
+// A value-returning helper cannot use QVERIFY (the macro expands to a bare `return;`),
+// so it reports the first mismatch as a message; empty means equal.
+static QString pathDiff(const QPainterPath & got, const QPainterPath & want)
+{
+    if (got.elementCount() != want.elementCount())
+        return QStringLiteral("element count: got %1, want %2")
+                   .arg(got.elementCount()).arg(want.elementCount());
+    for (int i = 0; i < want.elementCount(); ++i) {
+        const QPainterPath::Element g = got.elementAt(i);
+        const QPainterPath::Element w = want.elementAt(i);
+        if (qAbs(g.x - w.x) > 1e-6 || qAbs(g.y - w.y) > 1e-6)
+            return QStringLiteral("element %1: got (%2, %3), want (%4, %5)")
+                       .arg(i).arg(g.x).arg(g.y).arg(w.x).arg(w.y);
+    }
+    return QString();
+}
+
+void TestPeEngine::geom_polygonClosesAndPolylineStaysOpen() {
+    // <polygon> is <polyline> plus the implied closing side. The engine dropped that side once
+    // already -- "a created polygon was missing one side when open" is the comment still living
+    // at pegeom.cpp:357 -- and the golden that pinned it died with the self-paint stack, so this
+    // is coverage the rewrite carried the CODE for and not the test (external review
+    // 2026-12-18-response.md §5 item 14).
+    //
+    // Three points are used so the closing side is the DIAGONAL (10,10)->(0,0): the one piece of
+    // ink a polygon can have and the identical polyline cannot. Probed through a STROKER, because
+    // closure is a stroke fact -- an open subpath is implicitly closed for FILLING, so an
+    // interior containment probe would pass on code that never drew the side.
+    QPainterPath poly, line;
+    QVERIFY(geomLocalPath(geomEl("polygon", {"points", "0,0 10,0 10,10"}), poly));
+    QVERIFY(geomLocalPath(geomEl("polyline", {"points", "0,0 10,0 10,10"}), line));
+    QCOMPARE(poly.boundingRect(), QRectF(0, 0, 10, 10));
+    QCOMPARE(line.boundingRect(), QRectF(0, 0, 10, 10));   // closing must not move the box
+
+    QPainterPathStroker stroker;
+    stroker.setWidth(1.0);
+    const QPainterPath polyInk = stroker.createStroke(poly);
+    const QPainterPath lineInk = stroker.createStroke(line);
+
+    // Both AUTHORED sides are inked in both shapes.
+    QVERIFY(polyInk.contains(QPointF(5, 0)));    // side 1: (0,0) -> (10,0)
+    QVERIFY(lineInk.contains(QPointF(5, 0)));
+    QVERIFY(polyInk.contains(QPointF(10, 5)));   // side 2: (10,0) -> (10,10)
+    QVERIFY(lineInk.contains(QPointF(10, 5)));
+    // The closing side is polygon-only. Deleting the lineTo(first)/closeSubpath() pair in
+    // decodePoly is what this pair of asserts catches -- in both directions.
+    QVERIFY2(polyInk.contains(QPointF(5, 5)),
+             "polygon drew no closing side (10,10)->(0,0): it rendered as an open polyline");
+    QVERIFY2(!lineInk.contains(QPointF(5, 5)),
+             "polyline grew a closing side -- a polyline stays open by definition");
+    // Honest scope: what closeSubpath() adds ON TOP of the closing line (the join at the shared
+    // vertex, and fill closure) is not observable with a containment probe, and Qt6 exposes no
+    // reliable close element. This golden pins the missing SIDE, which is the reported bug.
+}
+
+
+void TestPeEngine::path_smoothCubicReflectsPriorControl() {
+    // SVG grammar: S x2,y2 x,y -- the FIRST pair is the second control point, the SECOND pair is
+    // the endpoint, and the FIRST control point is the previous curve's second control point
+    // reflected through the current point. Before this golden nothing in the suite fed an S to the
+    // engine at all (review §5 item 15), so neither the reflection nor the pairing was pinned --
+    // and the old stack needed geom_pathSmoothCurveReflects after a real reflection bug.
+    {   // reflected off the preceding C: mirror of c2 (10,10) through the cursor (10,0) = (10,-10)
+        QPainterPath p;
+        QVERIFY(PEEngine::decodePathD("M 0,0 C 0,10 10,10 10,0 S 20,-10 20,0", p));
+        QPainterPath want;
+        want.moveTo(0, 0);
+        want.cubicTo(QPointF(0, 10), QPointF(10, 10), QPointF(10, 0));
+        want.cubicTo(QPointF(10, -10), QPointF(20, -10), QPointF(20, 0));
+        const QString diff = pathDiff(p, want);
+        QVERIFY2(diff.isEmpty(), qPrintable(QStringLiteral("S after C: %1").arg(diff)));
+    }
+    {   // chained S reflects off the PREVIOUS S's own c2 (20,-10) through (20,0) = (20,10),
+        // not off the original C's c2.
+        QPainterPath p;
+        QVERIFY(PEEngine::decodePathD("M 0,0 C 0,10 10,10 10,0 S 20,-10 20,0 S 30,-10 30,0", p));
+        QPainterPath want;
+        want.moveTo(0, 0);
+        want.cubicTo(QPointF(0, 10), QPointF(10, 10), QPointF(10, 0));
+        want.cubicTo(QPointF(10, -10), QPointF(20, -10), QPointF(20, 0));
+        want.cubicTo(QPointF(20, 10), QPointF(30, -10), QPointF(30, 0));
+        const QString diff = pathDiff(p, want);
+        QVERIFY2(diff.isEmpty(), qPrintable(QStringLiteral("chained S: %1").arg(diff)));
+    }
+    {   // an implicit-repeat RUN inside ONE S command must decode identically to two S commands:
+        // the second group resolves against the first group's endpoint and reflects off the first
+        // group's c2. (The runner folds repeats into a single signal -- the same bug class that
+        // painted the RJ45 "lightning bolt".)
+        QPainterPath p, q;
+        QVERIFY(PEEngine::decodePathD("M 0,0 C 0,10 10,10 10,0 S 20,-10 20,0 30,-10 30,0", p));
+        QVERIFY(PEEngine::decodePathD("M 0,0 C 0,10 10,10 10,0 S 20,-10 20,0 S 30,-10 30,0", q));
+        const QString diff = pathDiff(p, q);
+        QVERIFY2(diff.isEmpty(),
+                 qPrintable(QStringLiteral("S implicit repeat != two S commands: %1").arg(diff)));
+    }
+    {   // S after a STRAIGHT segment: there is no previous curve, so the first control point is
+        // the current point -- an unconditionally-reflected S invents a tangent out of nothing.
+        QPainterPath p;
+        QVERIFY(PEEngine::decodePathD("M 0,0 L 10,0 S 20,-10 20,0", p));
+        QPainterPath want;
+        want.moveTo(0, 0);
+        want.lineTo(10, 0);
+        want.cubicTo(QPointF(10, 0), QPointF(20, -10), QPointF(20, 0));
+        const QString diff = pathDiff(p, want);
+        QVERIFY2(diff.isEmpty(), qPrintable(QStringLiteral("S after L must not reflect: %1").arg(diff)));
+    }
+    {   // relative s: pairing is (dx2,dy2) then (dx,dy), BOTH resolved against the running cursor
+        QPainterPath p;
+        QVERIFY(PEEngine::decodePathD("M 0,0 C 0,10 10,10 10,0 s 10,-10 10,0", p));
+        QPainterPath want;
+        want.moveTo(0, 0);
+        want.cubicTo(QPointF(0, 10), QPointF(10, 10), QPointF(10, 0));
+        want.cubicTo(QPointF(10, -10), QPointF(20, -10), QPointF(20, 0));
+        const QString diff = pathDiff(p, want);
+        QVERIFY2(diff.isEmpty(), qPrintable(QStringLiteral("relative s: %1").arg(diff)));
+    }
+}
+
+void TestPeEngine::path_smoothQuadReflectsPriorControl() {
+    // T x,y : the control point is the previous quad's control reflected through the current
+    // point, and the pair is the endpoint. Same untested surface as S (review §5 item 15).
+    {   // reflected off the preceding Q's control (5,10) through the cursor (10,10) = (15,10)
+        QPainterPath p;
+        QVERIFY(PEEngine::decodePathD("M 0,0 Q 5,10 10,10 T 20,0", p));
+        QPainterPath want;
+        want.moveTo(0, 0);
+        want.quadTo(QPointF(5, 10), QPointF(10, 10));
+        want.quadTo(QPointF(15, 10), QPointF(20, 0));
+        const QString diff = pathDiff(p, want);
+        QVERIFY2(diff.isEmpty(), qPrintable(QStringLiteral("T after Q: %1").arg(diff)));
+    }
+    {   // T after a STRAIGHT segment: no previous quad -> control == current point
+        QPainterPath p;
+        QVERIFY(PEEngine::decodePathD("M 0,0 L 10,10 T 20,0", p));
+        QPainterPath want;
+        want.moveTo(0, 0);
+        want.lineTo(10, 10);
+        want.quadTo(QPointF(10, 10), QPointF(20, 0));
+        const QString diff = pathDiff(p, want);
+        QVERIFY2(diff.isEmpty(), qPrintable(QStringLiteral("T after L must not reflect: %1").arg(diff)));
+    }
+    {   // chained T reflects off the previous T's own control, and relative t resolves the
+        // endpoint against the running cursor: control = (25,-10), end = (30,-10).
+        QPainterPath p;
+        QVERIFY(PEEngine::decodePathD("M 0,0 Q 5,10 10,10 T 20,0 t 10,-10", p));
+        QPainterPath want;
+        want.moveTo(0, 0);
+        want.quadTo(QPointF(5, 10), QPointF(10, 10));
+        want.quadTo(QPointF(15, 10), QPointF(20, 0));
+        want.quadTo(QPointF(25, -10), QPointF(30, -10));
+        const QString diff = pathDiff(p, want);
+        QVERIFY2(diff.isEmpty(), qPrintable(QStringLiteral("chained T + relative t: %1").arg(diff)));
+    }
+}
+
 
 void TestPeEngine::geom_resistorBodyNineLinesBecomeNineNodes() {
     // The shipped schematic body is 9 id-less <line>s. After load + normalizeIds each is

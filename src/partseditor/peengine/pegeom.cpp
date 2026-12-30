@@ -158,12 +158,18 @@ void foldCommand(QPainterPath * p, QChar command, bool relative, const QList<dou
         break;
     }
     case 'S': {
+        // SVG grammar is `S x2,y2 x,y`: the FIRST pair is the second control point and the SECOND
+        // pair is the endpoint. It is the mirror of Q's `Q cx,cy x,y` shape, which is exactly why a
+        // swapped reading of these two pairs hid in plain sight until a golden fed an S at all.
+        // The FIRST control point is the previous curve's second control point reflected through
+        // the current point; with no previous curve there is nothing to reflect, so it degenerates
+        // onto the current point.
         QPointF base = c;
         for (int i = 0; i + 3 < args.count(); i += 4) {
             const QPointF c1 = (m_lastCurve == QLatin1Char('C') || m_lastCurve == QLatin1Char('S'))
                                    ? (2 * m_cursor - m_lastControl) : m_cursor;
-            const QPointF c2(relative ? base + QPointF(args.at(i + 2), args.at(i + 3)) : QPointF(args.at(i + 2), args.at(i + 3)));
-            const QPointF q (relative ? base + QPointF(args.at(i), args.at(i + 1)) : QPointF(args.at(i), args.at(i + 1)));
+            const QPointF c2(relative ? base + QPointF(args.at(i), args.at(i + 1)) : QPointF(args.at(i), args.at(i + 1)));
+            const QPointF q (relative ? base + QPointF(args.at(i + 2), args.at(i + 3)) : QPointF(args.at(i + 2), args.at(i + 3)));
             p->cubicTo(c1, c2, q);
             m_lastControl = c2; m_cursor = q; base = q;
         }
