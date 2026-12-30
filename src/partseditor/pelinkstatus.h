@@ -206,7 +206,13 @@ struct RealizeReport {
 
     RealizeReport() : pinsCreated(0), anchorsCreated(0) {}
     bool changed() const { return pinsCreated > 0 || anchorsCreated > 0; }
-    QString summary() const;            // "created 8 pins, 8 anchors" / "nothing to create"
+    // How many UNDO STEPS this batch costs the user. One per view that was actually written, because each
+    // view is a separate editor with its own undo stack -- so a whole-part batch across three views is
+    // three Ctrl+Z, not one. The shell must not let that be silent (external review
+    // 2026-12-18-response.md §5 item 12: "if it silently consumed N undo steps, that would be a bug"), and
+    // summary() carries the number so every surface that prints the report states it.
+    int undoSteps() const;
+    QString summary() const;            // "created 8 pins, 8 anchors (2 undo steps)" / "nothing to create"
 };
 
 // Realize EVERY declared-but-unrealized link: create each missing connectorNpin graphic in its declared

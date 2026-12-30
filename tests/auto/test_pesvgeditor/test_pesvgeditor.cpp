@@ -228,6 +228,8 @@ private slots:
 
 	// Slice F: save -- serialise the edited DOM back to disk and re-parse (raw-source-of-truth round-trip).
 	void save_failsWithoutFilepath();
+	void save_roundTripsThroughDisk();
+	void realizeAll_reportCountsUndoStepsPerAffectedView();
 
 	// R3: drag-in alignment guides / snapping wired into the editor controller. The pure decision is
 	// golden-tested in test_pealign; these prove the editor actually consults it, draws and clears the
@@ -1162,6 +1164,123 @@ void TestPESvgEditor::save_failsWithoutFilepath()
 	QSignalSpy savedSpy(&ed, &PESvgEditor::saved);
 	QVERIFY(!ed.saveToPath());              // empty path + no currentFilepath -> false
 	QCOMPARE(savedSpy.count(), 0);          // nothing saved
+}
+
+void TestPESvgEditor::save_roundTripsThroughDisk()
+{
+	// The claim has been in AGENTS.md for releases: "Save is a LOSSLESS round-trip: geometry edits
+	// persist in full and no view colour is ever baked into the file." The golden everyone cited for
+	// it -- save_roundTripsThroughDisk -- DID NOT EXIST on any branch. docs/internal/check-doc-goldens.py
+	// found the phantom while answering the external review (response doc §5 item 9); this is the test
+	// that claim always needed. Three separable things are asserted, because the claim is three things:
+	//   1. an edit made through the editor's own write path reaches the BYTES on disk;
+	//   2. the PCB layer recolour (#fdde68 / #f9a435) is a paint transform only and must NOT leak into
+	//      the file -- that non-leak is the entire reason the raw svg stays the source of truth;
+	//   3. reload + save again reproduces the file byte for byte. A cycle that drifts by one byte per
+	//      save is a part that silently rewrites itself every time somebody opens it.
+	QTemporaryDir dir;
+	QVERIFY2(dir.isValid(), "temp dir for the round-trip file");
+	const QString file1 = dir.filePath(QStringLiteral("view-cycle1.svg"));
+	const QString file2 = dir.filePath(QStringLiteral("view-cycle2.svg"));
+
+	const char * svg =
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<g id='copper1'>"
+		"<rect id='pad' x='10' y='10' width='20' height='10' fill='#123456' stroke='#654321' stroke-width='2'/>"
+		"</g>"
+		"<g id='silkscreen'>"
+		// Authored in the CSS style attribute, the way 325+ shipped svgs do it: the second half of the
+		// lossless claim is that a style=-declared colour survives a save as a style= declaration.
+		"<text id='label' x='40' y='40' font-size='6' style='fill:#abcdef'>R1</text>"
+		"</g></svg>";
+	QDomDocument d;
+	QVERIFY(d.setContent(QString::fromUtf8(svg)));
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("copper1") << QStringLiteral("silkscreen"));
+	ed.setDocument(d, QStringLiteral("pcbView"));       // THE pcb label, exactly as the app names it: a label the
+	// editor does not recognise silently disables the recolour, and then every "no view colour was baked"
+	// assert below would pass on a fixture that never recoloured anything (found by mutation, not by eye).
+	QVERIFY2(!ed.isDirty(), "a freshly loaded document must start clean");
+
+	// -- edit through the production write path: select by pressing the pad, then type a new position
+	ed.handlePress(QPointF(20, 15));
+	QVERIFY2(ed.selected() != nullptr, "pressing the pad must select it before this test can mean anything");
+	QVERIFY2(ed.setSelectedBox(QRectF(30, 12, 20, 10), /*resize=*/false),
+	         "the numeric-position write path refused a legal move");
+	QVERIFY2(ed.isDirty(),
+	         "a numeric-position edit left the document looking SAVED: isDirty() is the only thing that "
+	         "gates the Save/Discard prompt, so closing the tab now loses the move with no warning");
+
+		// A SECOND, different kind of unsaved change. A typed edit raises the model/undo flag; an out-of-band
+		// raw-DOM write -- exactly what the Links dashboard does -- raises the editor's own flag instead
+		// (QDomDocument copies share one node tree, so writing through this handle edits the editor's
+		// document). Save has to clear BOTH: clear only one and reloadFromDocument's
+		// `markDirty || m_dirty || m_model.dirty()` re-raises a part that is already on disk.
+	QDomDocument outOfBand = ed.document();
+	QDomElement label = byId(outOfBand, QStringLiteral("label"));   // NOT const: setAttribute is non-const (AGENTS: QDomElement const-ness is a value-type convenience, not a promise)
+	QVERIFY2(!label.isNull(), "fixture lost its label");
+	label.setAttribute(QStringLiteral("font-weight"), QStringLiteral("bold"));
+	ed.reloadFromDocument();
+	QVERIFY2(ed.isDirty(), "an out-of-band raw write must mark the document dirty or that art is lost on close");
+
+	// -- 2 (before saving): the recolour is a paint transform, so the DOM is already clean of it
+	const QString domInMemory = ed.document().toString(0);
+	QVERIFY2(!domInMemory.contains(QStringLiteral("fdde68"), Qt::CaseInsensitive)
+	         && !domInMemory.contains(QStringLiteral("f9a435"), Qt::CaseInsensitive),
+	         "the PCB display colour leaked into the DOM -- the raw file would stop being the source of truth");
+
+	QSignalSpy savedSpy(&ed, &PESvgEditor::saved);
+	QVERIFY2(ed.saveToPath(file1), "save to an explicit path failed");
+	QCOMPARE(savedSpy.count(), 1);
+	QCOMPARE(ed.currentFilepath(), file1);
+	QVERIFY2(!ed.isDirty(), "a successful save must clear dirty or the close prompt lies");
+	// Both kinds of unsaved change are on disk now. Clearing only the editor's flag would re-dirty the
+	// part on the next refresh, because reloadFromDocument recomputes dirty from the model too -- so
+	// "saved" has to survive a refresh, not merely report clean once. No test-only accessor needed for
+	// the model's flag: the symptom IS the assertion.
+	ed.reloadFromDocument(/*markDirty=*/false);
+	QVERIFY2(!ed.isDirty(), "save left the model dirty: refreshing a part that is on disk made it unsaved again");
+
+	QFile f(file1);
+	QVERIFY2(f.open(QIODevice::ReadOnly), "the saved file is not on disk");
+	const QByteArray saved = f.readAll();
+	f.close();
+
+	// -- 2b: and it stayed out of the BYTES, not just out of the in-memory copy
+	QVERIFY2(!saved.contains("fdde68") && !saved.contains("f9a435"),
+	         "a view display colour was written to the file");
+	QVERIFY2(saved.contains("#123456"), "the authored pad fill did not survive the save");
+	QVERIFY2(saved.contains("#abcdef"), "the style=-authored text fill did not survive the save");
+	QVERIFY2(saved.contains("font-weight=\"bold\""), "the out-of-band raw write did not reach the file either");
+
+	// -- 1: the EDIT is in the file. Compared as numbers, not as text: moveBy advances an attribute by
+	// `desired - current`, which is a double within a hair of the target but not always bit-exact, and a
+	// literal x="30" match would be a golden that hides the arithmetic (AGENTS §5).
+	QDomDocument reread;
+	QVERIFY2(reread.setContent(QString::fromUtf8(saved)), "the saved bytes are not valid svg");
+	const QDomElement pad = byId(reread, QStringLiteral("pad"));
+	QVERIFY2(!pad.isNull(), "the pad vanished from the saved file");
+	QVERIFY2(qAbs(pad.attribute("x").toDouble() - 30.0) < 1e-6
+	         && qAbs(pad.attribute("y").toDouble() - 12.0) < 1e-6,
+	         qPrintable(QStringLiteral("the move did not reach disk: x=%1 y=%2")
+                            .arg(pad.attribute("x")).arg(pad.attribute("y"))));
+	QVERIFY2(qAbs(pad.attribute("width").toDouble() - 20.0) < 1e-9,
+	         "a move-only edit changed the width");
+
+	// -- 3: reload what was written into a second editor, exactly as a tab load does, and re-save.
+	PESvgEditor ed2;
+	ed2.setDefaultVisibleLayers(QStringList() << QStringLiteral("copper1") << QStringLiteral("silkscreen"));
+	ed2.setDocument(reread, QStringLiteral("pcbView"));
+	QVERIFY2(!ed2.isDirty(), "reloading a file from disk must not look like an unsaved edit");
+	QCOMPARE(boxOf(ed2, QStringLiteral("pad")), QRectF(30, 12, 20, 10));   // the engine reads the saved geometry
+	QVERIFY2(ed2.saveToPath(file2), "re-save failed");
+
+	QFile g(file2);
+	QVERIFY(g.open(QIODevice::ReadOnly));
+	const QByteArray again = g.readAll();
+	g.close();
+	QCOMPARE(again, saved);   // byte-identical second cycle: opening and saving a part changes nothing
 }
 
 // ---- R2: units wired into the editor ---------------------------------------------
@@ -3834,6 +3953,82 @@ void TestPESvgEditor::realizeAll_recordsLandOnlyInTheViewTheyDescribe()
 // the OBSERVABLE contract: after undo/redo the shell is told, exactly once-ish, and the flags it reads
 // back are the new ones. Drop syncSelection() from undo() (or its emit) and "Undo" stays lit over an
 // empty history while "Redo" stays greyed after a step was taken back.
+void TestPESvgEditor::realizeAll_reportCountsUndoStepsPerAffectedView()
+{
+	// "Per-view undo is fine PROVIDED the status bar tells the user how many steps the batch took -- if it
+	// silently consumed N undo steps that would be a bug." (round two, ask 5(i); our own response agreed and
+	// filed it as a defect, §5 item 12.) A whole-part "create every missing graphic" runs ONE batch across
+	// every linkable view and hands each view's change records to THAT view's editor, so the honest cost is
+	// one Ctrl+Z per affected view. RealizeReport::undoSteps() is the number; summary() is the sentence that
+	// has to carry it -- a count nobody can read is a count that did not happen.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QDomDocument fzp = parseFileToDom(fzpPath);       // non-const: realizeAll stamps terminalId onto the <p>
+	QVERIFY(!fzp.isNull());
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QVERIFY2(docs.size() >= 2, "this probe needs a part with declared links in more than one view");
+
+	// Give every view real work to do. BOTH shipped graphic-naming families are stripped ("...pin" and
+	// "...pad"): deleting an element that is not there is a no-op, and whichever name the fzp declares for
+	// that view, removing it is what forces realizeAll to write there (S10c: the name is not a convention).
+	const QStringList allViews = docs.keys();
+	for (const QString & v : allViews) {
+		QDomDocument d = docs.value(v);
+		for (int n = 0; n < 2; ++n) {
+			const QStringList suffixes = QStringList()
+				<< QStringLiteral("pin") << QStringLiteral("pad");
+			for (const QString & suffix : suffixes) {
+				QDomElement g;
+				const QString gid = QStringLiteral("connector%1%2").arg(n).arg(suffix);
+				if (PELink::findGraphic(d, gid, &g)) g.parentNode().removeChild(g);
+			}
+			PELink::clearTerminal(d, QStringLiteral("connector%1terminal").arg(n));
+		}
+	}
+
+	QMap<QString, QString> before;
+	for (const QString & v : allViews) before.insert(v, docs.value(v).toString());
+
+	// -- one view only, and the cost must be exactly one step whatever the whole-part batch would cost.
+	// QDomDocument copies are HANDLES on one node tree, so a detached byte round-trip is what makes this
+	// run independent of the map the whole-part run below still has to use.
+	{
+		const QString view = QStringLiteral("schematicView");
+		QVERIFY2(before.contains(view), "the shipped resistor must have a schematic view");
+		QDomDocument detached;
+		QVERIFY(detached.setContent(before.value(view)));
+		QMap<QString, QDomDocument> one;
+		one.insert(view, detached);
+		const PELink::RealizeReport once = PELink::realizeAll(fzp.documentElement(), one, fzp, view);
+		QVERIFY2(once.changed(), qPrintable(QStringLiteral("single-view batch created nothing: %1").arg(once.summary())));
+		QCOMPARE(once.undoSteps(), 1);
+		QVERIFY2(once.summary().contains(QStringLiteral("1 undo step")),
+		         qPrintable(QStringLiteral("single-view summary must state the cost, got \"%1\"").arg(once.summary())));
+		QVERIFY2(!once.summary().contains(QStringLiteral("2 undo steps")), "a one-view batch must not claim two steps");
+	}
+
+	// -- the whole-part batch: count the documents that ACTUALLY CHANGED as an independent observable, then
+	// require the reported undo cost to equal it. Comparing undoSteps() to changesByView.size() would only
+	// restate the implementation, which is the kind of test that cannot fail.
+	const PELink::RealizeReport rep = PELink::realizeAll(fzp.documentElement(), docs, fzp);
+	int written = 0;
+	for (const QString & v : docs.keys()) {
+		if (docs.value(v).toString() != before.value(v)) ++written;
+	}
+	QVERIFY2(written >= 2,
+	         qPrintable(QStringLiteral("green-by-absence guard: the batch wrote into %1 view(s); the "
+	                                   "multi-view claim needs >=2").arg(written)));
+	QCOMPARE(rep.undoSteps(), written);
+	QVERIFY2(rep.summary().contains(QStringLiteral("%1 undo step").arg(rep.undoSteps())),
+	         qPrintable(QStringLiteral("summary() does not state the undo cost: \"%1\"").arg(rep.summary())));
+
+	// -- a batch with nothing left to author costs NO undo steps: a report that claims history it did not
+	// write is the same lie wearing the other sign.
+	const PELink::RealizeReport again = PELink::realizeAll(fzp.documentElement(), docs, fzp);
+	QVERIFY2(!again.changed(), qPrintable(again.summary()));
+	QCOMPARE(again.undoSteps(), 0);
+	QCOMPARE(again.summary(), QStringLiteral("nothing to create"));
+}
+
 void TestPESvgEditor::undoRedo_announcesHistoryEnablement()
 {
 	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");

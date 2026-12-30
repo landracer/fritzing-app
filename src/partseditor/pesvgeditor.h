@@ -419,9 +419,18 @@ public:
 	bool setTextColor(const QString & color);   // any svg colour string ("#rrggbb" / name); false with no selection
 
 	// ---- dirty / close ----------------------------------------------------------
-	// True when there are unsaved edits (every mutation sets it; saveToPath clears it). Public so a shell
-	// can gate a close.
-	bool isDirty() const { return m_dirty; }
+	// True when there are unsaved edits. Public so a shell can gate a close.
+	//
+	// Two flags exist because there are two write paths, and BOTH have to count:
+	//   * a typed edit (move / resize / node / stroke / text / property / create / delete) goes through
+	//     PEModel, which pushes an undo entry -- PEUndo::push is what raises the model's dirty flag;
+	//   * a raw-DOM write from outside the model (link authoring) never touches the undo stack at all,
+	//     so reloadFromDocument / recordLinkAuthoring raise m_dirty by hand.
+	// Reading only m_dirty was a silent data-loss bug: a numeric X/Y edit (or a drag, a thickness change,
+	// a text edit) pushed history and rewrote the DOM while isDirty() kept reporting clean, so
+	// confirmClose() closed the tab with no prompt and the edit was gone. The golden that now pins this is
+	// save_roundTripsThroughDisk; before it, nothing in the suite asserted that a typed edit dirties.
+	bool isDirty() const { return m_dirty || m_model.dirty(); }
 	// If the document is clean, returns true (safe to close). If dirty, pops Save / Discard / Cancel on
 	// `parent` (the window owning this editor -- the PE must not reach into the shell's own save logic)
 	// and returns true only when the user chose to close: Discard, or a Save that actually wrote (falling

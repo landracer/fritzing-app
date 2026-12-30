@@ -427,6 +427,17 @@ static bool graphicCenter(const QDomDocument & svgDoc, const QString & id, QPoin
     return true;
 }
 
+int RealizeReport::undoSteps() const {
+    // One Ctrl+Z per view that was actually written: each view is a different editor with a different
+    // undo stack, and a view that recorded nothing cannot be undone. Counted from the change RECORDS
+    // rather than from pinsCreated so the number describes history, not art.
+    int n = 0;
+    for (auto it = changesByView.constBegin(); it != changesByView.constEnd(); ++it) {
+        if (!it.value().isEmpty()) ++n;
+    }
+    return n;
+}
+
 QString RealizeReport::summary() const {
     QStringList bits;
     if (pinsCreated > 0)
@@ -439,7 +450,16 @@ QString RealizeReport::summary() const {
         if (failures.isEmpty()) return QStringLiteral("nothing to create");
         return QStringLiteral("nothing created (%1 failed)").arg(failures.size());
     }
-    return QStringLiteral("created ") + bits.join(QStringLiteral(", "));
+    // Say what the batch cost to take back. A whole-part batch spans views, and each view consumes its
+    // own editor's undo step -- a report that brags about 8 created pins while the user is silently N
+    // steps deeper is the defect this clause closes (review §5 item 12).
+    QString out = QStringLiteral("created ") + bits.join(QStringLiteral(", "));
+    const int steps = undoSteps();
+    if (steps > 0) {
+        out += QStringLiteral(" (%1 undo step%2)")
+                   .arg(steps).arg(steps == 1 ? QString() : QStringLiteral("s"));
+    }
+    return out;
 }
 
 RealizeReport realizeAll(const QDomElement & fzpRoot,

@@ -1310,6 +1310,11 @@ void PEMainWindow::realizeMissingLinks()
 		}
 	}
 	refreshLinkDashboard();
+	// The whole-part batch is the one that can cost more than one Ctrl+Z, so this is the surface that owes
+	// the user the count (review §5 item 12). RealizeReport::summary() carries it; printing only "created
+	// 8 pins" here would leave a person three undo steps deep with no clue why the first Ctrl+Z moved one
+	// tab and not the other two.
+	if (statusBar()) statusBar()->showMessage(report.summary());
 	DebugDialog::debug(QString("PE realizeMissingLinks: %1").arg(report.summary()));
 }
 
