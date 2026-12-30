@@ -384,6 +384,49 @@
 
 
 
+> **Round-three meta-lessons (the review asked for four goldens; they found two shipped bugs):** its §5 items
+> 13/14/15 named four missing proofs — heterogeneous-footprint blend-mode packing, polygon closure, `S`/`T`
+> smooth-curve reflection, and the phantom `save_roundTripsThroughDisk`. All four are now written and
+> mutation-tested in the tree, plus a fifth (`realizeAll_reportCountsUndoStepsPerAffectedView`) that closes
+> item 12 (a whole-part batch now says "created 8 pins, 8 anchors (2 undo steps)" instead of eating N undo
+> steps silently). Writing them found two REAL defects, both fixed:
+> **(1) `foldCommand`'s `case 'S'` had its two argument pairs swapped** — it read SVG's `S x2,y2 x,y` as
+> (endpoint, control) instead of (control, endpoint), so every smooth cubic drew its control point where its
+> endpoint belonged. `path_smoothCubicReflectsPriorControl` failed on its first run; `case 'T'` was already
+> correct, which is exactly why the swap survived review — a reader pattern-matches S against Q's
+> `Q cx,cy x,y` shape and sees the wrong thing. Blast radius measured, not guessed: **1,909 shipped svgs
+> contain 70,356 `S`/`s` commands**. Verified against the real engine rather than my spec reading — a scratch
+> `QSvgRenderer` probe rendered `S 20,-10 20,0` next to both candidate `C` expansions and found the fixed
+> decode **0 px different from Qt** while the shipped one was 20,218 px off. The arc lesson, restated: a
+> spec-faithful re-implementation must be diffed against Qt's output, never against the spec paragraph.
+> **(2) `PESvgEditor::isDirty()` read only `m_dirty`, and no typed edit ever set `m_dirty`** — a numeric X/Y
+> edit, a drag, a thickness or text change pushed undo and rewrote the DOM while the editor still reported
+> CLEAN, so `confirmClose()`'s `if (!m_dirty) return true;` closed the tab and lost the edit with no prompt.
+> The header comment claimed "every mutation sets it" — a capability claim in prose with nothing behind it,
+> the same shape as the phantom golden. Fixed at the one point of truth: `isDirty() { return m_dirty ||
+> m_model.dirty(); }` — typed edits raise the undo stack's flag, raw-DOM authoring raises `m_dirty`, save
+> clears both, and both clears are now load-bearing (deleting either one fails `save_roundTripsThroughDisk`).
+> **The harness is where this class of error lives, so here is what it got wrong:** (1) **a mutation anchor
+> that is not unique mutates the wrong site** — `m_dirty = false;` followed by `emit dirtyChanged(false);`
+> appears in BOTH the load path and `saveToPath`, so `replace(a, b, 1)` "mutated" the load path twice and I
+> nearly wrote up the save-path guard as dead code; assert `count(old) == 1` before replacing, always. (2) **A
+> fixture that never enters the code path makes the assert vacuous** — my first save golden used the view
+> label `"pcbView.svg"`, but the editor recognises the bare `"pcbView"`, so the PCB recolour never ran and
+> every "no view colour was baked into the file" assert passed on a document with nothing to bake; mutation
+> exposed it because the mutant was killed by a DIFFERENT test, which is the tell that your own assert is not
+> the guard you believe. (3) **Put BOTH kinds of unsaved change in the fixture** — a typed edit alone never
+> sets `m_dirty`, so the code that clears it was unobservable until the test also made an out-of-band raw-DOM
+> write. (4) **Restore before rebuild, then re-check the binary** — after a restore I read a mutant's failure
+> as a regression; the binary was still the mutant build. (5) In `test_pesvgeditor.cpp` the **file-static
+> helpers are interleaved with the test bodies** (`parseFileToDom`/`loadViewDocs` sit ~500 lines below
+> `QTEST_MAIN`), so a new test using them must be placed after them; my two blind re-slices damaged the file's
+> tail, and the honest repair was `git checkout HEAD -- <test file>` plus re-inserting the two blocks I had
+> snapshotted first — snapshot before any checkout, even of a test file, and prove the diff is additions-only
+> afterwards (195 insertions, 0 deletions). (6) **Recompute aggregates from per-suite numbers**: the
+> reconciled totals are **253 test functions / 271 runner passes** (was 247/265, +6 new goldens), and my first
+> script's 246 was simply `test_peviewwriter` falling into the bare-Boost loop and out of the sum.
+>
+>
 > The self-paint / sole-renderer / integration-plan docs below are **historical** — they describe the
 > architecture being replaced. Everything in §1b below is **frozen legacy context** (it documents the
 > old stack's traps; it is still the most current record of *why* the old stack is broken, which is
@@ -520,7 +563,9 @@ State-of-record at the time of writing:
   golden-tested in `test_pesvgeditor` (`save_failsWithoutFilepath`). **The round-trip golden this paragraph used to
   cite, `save_roundTripsThroughDisk`, does not exist on any branch** — a false capability claim found on 2026-12-18
   by `python3 docs/internal/check-doc-goldens.py` while answering an external review, and cited in two docs at once.
-  Do not restore the sentence; write the test (open gap: external-review response §5 item 9).
+  **CLOSED 2026-12-29:** the sentence is now true -- `save_roundTripsThroughDisk` exists in `test_pesvgeditor` and
+  asserts the whole claim (a typed edit reaches the bytes; the PCB display colour stays out of both DOM and file; an
+  out-of-band raw write survives; reload+re-save is byte-identical). It also found the `isDirty()` data-loss bug.
 - **Parts Editor TOOLING roadmap (newest, the active front — read this to continue):** the sole-renderer spine
   (render/select/move/undo/save) is DONE and **committed + pushed** to `feature/vector-editor`; **R1**
   resize-that-actually-resizes is DONE: generic `resizeTo` live-writes the selected box from the grabbed edge, and
@@ -741,10 +786,14 @@ State-of-record at the time of writing:
   stays open by definition. Golden `geom_polygonShapeIsClosed` proves it with a pixel A/B (closed polygon
   inks strictly more than the identical open polyline) -- a `QPainterPath::Element`-type probe does NOT work
   (Qt6 `closeSubpath()` is not reliably observable that way, so an element-type golden passes on broken code).
-  **CORRECTION (2026-12-18): that golden was deleted with the self-paint stack and closure was never re-pinned on the
-  typed-tree engine.** `peengine/pegeom.cpp:357` still calls `out.closeSubpath()` with a comment naming this exact
-  bug, but the only `<polygon>` tests (`test_peengine.cpp:882`, `:939`) exercise move/resize, never the closing
-  segment. Behaviour believed, not proven — recorded as a gap, not as coverage.
+  **CORRECTION (2026-12-18), CLOSED (2026-12-29):** that golden was deleted with the self-paint stack and closure
+  went unproven on the typed-tree engine until `test_peengine`'s `geom_polygonClosesAndPolylineStaysOpen` re-pinned
+  it: polygon and polyline are decoded from the SAME three points, so the closing side is the diagonal, and a
+  `QPainterPathStroker` (closure is a stroke fact -- an open subpath is implicitly closed for FILLING) must contain
+  the diagonal's midpoint for the polygon and must NOT for the polyline. Mutation-tested: deleting the
+  `lineTo(firstX,firstY)`/`closeSubpath()` pair in `decodePoly` fails it. Honest limit: what `closeSubpath()` adds
+  on top of the closing line (the join at the shared vertex) is still not observable with a containment probe, so
+  the golden pins the missing SIDE, which is the bug that was reported.
   (c) **`PESelfPaintItem::boundingRect` now reads stroke-width through `styleOf` (attribute OR CSS `style=`)**,
   matching `paintOne`. boundingRect previously read only the `stroke-width` ATTRIBUTE; for style=-authored art
   the dirty-rect was smaller than the painted pixels, so a changed thickness left stale paint / bled into a
@@ -1002,8 +1051,11 @@ State-of-record at the time of writing:
   single value on the held axis); set `m_lastCurve='L'` after an M/L/H/V run so a stray `S`/`T` reflects a line.
   Goldens `geom_pathHVRunDecodesFully`/`geom_pathAnchorsHVRun`/`geom_pathSmoothCurveReflects`/`geom_pathArcRunDecodes`,
   all mutation-tested. **Rename map + gap (2026-12-18):** the H/V-run decode survives as `path_implicitRepeatChainDecodes`,
-  but **no current test feeds an `S` or `T` command at all**, so the smooth-control reflection pinned here is unpinned on
-  the new engine (`peengine/pegeom.cpp:160`, `:184`). Names in this paragraph are historical; grep for the behaviour. **Meta (the real lesson the user kept driving at): every tab hit "the same class" because the
+  but as of 2026-12-29 it IS pinned again -- `test_peengine`'s `path_smoothCubicReflectsPriorControl` +
+  `path_smoothQuadReflectsPriorControl` feed `S`, chained `S`, an implicit-repeat `S` run, `S`-after-`L` (must NOT
+  reflect), relative `s`, `T`, `T`-after-`L` and relative `t`, comparing element-by-element against a hand-built
+  `QPainterPath`. **Feeding an `S` at all is what found the swapped-pair decode bug** (see the round-three block at
+  the top). Names in this paragraph are historical; grep for the behaviour. **Meta (the real lesson the user kept driving at): every tab hit "the same class" because the
   SHARED decoder skipped a command's continuation; per-tab symptoms are one bug. Make the shared `onCommand`/`anchor`
   honour EVERY command's implicit-repeat run and the whole class goes away — don't chase per-tab symptoms.**
 
@@ -1172,7 +1224,10 @@ a whole session because of it. On `fix/panelizer-truth` (pre-merge) `auto.pro` l
   deleted self-paint stack (the rename map lives in `docs/design/pe-engine-rewrite.md`, "Golden names drift"), so a
   hit there is a naming problem; a **present-tense** claim naming a missing test is a real defect. The first run found
   three: `save_roundTripsThroughDisk` (cited twice, defined nowhere), polygon closure and `S`/`T` smooth-curve
-  reflection (both implemented in `pegeom.cpp`, both silently unpinned by the rewrite).
+  reflection (both implemented in `pegeom.cpp`, both silently unpinned by the rewrite). **All three are closed as of
+  2026-12-29** -- the probe's first three findings are now real goldens, and two of them (`save_roundTripsThroughDisk`,
+  `path_smoothCubicReflectsPriorControl`) turned out to be guarding shipped bugs, not just prose. A drift probe that
+  finds only naming problems is working; one that finds none while two bugs ship is not, so keep running it.
 - **Grep for a constant in BOTH cases before claiming a behaviour is untested.** `grep 'fdde68' tests/` finds nothing
   and the nested-copper recolour looks unpinned; the tests spell it `#FDDE68`. Case-sensitive greps produce false
   gaps, which are worse than no gaps because they read like findings. Break the line you fixed, rebuild, and

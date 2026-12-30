@@ -149,6 +149,12 @@ verified with a real `Xvfb :99` xcb capture (offscreen is flaky for raster here)
 > was lost with the self-paint stack and never rewritten, while the claim survived in two documents. Kept verbatim as
 > the log records it; the round-trip test itself is an open gap. Found by
 > `python3 docs/internal/check-doc-goldens.py`; see `external-review-2026-12-18-response.md` §7.4.
+>
+> **Closed 2026-12-29.** `save_roundTripsThroughDisk` now exists in `test_pesvgeditor`: an edit made through the
+> production write path must reach the bytes, the PCB display colour must stay out of both the DOM and the file, an
+> out-of-band raw-DOM write must survive, and reload + re-save must be **byte-identical**. Writing it found a real
+> bug — `isDirty()` ignored the undo stack's flag, so a typed edit left the part looking saved and closing the tab
+> lost it. See `external-review-2026-12-18-response.md` §9.1 and §9.3.
 
 **Golden tests (`test_pesvgeditor`).** `save_roundTripsThroughDisk` — load a circle pad at (10,10), move it to
 (30,10) via a real DOM edit, `saveToPath` to a `QTemporaryDir` file, **re-parse** the file into a fresh doc and

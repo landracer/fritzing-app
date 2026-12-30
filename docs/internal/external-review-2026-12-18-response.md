@@ -53,13 +53,20 @@ functions + 2** (verified: `initTestCase` appears nowhere in `test_panelizer.cpp
 `PASS : TestPanelizer::initTestCase()`). Round two caught us quoting runner totals, so every figure below is **test
 functions**, runner total in parentheses where useful.
 
-Merged tree (both lines unified, clean build dir, Qt 6.12.0): **all 18 suites green, 247 test functions / 265
-runner-reported passes / 0 failures** — 9 Boost suites report “No errors detected”, and the 9 QtTest suites are
-`test_peengine` **84** (86), `test_pesvgeditor` **86** (88), `test_pealign` **24** (26), `test_panelizer` **14** (16),
-`test_gerberpreview` **8** (10), `test_peunits` **11** (13), `test_peviewlayermap` **9** (11), `test_peviewwriter`
-**6** (8), `test_pedfault` **5** (7). Parts-editor line alone: **225 functions / 239 runner passes**. Panelizer growth
-is **4 → 14** functions (+10) and **6 → 8** (+2) — the number that means something against “one 12-line fixture”.
-See §8 for the merge itself.
+Merged tree at the rehearsal (both lines unified, clean build dir, Qt 6.12.0): **all 18 suites green, 247 test
+functions / 265 runner-reported passes / 0 failures** — 9 Boost suites report “No errors detected”, and the 9 QtTest
+suites were `test_peengine` **84** (86), `test_pesvgeditor` **86** (88), `test_pealign` **24** (26), `test_panelizer`
+**14** (16), `test_gerberpreview` **8** (10), `test_peunits` **11** (13), `test_peviewlayermap` **9** (11),
+`test_peviewwriter` **6** (8), `test_pedfault` **5** (7). Parts-editor line alone: **225 functions / 239 runner
+passes**. Panelizer growth is **4 → 14** functions (+10) and **6 → 8** (+2) — the number that means something against
+“one 12-line fixture”. See §8 for the merge itself.
+
+**Current tree, after §9 (same two lines, plus the six goldens your review asked for): 253 test functions / 271
+runner-reported passes / 0 failures, all 18 suites green.** Per suite: `test_pesvgeditor` **88** (90), `test_peengine`
+**87** (89), `test_pealign` **24** (26), `test_panelizer` **15** (17), `test_peunits` **11** (13),
+`test_peviewlayermap` **9** (11), `test_gerberpreview` **8** (10), `test_peviewwriter` **6** (8), `test_pedfault`
+**5** (7). The delta is exactly +6 functions — the six goldens, nothing else added and nothing removed. Every one of
+them was mutation-tested; two of them found shipped bugs (§9.2, §9.3).
 
 - **This file is itself the pattern you flagged — and it has now been promoted.** It was written untracked at the
   repo root, which is the sin; it now lives at `docs/internal/external-review-2026-12-18-response.md`, committed, for
@@ -296,25 +303,27 @@ instead of patching one shape in it. Default `true` keeps the unrelated pack-cop
     at high zoom art covering the viewport edge hides the ruler there (the fix is the device-pinned band widgets,
     **not** `drawForeground` — `render()`/`grab()` do not capture `drawForeground`, so the obvious fix repairs the bug
     and blinds the golden); and the dock→canvas gesture is golden-verified through `handlePress`, not a real mouse.
-12. **A cross-view batch must report how many undo steps it took.** Your round-two answer to ask 5(i) accepts per-view
-    undo *"provided the status bar tells the user how many steps the batch took — if it silently consumed N undo steps,
-    that would be a bug."* Agreed, and by that condition **we have a defect, not a nice-to-have**: "realize all" consumes
-    one step per affected view and says nothing about it. Filed here as a defect to close, separate from the cross-view
-    atomic batch, which stays a nice-to-have.
-13. **Heterogeneous-footprint golden** — the artifact gating the blend-mode downgrade (§4a, §8.3): a pure-function
-    `layout()` test packing two sources of **different** sizes with rotation forced, asserting that each placement carries
-    its own source's footprint — and, at the emit boundary, its own source's art. No widgets needed. Until it exists,
-    blend-mode correctness is *believed*, not *proven*, and we say so in the same breath as the claim.
-14. **Polygon closure is implemented and untested.** The engine calls `closeSubpath()` for a `<polygon>` at
-    `src/partseditor/peengine/pegeom.cpp:357`, with a comment naming the original bug ("a created polygon was missing
-    one side when open"). The golden that used to prove it (`geom_polygonShapeIsClosed`, a closed-vs-open pixel A/B) was
-    deleted with the self-paint stack and **was never rewritten**: the only `<polygon>` tests (`test_peengine.cpp:882`,
-    `:939`) exercise move and resize, never the closing segment. Found by `docs/internal/check-doc-goldens.py`.
-15. **`S`/`T` smooth-curve control reflection is implemented and untested.** `pegeom.cpp:160` and `:184` implement the
-    reflected-control-point rules for `S` and `T`, and **no test in either suite feeds an `S` or `T` command into a path
-    at all** (grep the `d=` strings: no matches). The old stack pinned this (`geom_pathSmoothCurveReflects`) after a
-    real bug where a stray `S`/`T` reflected off the wrong previous control point. Same class as item 14: the rewrite
-    carried the code and the comment across, and left the golden behind.
+12. **A cross-view batch must report how many undo steps it took.** ✅ **CLOSED (§9).**
+    `RealizeReport::undoSteps()` counts one step per view that was actually written (each view is a separate editor
+    with its own stack), and `summary()` now carries it — “created 8 pins, 8 anchors (2 undo steps)” — which
+    `PEMainWindow::realizeMissingLinks()` puts in the status bar. Your condition is now testable and tested:
+    `realizeAll_reportCountsUndoStepsPerAffectedView` asserts the count equals the number of documents the batch
+    **actually modified** (an independent observable, not the implementation's own loop), that a one-view batch says
+    “1 undo step”, and that a no-op batch claims none. The cross-view *atomic* batch stays a nice-to-have.
+13. **Heterogeneous-footprint golden** — ✅ **CLOSED (§9).** `layout_heterogeneousFootprintsStayOwnSource` packs two
+    sources of different size, rotation forced by geometry, and asserts per-instance source identity, per-instance
+    footprint, that the forced rotation lands on exactly the board that needs it, and that GUTTERED boxes stay
+    disjoint. Mutation-tested both ways: handing every placement `remainingSources.first()` fails the identity
+    compare; sizing every candidate off the first source's footprint fails the rotation assert.
+14. **Polygon closure** — ✅ **CLOSED (§9).** `geom_polygonClosesAndPolylineStaysOpen` decodes polygon and polyline
+    from the same three points (so the closing side is the diagonal) and probes with `QPainterPathStroker`, because
+    closure is a *stroke* fact — an open subpath is already implicitly closed for filling. Deleting the
+    `lineTo(first)/closeSubpath()` pair in `decodePoly` fails it.
+15. **`S`/`T` smooth-curve control reflection** — ✅ **CLOSED (§9), and it was not merely a missing test.**
+    `path_smoothCubicReflectsPriorControl` + `path_smoothQuadReflectsPriorControl` now feed `S`, a chained `S`, an
+    implicit-repeat `S` run, `S`-after-`L` (which must **not** reflect), relative `s`, `T`, `T`-after-`L` and `t`,
+    comparing element-by-element against a hand-built `QPainterPath`. On its first run `S` **failed**: the engine read
+    the two argument pairs in the wrong order — a live decode bug affecting 1,909 shipped svgs (§9.2).
 
 ---
 
@@ -366,8 +375,8 @@ Ordered by what could still embarrass us, each one cheap and falsifiable.
 4. **Answering this review turned up a new doc defect, and then a tool to keep them coming.** `AGENTS.md` claimed
    Save is golden-tested by `save_roundTripsThroughDisk`; only `save_failsWithoutFilepath` exists, under any name, on
    any branch — and the same phantom name was cited in a second file (`docs/internal/panelizer-progress.md:148`). Both
-   lines are now corrected in place with the retraction written into them, and the round-trip golden stays open as a
-   gap (§5 item 9) rather than being quietly deleted from the prose.
+   lines are now corrected in place with the retraction written into them, and **the golden has since been written**
+   (§9.1) — so the sentence is true again, this time because a test makes it true rather than because nobody looked.
 
    Because the class of defect, not the instance, is the problem, `AGENTS.md` now ships a probe:
    **`python3 docs/internal/check-doc-goldens.py`** extracts every backticked `verb_camelCase` token from the live docs
@@ -427,7 +436,8 @@ is what other people clone.
   commit** per your instruction: it keeps the panelizer branch’s in-source-artifact and mutation-test rules and the parts
   branch’s suite inventory, and adds the QtTest boilerplate rule this round produced.
 - **The merged tree runs all 18 suites green**: 9 Boost suites report “No errors detected”, the 9 QtTest suites total
-  **247 test functions / 265 runner-reported passes / 0 failures**. §6 ask 1’s hole is closed *as a rehearsal*.
+  **247 test functions / 265 runner-reported passes / 0 failures** (the tree has since grown to **253 / 271** with
+  §9's six goldens). §6 ask 1’s hole is closed *as a rehearsal*.
 - **Published for review:** the rehearsal branch is on the fork as **`landracer/rehearsal/merge-a-b`**
   (`git fetch landracer rehearsal/merge-a-b`) — the merge commit, this document, and your round-two review in one
   fetchable tree, so the 18-suite result below is something you can check out rather than take on trust.
@@ -461,10 +471,10 @@ Not doubted by either of us — simply not checked, so neither document should r
 | Excellon `G91`-was-unimplemented severity | You read the new test names, not the parser diff; the goldens exist and were mutation-tested on our side. |
 | Wizard warning surface (`m_lastWarnings`, amber dialog) and the `isComplete()` empty-arrangement gate | Not read by you. |
 | `panelpreviewpage.h` comment rewrite | Not read by you. |
-| **Blend mode end to end** — each placed board emitting its *own* art | Neither of us has run it. Code-reading agrees; §5 item 13 is the gate. |
+| **Blend mode end to end** — each placed board emitting its *own* art | **Now proven one layer down** (§9.1): `layout()` gives every instance its own source and footprint, including through a forced rotation. The *emit* boundary (each instance rendering its own `.fzz`) is still code-read, not run — and the arrange-canvas preview defect of §4a is a widget defect, untouched. |
 | Square-board *user-visible* orientation | Code-level residual confirmed by you; the artwork-orientation consequence needs the manual test (ask 3). |
-| Per-suite PE counts | **Now verified** — 84 / 86 / 24 / 11 / 9 / 6 / 5 functions, re-run from the merged tree. |
-| `AGENTS.md` citing `save_roundTripsThroughDisk` | Found by us before you checked; still open, both as a doc defect and as a missing golden (§5 item 9). |
+| Per-suite PE counts | **Re-verifiable per suite, not in prose** — current: pesvgeditor 88, peengine 87, pealign 24, panelizer 15, peunits 11, peviewlayermap 9, gerberpreview 8, peviewwriter 6, pedfault 5 (§0). Note `test_peviewwriter` runs with NO `-platform` arg; a script that lumps it in with the Boost suites will quietly under-count. |
+| `AGENTS.md` citing `save_roundTripsThroughDisk` | **Closed** — the golden exists (§9.1), and writing it exposed a shipped `isDirty()` bug that lost edits on close (§9.3). |
 
 ### 8.5 What applying your own rule to our docs produced
 
@@ -472,9 +482,9 @@ Your ask 6 was "tell us about anything in our docs that contradicts the code, ev
 that mechanically rather than by eye produced three things, all now in the tree:
 
 - the phantom `save_roundTripsThroughDisk` citation, corrected in both files that carried it;
-- **two silent coverage regressions** from the engine rewrite (§5 items 14, 15): polygon closure and `S`/`T`
-  smooth-curve reflection are implemented, carry comments describing the original bugs, and have no test. The rewrite
-  moved the code and the lesson and left the golden behind;
+- **two silent coverage regressions** from the engine rewrite (§5 items 14, 15) — polygon closure and `S`/`T`
+  smooth-curve reflection, both implemented with a comment describing the original bug and no test. Both are now
+  pinned (§9.1), and the `S`/`T` one turned out to be *hiding a live decode bug* rather than merely unproven;
 - a repeatable probe, `docs/internal/check-doc-goldens.py`, so the next one is a command rather than a review cycle.
 
 One method note worth keeping: our first grep for the copper recolour constants (`grep 'fdde68' tests/`) came back
@@ -483,8 +493,113 @@ which is worse than no gap because it reads like a finding** — `colourise_reco
 confine test do pin it. We nearly shipped that.
 
 The two artifacts you set at A- were **the 18-suite run in one tree** (delivered here as a rehearsal; landing it is the
-open decision) and **the two-different-sized-boards golden** (open, §5 item 13). We would rather hand you a rehearsal
-branch and a named gap than a merged branch and a prose claim.
+open decision) and **the two-different-sized-boards golden** (delivered — §9.1, `layout_heterogeneousFootprintsStayOwnSource`).
+We would rather hand you a rehearsal branch and a named gap than a merged branch and a prose claim; the gap is now a
+test file instead.
+
+---
+
+## 9. Round three: the four goldens you named, and the two shipped bugs they found
+
+Items 13–15 of our own open list, plus the phantom `save_roundTripsThroughDisk`, were four promises about
+artifacts. All four are in the tree on `rehearsal/merge-a-b`, mutation-tested, and a fifth closes item 12 while we
+were in there. This was not paperwork: **writing the tests found two defects that ship today**, both fixed in the
+same series. That is the strongest argument we have seen for your rule that a claim without a golden is a liability.
+
+### 9.1 The six goldens, and what each one refuses to let happen
+
+| Golden | Suite | The failure it makes loud |
+|---|---|---|
+| `layout_heterogeneousFootprintsStayOwnSource` | `test_panelizer` | A blend-mode panel where every instance silently carries the **first** source's footprint and `.fzz`. The panel still packs and every dimension still measures right, which is why nothing else could notice. |
+| `geom_polygonClosesAndPolylineStaysOpen` | `test_peengine` | A `<polygon>` rendered as an open polyline — the missing closing side that the old stack had a golden for. |
+| `path_smoothCubicReflectsPriorControl` | `test_peengine` | `S`'s argument pairs read in the wrong order; reflection off the wrong previous control point; reflection when there is no previous curve to reflect. |
+| `path_smoothQuadReflectsPriorControl` | `test_peengine` | The same three ways for `T` and relative `t`. |
+| `save_roundTripsThroughDisk` | `test_pesvgeditor` | The AGENTS.md sentence “Save is a LOSSLESS round-trip” with nothing behind it — and, found while writing it, an edit that closes silently (§9.3). |
+| `realizeAll_reportCountsUndoStepsPerAffectedView` | `test_pesvgeditor` | A whole-part batch consuming one undo step per view and reporting only “created 8 pins”. |
+
+Method notes, since you will want to re-check them rather than trust them: the path goldens compare a decoded
+`QPainterPath` **element-by-element against a hand-built expectation constructed with the same Qt calls** — that
+pins which control points the decoder handed Qt without asserting anything about Qt's internal element layout, which
+has already fooled us once in Qt6. The polygon golden probes through `QPainterPathStroker` because closure is a
+**stroke** fact: an open subpath is already implicitly closed for *filling*, so an interior-containment probe passes
+on code that never drew the side.
+
+### 9.2 Defect one: the smooth-cubic decode had its argument pairs swapped
+
+`PEEngine::foldCommand`'s `case 'S'` built the cubic from `args[i+2], args[i+3]` as the **second control point** and
+`args[i], args[i+1]` as the **endpoint**. SVG says `S x2,y2 x,y` — control first, endpoint second. Every smooth cubic
+in the library therefore drew its control point where its endpoint belonged (and vice versa). `case 'T'` was
+correct, which is precisely how the swap survived: `Q cx,cy x,y` has the same two-pair shape, so a reader pattern-
+matches and sees the wrong thing. `case 'S'` had no test because **nothing in either suite fed an `S` to the engine**.
+
+* Blast radius, measured over the shipped library rather than guessed: **1,909 svg files, 70,356 `S`/`s` commands**
+  (`T`/`t`: 9 files, 215 commands — which is why only smooth cubics looked wrong, and only on some parts).
+* **We did not settle this on the spec.** A scratch `QSvgRenderer` probe rendered `M 0,0 C 0,10 10,10 10,0 S 20,-10
+  20,0` next to both candidate expansions: the fixed reading is **byte-identical to Qt (0 differing pixels, identical
+  ink)**; the shipped reading differs by **20,218 pixels**. Same discipline as the arc bug, whose lesson is already in
+  `AGENTS.md`: a spec-faithful re-implementation must be diffed against Qt, not against the paragraph.
+
+### 9.3 Defect two: a typed edit did not mark the part dirty, so closing lost it
+
+`PESvgEditor::isDirty()` returned `m_dirty`, and **no typed edit ever set `m_dirty`**. A numeric X/Y edit, a drag, a
+resize, a thickness change or a text change pushes an undo entry (which raises the *model's* flag) and rewrites the
+DOM, while `isDirty()` kept reporting clean — and `confirmClose()` opens with `if (!m_dirty) return true;`. The
+observable behaviour: **move a pad, close the tab, no prompt, edit gone.** The header comment said “every mutation
+sets it”, which is the same species of claim as the phantom golden: prose asserting a capability nothing checks.
+
+Fixed at the single point of truth rather than by sprinkling assignments:
+
+```cpp
+bool isDirty() const { return m_dirty || m_model.dirty(); }
+```
+
+Typed edits raise the undo stack's flag (`PEUndo::push`); out-of-band raw-DOM writes raise `m_dirty`
+(`reloadFromDocument` / `recordLinkAuthoring`); `saveToPath` clears both. Both clears are now load-bearing —
+deleting **either** one fails `save_roundTripsThroughDisk`, which is why the golden deliberately contains one of each
+kind of unsaved change. No existing golden had to be rewritten: the no-op goldens assert clean, and a no-op pushes
+nothing, so the union stays false for them.
+
+### 9.4 Item 12, closed on your condition rather than ours
+
+You accepted per-view undo *provided* the user is told how many steps a batch consumed. `RealizeReport::undoSteps()`
+now counts views that were actually written, `summary()` renders it, and `realizeMissingLinks()` shows that sentence
+in the status bar. The test asserts the count against an **independent** observable — how many view documents' text
+genuinely changed — not against the loop that computes it, and it refuses to pass quietly if the fixture stops
+spanning views (`written >= 2` is a stated guard, so the day the part stops exercising multi-view the test fails
+instead of going vacuous).
+
+### 9.5 What our harness got wrong first, because the method is what you are reviewing
+
+1. **A mutation anchor that is not unique mutates the wrong site.** `m_dirty = false;` followed by
+   `emit dirtyChanged(false);` appears in **both** the load path and `saveToPath`, so `replace(old, new, 1)` “mutated”
+   the load path — and the mutant survived twice before we checked the anchor's count instead of the result.
+2. **A fixture that never enters the code path makes the assertion decorative.** Our first save golden used the view
+   label `"pcbView.svg"`; the editor recognises the bare `"pcbView"`, so the PCB recolour never ran and every “no view
+   colour was baked into the file” assert passed on a document that had nothing to bake. The tell was exactly what you
+   would want it to be: the mutant died to a *different* test, not to ours.
+3. **Both kinds of unsaved change have to be in the fixture**, or the flag whose clearing you are testing is never set
+   and cannot be observed.
+4. **Restore before rebuild, then distrust a stale binary.** After one restore we ran the suite and read a mutant's
+   failure as a regression; the binary on disk was still the mutant build.
+5. **`test_pesvgeditor.cpp` interleaves file-static helpers with the test bodies** (`parseFileToDom`/`loadViewDocs`
+   sit ~500 lines below `QTEST_MAIN`), so a new test that uses them must be placed after them. Two blind re-slices
+   damaged the file's tail; the honest repair was to restore that one file from `HEAD` and re-insert the two blocks we
+   had snapshotted first, then prove the diff is additions-only (195 insertions, 0 deletions).
+
+### 9.6 What this slice did **not** close, so the list stays honest
+
+* **The arrange-canvas preview defect of §4a** (blended boards drawn at the primary's outline) is a widget defect and
+  is untouched. §9.1's golden proves the *layout* layer, which narrows the blend-mode claim; it does not retire the
+  preview bug, and your P1-on-preview framing still stands for that surface.
+* **The emit boundary** — each placed instance rendering its own `.fzz` through `fabexporter` — remains code-read,
+  not run end to end.
+* `.fzpz` package round-trip (item 9), `.fzp` dirty flag (item 1), duplicate-first prompt (item 2), ruler chrome under
+  artwork (item 11), gerbv corpus (item 6), and the rest of the list are unchanged.
+* **Verification limit, stated plainly:** the changed app translation units compile (`release/pemainwindow.o` and the
+  PE/engine objects build clean), and all 18 suites pass, but the application binary was **not relinked and not
+  GUI-driven** in this slice — our app build trees were a day stale and the full relink was not finished here. So the
+  new status-bar sentence and the corrected close prompt have **not been seen on screen**; that is the next check, and
+  we are not claiming it.
 
 ---
 
@@ -522,7 +637,9 @@ git ls-remote --heads landracer 'refs/heads/*panelizer*'   # ddc4d72d -- it IS p
 
 # 3b. count test FUNCTIONS, not runner totals: runner total = functions + 2
 ./build-merged/test_peengine/test_peengine -platform offscreen 2>&1 \
-  | grep -c '^PASS   : [A-Za-z]*::[a-zA-Z_0-9]*()'          # 86 runner -> 84 functions
+  | grep -c '^PASS   : [A-Za-z]*::[a-zA-Z_0-9]*()'          # 89 runner -> 87 functions
+#     sum the 9 QtTest suites (test_peviewwriter takes NO -platform arg):
+#     88+87+24+15+11+9+8+6+5 = 253 functions / 271 runner passes -- see §0 and §9.1
 
 # 3c. doc/code drift probe: does every golden named in the docs exist?
 #     clean = exit 0; planting a fake golden name in AGENTS.md makes it name the line and exit 1
