@@ -20,16 +20,16 @@ TARGET = test_gerberpreview
 INCLUDEPATH += $$absolute_path(../../../src)
 
 HEADERS += \
-	../../../src/gerberpreview/excellonparser.h \
-	../../../src/gerberpreview/gerberaperture.h \
-	../../../src/gerberpreview/gerberdocument.h \
-	../../../src/gerberpreview/gerberparser.h \
-	../../../src/gerberpreview/gerberrenderer.h \
+	$$absolute_path(../../../src/gerberpreview/excellonparser.h) \
+	$$absolute_path(../../../src/gerberpreview/gerberaperture.h) \
+	$$absolute_path(../../../src/gerberpreview/gerberdocument.h) \
+	$$absolute_path(../../../src/gerberpreview/gerberparser.h) \
+	$$absolute_path(../../../src/gerberpreview/gerberrenderer.h) \
 
 SOURCES += \
 	test_gerberpreview.cpp \
-	../../../src/gerberpreview/excellonparser.cpp \
-	../../../src/gerberpreview/gerberaperture.cpp \
-	../../../src/gerberpreview/gerberdocument.cpp \
-	../../../src/gerberpreview/gerberparser.cpp \
-	../../../src/gerberpreview/gerberrenderer.cpp \
+	$$absolute_path(../../../src/gerberpreview/excellonparser.cpp) \
+	$$absolute_path(../../../src/gerberpreview/gerberaperture.cpp) \
+	$$absolute_path(../../../src/gerberpreview/gerberdocument.cpp) \
+	$$absolute_path(../../../src/gerberpreview/gerberparser.cpp) \
+	$$absolute_path(../../../src/gerberpreview/gerberrenderer.cpp) \

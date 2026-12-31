@@ -22,11 +22,11 @@ QT += core testlib
 INCLUDEPATH += $$absolute_path(../../../src)
 
 HEADERS += \
-	../../../src/autoroute/panelpresets.h \
-	../../../src/autoroute/panelizerengine.h \
-	../../../src/autoroute/panelizerseparators.h \
-	../../../src/autoroute/binpacking/Rect.h \
-	../../../src/autoroute/binpacking/GuillotineBinPack.h
+	$$absolute_path(../../../src/autoroute/panelpresets.h) \
+	$$absolute_path(../../../src/autoroute/panelizerengine.h) \
+	$$absolute_path(../../../src/autoroute/panelizerseparators.h) \
+	$$absolute_path(../../../src/autoroute/binpacking/Rect.h) \
+	$$absolute_path(../../../src/autoroute/binpacking/GuillotineBinPack.h)
 
 # panelizerengine.cpp is the PURE half of the engine (geometry only). The
 # emitting half, panelizerengine_emit.cpp, pulls FabExporter -> the whole app
@@ -34,8 +34,8 @@ HEADERS += \
 # layout maths golden-testable headless. Keep it that way.
 SOURCES += \
 	test_panelizer.cpp \
-	../../../src/autoroute/panelpresets.cpp \
-	../../../src/autoroute/panelizerengine.cpp \
-	../../../src/autoroute/panelizerseparators.cpp \
-	../../../src/autoroute/binpacking/Rect.cpp \
-	../../../src/autoroute/binpacking/GuillotineBinPack.cpp
+	$$absolute_path(../../../src/autoroute/panelpresets.cpp) \
+	$$absolute_path(../../../src/autoroute/panelizerengine.cpp) \
+	$$absolute_path(../../../src/autoroute/panelizerseparators.cpp) \
+	$$absolute_path(../../../src/autoroute/binpacking/Rect.cpp) \
+	$$absolute_path(../../../src/autoroute/binpacking/GuillotineBinPack.cpp)
