@@ -15,7 +15,7 @@
 | open upstream PRs | **41** | same, `is:pr+is:open` |
 | issues closed upstream since 2025-06-01 | 87 | same, `is:closed closed:>2025-06-01` |
 | upstream `develop` last commit | **2026-07-17** (`5aa56a51` "Modernize German translation") | `git merge-base`/`git log` |
-| commits our `develop` carries on top of that same base | **74** | `git rev-list --count 5aa56a51..develop` |
+| commits our `develop` carries on top of that same base | **74** | `git rev-list --count 5aa56a51..develop` — NOTE: **our** `develop`, not upstream's. They are different branches with the same name, and ours is not the newest line of our own work — see §7 |
 | open issues opened in 2026 | 18 (6 since 2026-10-01) | inventory below |
 | last full sweep before this one | 2026-10-25 (36 open PRs) | `feature-backlog.md` |
 | suites green here, by kind | **19 / 19**: 8 `-platform offscreen` QtTest suites = 249 functions (265 runner passes), 2 GUILESS QtTest suites = 20 functions (24 passes), 9 Boost suites rc=0 with no assertion failures | run from a fresh tree; `auto.pro` `SUBDIRS` re-counted |
@@ -191,3 +191,26 @@ measurement that produced it, and §0 is updated in the same commit that changes
 Cadence: re-run before any release, and after any upstream activity. If
 `git rev-list --count 5aa56a51..origin/develop` is still 0, nothing has merged and only the issue and
 PR lists need reading.
+## 7. Where this work actually lives (found while committing, not while planning)
+
+The five commits of this sweep are on **`rehearsal/merge-a-b`** (pushed to `landracer`), not on
+`develop`, because `develop` (local and `landracer`, both `28bf1848`, 2026-10-29) does **not contain the
+parts-editor engine rewrite at all** — `git ls-tree develop -- src/partseditor/peengine` is empty, and
+`pesvgeditor.cpp` / `pelinkstatus.cpp` are absent. The panelizer/gerber-preview/welcome work *is* on
+`develop`. The branch was named `rehearsal/...` because it was a rehearsal; the merge into `develop` was
+never performed, while `AGENTS.md` recorded it as done. Both the bullet and this section now say what is
+measurably true.
+
+**Consequence for the roadmap:** the fork's canonical branch does not currently carry the thing the fork
+is most known for. Promoting `rehearsal/merge-a-b` → `develop` is an owner decision (§8), and the upstream
+"become mainline" story depends on it, because a reviewer who clones `develop` today sees neither the parts
+editor nor the fab-data fixes shipped here.
+
+## 8. Owner decisions now open
+
+1. **Promote `rehearsal/merge-a-b` into `develop`?** Everything else in the roadmap is downstream of this.
+2. **S0 of the accessibility plan** — contact Ken Perry and offer the build (his fixes are now in ours; his
+   spec is the contract; our gate is what upstream cannot give him).
+3. **`boardarranger` vs the panelizer** — pick the one placement engine before landing any of #4350.
+4. **Push the four fixes back upstream** as small, tested PRs (#4351/#4353/#4355/#4344) — cheap goodwill,
+   and it is the only answer to "this cannot be reviewed" that is not a fork quarrel.

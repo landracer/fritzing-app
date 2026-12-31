@@ -550,12 +550,28 @@ State-of-record at the time of writing:
   The three bullets further down tagged "(newest ...)" that describe a "sole-renderer / self-paint" stack
   (`peselfpaintitem`/`peitemplan`/`peprimitivegeom`/`petransform`) are **HISTORICAL** — that stack is
   deleted; keep their lessons, do not treat them as the current architecture or as a TODO list.
-- **Both lines landed here together on 2026-12-18:** the panelizer truthfulness + Excellon work from
-  `fix/panelizer-truth` and the 93-commit parts-editor line from `feature/pe-engine-rewrite`. Before that
-  merge, `develop` carried neither — which is why an external reviewer correctly reported "zero changed
-  files under `src/partseditor` in the develop diff". If you are reading this on `develop`, the parts
-  editor is real here; verify with `git log --oneline -1 -- src/partseditor/pesvgeditor.cpp` rather than
-  trusting any sentence about branches, including this one.
+- **BRANCH TRUTH (re-measured 2026-12-31 — read this before choosing where to commit).** The paragraph
+  this bullet used to replace claimed "both lines landed on `develop` on 2026-12-18". **That is not true of
+  the `develop` ref as it stands** — local `develop` and `landracer/develop` both sit at `28bf1848`
+  (2026-10-29) and `git ls-tree develop -- src/partseditor/peengine` returns NOTHING. Measured per file:
+  `pesvgeditor.cpp`, `peengine/pescene.cpp`, `pelinkstatus.cpp` are all ABSENT from `develop`; the
+  panelizer / gerber-preview / welcome work IS there (`src/autoroute/panelizer.cpp` etc. — an earlier probe
+  of mine used a `src/panelizer` path that does not exist and produced a false negative, which is why every
+  number in this bullet names its command). The parts-editor engine line plus the round-three/four review
+  work live on **`rehearsal/merge-a-b`** (pushed to `landracer`), which is a descendant of `develop` and
+  111 commits ahead of it. So:
+  - **Work on the parts editor, or on anything touching it, on `rehearsal/merge-a-b`.** Committing it to
+    `develop` cannot even build — the files it integrates with are not there.
+  - **Promoting `rehearsal/merge-a-b` into `develop` is an OPEN OWNER DECISION, not a merge that already
+    happened.** Until it is made, "our canonical line is `develop`" (§1, §7) is only true for the
+    panelizer half of the work.
+  - Verify in three commands instead of trusting this bullet too:
+    `git ls-tree develop -- src/partseditor/peengine | wc -l` (0 today),
+    `git rev-list --count develop..rehearsal/merge-a-b`,
+    `git --no-pager for-each-ref --sort=-committerdate --format='%(refname:short) %(committerdate:short)' refs/heads/`.
+  - Why the claim existed: the merge was REHEARSED (hence the branch name) and the doc recorded the
+    rehearsal as a landing. Lesson, and it is this file's own repeated lesson: a branch claim must be
+    re-measured, because prose outlives the merge that made it true — or, here, the merge that never came.
 - **Feature line:** `feature/qt6-modern-fixed` was promoted (fast-forward) into **`develop`** —
   the canonical line. It carries the Qt-6 float, the **panelizer** wizard + engine, the opt-in
   **Gerber preview**, and a fully green test suite.
