@@ -33,6 +33,7 @@ HEADERS += src/svg/svgfilesplitter.h \
     src/svg/gedaelementlexer.h \
     src/svg/clipperhelpers.h \
     $$PWD/../src/svg/svgtext.h \
+    src/svg/pickandplace.h \
     src/svg/fabexporter.h
 
 SOURCES += src/svg/svgfilesplitter.cpp \
@@ -55,4 +56,5 @@ SOURCES += src/svg/svgfilesplitter.cpp \
     src/svg/gedaelementgrammar.cpp \
     src/svg/gedaelementlexer.cpp \
     $$PWD/../src/svg/svgtext.cpp \
+    src/svg/pickandplace.cpp \
     src/svg/fabexporter.cpp

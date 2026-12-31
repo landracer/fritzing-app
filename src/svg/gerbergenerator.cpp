@@ -37,6 +37,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include "../version/version.h"
 #include "items/groundplane.h"
 #include "groundplanegeneratorold.h"
+#include "pickandplace.h"
 #include "svgfilesplitter.h"
 #include "svgpathregex.h"
 
@@ -961,42 +962,44 @@ bool GerberGenerator::dealWithMultipleContours(QDomElement & root, bool displayM
 	return true;
 }
 
-// Helper to annotate SMT / THT, so it is clear when drilling or
-// a different pick and place method is required
-QString checkMountTechnology(const QString &package)
+// What the pick-and-place file may claim about how this part gets onto the board. The format asks
+// two questions of the scene graph -- does this part have a pin on the board at all, and does every
+// pin go through it -- and both have to be answered from the connector items rather than from the
+// item: a part whose pins all live on the other copper layer reports no connectors of its own
+// (upstream #4355 dropped exactly those parts), and a package name that says nothing has to be
+// settled by whether the pins carry copper on both sides (upstream #4353 called through-hole parts
+// SMT). The decision itself lives in PickAndPlace, where it is golden-tested.
+static PickAndPlace::PinCoverage pinCoverage(ItemBase * itemBase)
 {
-	if (package.isEmpty()) {
-		return "MANUAL";
+	PickAndPlace::PinCoverage pins;
+	if (itemBase == nullptr || itemBase->modelPart() == nullptr) {
+		return pins;
 	}
 
-	if (package.contains("THT", Qt::CaseInsensitive)) {
-		return "THT";
-	}
+	const auto connectors = itemBase->modelPart()->connectors();
+	pins.everyPinPlated = !connectors.isEmpty();
 
-	if (package.contains("SMD", Qt::CaseInsensitive)) {
-		return "SMT";
-	}
+	for (const QPointer<Connector> &connector : connectors) {
+		if (connector == nullptr) {
+			pins.everyPinPlated = false;
+			continue;
+		}
 
-	 // These packages require THT placement, unless leads a cut off ('leadless')
-	QStringList knownTHTPackages = {"DIP", "TO-3", "TO-5", "TO-8", "TO-18", "TO-66", "TO-72",
-									"TO-92", "TO92", "TO-99", "TO-100", "TO-126", "TO-218", "TO-220",
-									"TO220", "TO-247", "TO-252", "TO-257", "TO-258", "TO-264",
-									"PFM", "DIL", "ZIP", "SIP" };
+		if (connector->connectorItem(ViewLayer::PCBView) != nullptr) {
+			pins.onBoard = true;
+		}
 
-	for (const QString &knownTHTPackage : knownTHTPackages)
-	{
-		if (package.contains(knownTHTPackage, Qt::CaseInsensitive))
-		{
-			if (!package.contains("LEADLESS", Qt::CaseInsensitive))
-			{
-				return "THT";
-			} else {
-				return "SMT";
-			}
+		const bool platedThrough =
+			connector->connectorItemByViewLayerID(ViewLayer::PCBView, ViewLayer::Copper0) != nullptr &&
+			connector->connectorItemByViewLayerID(ViewLayer::PCBView, ViewLayer::Copper1) != nullptr;
+		if (!platedThrough) {
+			pins.everyPinPlated = false;
 		}
 	}
-	return "SMT";
+
+	return pins;
 }
+
 
 void GerberGenerator::exportPickAndPlace(const QString & prefix, const QString & exportDir, ItemBase * board, PCBSketchWidget * sketchWidget, bool displayMessageBoxes)
 {
@@ -1022,57 +1025,24 @@ void GerberGenerator::exportPickAndPlace(const QString & prefix, const QString &
 		return;
 	}
 
-	QStringList valueKeys;
-	valueKeys << "resistance" << "capacitance" << "inductance" << "voltage"  << "current" << "power" << "mpn" << "mn";
+	const QStringList &valueKeys = PickAndPlace::valueKeys();
 
 	QTextStream stream(&out);
-	stream << "# Pick And Place List\n"
-		   << "# eMail=\n"
-		   << "#\n"
-		   << QString("# Project=%1\n").arg(prefix)
-	       // *Variant=<alle Bauteile>
-		   << QString("# Date=%1\n").arg(QTime::currentTime().toString())
-		   << QString("# CreatedBy=Fritzing %1\n").arg(Version::versionString())
-		   << "#\n# Coordinates in mils, always center of component\n"
-		   << "# Origin 0/0=Lower left corner of PCB. Rotation in degree (0-360, math. pos.)\n"
-		   << "RefDes,Description,Package,X,Y,Rotation,Side,Mount\n"
-		   << "Description: ";
+	stream << PickAndPlace::fileHeader(prefix, Version::versionString(),
+												   QTime::currentTime().toString());
 
-	Q_FOREACH (QString valueKey, valueKeys) {
-			stream << valueKey << ";";
-	}
-	stream << "\n";
+	// One line of the file. The column order, quoting and number formatting ARE the
+	// contract the fab house parses, so they are PickAndPlace::Row's, pinned by
+	// tests/auto/test_pickandplace rather than re-declared here.
+	using PnPItem = PickAndPlace::Row;
 
-	// Structure to hold item data for sorting
-	struct PnPItem {
-		QString instanceTitle;
-		QString description;
-		QString package;
-		double x;
-		double y;
-		double angle;
-		QString side;
-		QString mount;
-		
-		QString toLine() const {
-			return QString("%1,\"%2\",\"%3\",%4,%5,%6,%7,%8\n")
-				.arg(instanceTitle)
-				.arg(description)
-				.arg(package)
-				.arg(QString::number(x))
-				.arg(QString::number(y))
-				.arg(QString::number(angle))
-				.arg(side)
-				.arg(mount);
-		}
-	};
-	
 	QList<PnPItem> pnpItems;
 
 	// Collect items into list
 	Q_FOREACH (ItemBase * itemBase, itemBases) {
-		if (!itemBase->hasConnectors()) {
-			// Skip items like logos, images, ...
+		const PickAndPlace::PinCoverage pins = pinCoverage(itemBase);
+		if (!PickAndPlace::listsInFile(pins)) {
+			// Skip items like logos and images, which have no pin on the board
 			continue;
 		}
 		if (dynamic_cast<GroundPlane*>(itemBase) != nullptr) {
@@ -1090,40 +1060,28 @@ void GerberGenerator::exportPickAndPlace(const QString & prefix, const QString &
 		description.replace(",","_");
 
 		QPointF loc = itemBase->sceneBoundingRect().center();
-		QTransform transform = itemBase->transform();
-		// doesn't account for scaling
-		constexpr double halfCircleDegrees = 180;
-		double angle = atan2(transform.m12(), transform.m11()) * halfCircleDegrees / M_PI;
+		QTransform transform = itemBase->transform();   // the rotation column reads it
 
 		QString package = itemBase->modelPart()->properties().value("package");
-		QString mount = checkMountTechnology(package);
+		QString mount = PickAndPlace::mountTechnology(package, pins);
 
 		PnPItem item;
-		item.instanceTitle = itemBase->instanceTitle();
+		item.refDes = itemBase->instanceTitle();
 		item.description = description;
 		item.package = package;
 		item.x = GraphicsUtils::pixels2mils(loc.x() - bottomLeft.x(), GraphicsUtils::SVGDPI);
 		item.y = GraphicsUtils::pixels2mils(bottomLeft.y() - loc.y(), GraphicsUtils::SVGDPI);
-		item.angle = angle;
+		item.rotation = PickAndPlace::rotationDegrees(transform);
 		item.side = itemBase->viewLayerPlacement() == ViewLayer::NewTop ? "Top" : "Bottom";
 		item.mount = mount;
 
 		pnpItems.append(item);
 	}
 
-	// Sort by side, then mount, then sum of x+y
-	std::sort(pnpItems.begin(), pnpItems.end(), [](const PnPItem &a, const PnPItem &b) {
-		if (a.side != b.side) {
-			return a.side < b.side;
-		}
-		if (a.mount != b.mount) {
-			return a.mount < b.mount;
-		}
-		if ((a.x + a.y) != (b.x + b.y)) {
-			return (a.x + a.y) < (b.x + b.y);
-		}
-		return a.instanceTitle < b.instanceTitle;
-	});
+	// Side, then mount technology, then position, then reference: a placement machine
+	// works one side and one feeder type at a time, and the reference tie-break is what
+	// makes two exports of the same board byte-identical (PickAndPlace::sortRows).
+	pnpItems = PickAndPlace::sortRows(pnpItems);
 
 	for (const PnPItem &item : pnpItems) {
 		stream << item.toLine();
