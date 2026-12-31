@@ -56,6 +56,7 @@ private slots:
 	void sortIsDeterministicWhateverTheInputOrder();
 	void valueKeysAreTheHeaderDescriptionColumn();
 	void mirroredTransformPinsItsKnownLimitation();
+	void noFabWriterDerivesRotationOutsideThisUnit();
 };
 
 // ---------------------------------------------------------------- rotation
@@ -338,3 +339,71 @@ void TestPickAndPlace::mirroredTransformPinsItsKnownLimitation()
 
 QTEST_GUILESS_MAIN(TestPickAndPlace)
 #include "test_pickandplace.moc"
+
+// The rule this suite exists to protect is a FILE-FORMAT rule, so it applies to every writer that
+// emits fab placement data -- not just the one that had the bug. Upstream #4351 reported the sign
+// error in the legacy pick-and-place writer; the same `atan2(m12, m11)` into a mirrored-Y file had
+// already been copied into our panelizer CPL writer (fabexporter.cpp) and into the IPC-D-356
+// exporter, where nothing tested it. A test that only re-checks PickAndPlace's own arithmetic would
+// have let both ship. So this slot scans the shipped sources: any place that derives a placement
+// angle by hand is a second source of truth and fails the build.
+void TestPickAndPlace::noFabWriterDerivesRotationOutsideThisUnit()
+{
+	// The rule this suite exists to protect is a FILE-FORMAT rule, so it binds every writer that
+	// emits fab placement data -- not only the one that had the reported bug. Upstream #4351 filed
+	// the sign error against the legacy pick-and-place writer, and the same `atan2(m12, m11)` fed
+	// into a mirrored-Y file had already been copied into our panelizer CPL writer and into the
+	// IPC-D-356 exporter, where nothing tested it. A suite that only re-checks PickAndPlace's own
+	// arithmetic would have let both ship, so this slot reads the shipped sources: any writer that
+	// derives a placement angle by hand is a second source of truth for the rotation column.
+	QDir root(QCoreApplication::applicationDirPath());
+	for (int i = 0; i < 8 && !root.isRoot(); ++i) {
+		if (QFileInfo::exists(root.absoluteFilePath("phoenix.pro"))) {
+			break;
+		}
+		if (!root.cdUp()) {
+			break;
+		}
+	}
+	// Deliberately a hard failure, not a QSKIP: a guard that quietly opts out is the silent-skip
+	// trap this repo has already been bitten by. Building outside the repository is not a supported
+	// configuration anyway -- AGENTS.md 3 builds out-of-tree at the REPO root (build/, build-tests/).
+	QVERIFY2(QFileInfo::exists(root.absoluteFilePath("phoenix.pro")), qPrintable(
+	    QStringLiteral("repository root not found from ") + QCoreApplication::applicationDirPath()
+	    + QStringLiteral("; this guard reads shipped sources, so build inside the repository ")
+	    + QStringLiteral("(AGENTS.md 3: out-of-tree at the repo root, e.g. build-tests/).")));
+
+	const QStringList files = QStringList()
+		<< QStringLiteral("src/svg/gerbergenerator.cpp")
+		<< QStringLiteral("src/svg/fabexporter.cpp")
+		<< QStringLiteral("src/ipc/ipc_d_356.cpp");
+
+	// The pattern is the signature of the bug rather than one spelling of it: an atan2 over the
+	// first column of a QTransform, measured clockwise in the scene and written into a file column
+	// whose Y is mirrored.
+	const QRegularExpression handRolled(QStringLiteral("atan2\\s*\\([^)]*m1[12]"),
+	                                    QRegularExpression::CaseInsensitiveOption);
+	for (const QString & rel : files) {
+		QFile f(root.absoluteFilePath(rel));
+		QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(QStringLiteral("cannot read ") + rel));
+
+		// Strip comments before matching. Without this the guard trips on the PROSE that explains
+		// the bug (this file's own comments quote the bad expression), and a guard that cries wolf on
+		// English gets deleted rather than fixed. "://" is excluded so URLs in string literals survive.
+		QString code = QString::fromUtf8(f.readAll());
+		code.remove(QRegularExpression(QStringLiteral("/\\*.*?\\*/"),
+		                              QRegularExpression::DotMatchesEverythingOption));
+		code.remove(QRegularExpression(QStringLiteral("(?<!:)//[^\n]*")));
+
+		QStringList offenders;
+		QRegularExpressionMatchIterator it = handRolled.globalMatch(code);
+		while (it.hasNext()) {
+			offenders << it.next().captured(0).simplified();
+		}
+		QVERIFY2(offenders.isEmpty(), qPrintable(rel
+			+ QStringLiteral(" derives a placement angle by hand: ") + offenders.join(" | ")
+			+ QStringLiteral(". That is a second source of truth for the rotation column; call "
+			  "PickAndPlace::rotationDegrees so the sign, the wrap and the mirrored-Y frame are "
+			  "decided once (upstream #4351).")));
+	}
+}

@@ -19,6 +19,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 ********************************************************************/
 
 #include "fabexporter.h"
+#include "pickandplace.h"
 
 #include "svg2gerber.h"
 #include "gerbergenerator.h"
@@ -688,9 +689,13 @@ static QVector<PartWalk> collectPlacedParts(ItemBase * board, PCBSketchWidget * 
 		}
 		p.package = ib->modelPart()->properties().value("package");
 		p.centerScene = ib->sceneBoundingRect().center();
-		const QTransform t = ib->transform();
-		p.rotationDeg = std::atan2(t.m12(), t.m11()) * 180.0 / M_PI;
-		if (p.rotationDeg < 0) p.rotationDeg += 360.0;
+		// The rotation column must be in the SAME frame as the Mid X/Mid Y columns below,
+		// which are built mirrored in Y (originScene.y() - centerScene.y()) because Gerber and
+		// CPL are math-positive Y-up. atan2(m12, m11) is the scene's CLOCKWISE angle, so feeding
+		// it into a Y-up file mirrors every rotated part -- the bug upstream reported for the
+		// legacy pick-and-place writer as #4351, which this writer had copied along with the
+		// coordinate math. One rule, one implementation: see PickAndPlace::rotationDegrees.
+		p.rotationDeg = PickAndPlace::rotationDegrees(ib->transform());
 		p.topLayer = (ib->viewLayerID() == ViewLayer::Copper1);
 		// DNP / not-in-bom: Fritzing doesn't have a first-class flag,
 		// but parts marked "notinbom" via properties are excluded.
@@ -880,6 +885,10 @@ bool FabExporter::writeCpl(ItemBase * board,
 			if (pb->rotated90) {
 				// CCW 90° about bottom-left, then shift +boardHmm in X so
 				// the corner sits back at (0,0) in the rotated frame.
+				// rot += 90 is only correct because rotationDeg is CCW-positive (see
+				// PickAndPlace::rotationDegrees); with the old scene-CW value this added a
+				// CCW quarter turn to a clockwise-measured angle, which is a second sign error
+				// that half-cancelled the first.
 				const double rx = -localY + boardHmm;
 				const double ry =  localX;
 				localX = rx;
