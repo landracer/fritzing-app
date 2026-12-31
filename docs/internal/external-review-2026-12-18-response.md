@@ -422,13 +422,18 @@ repetition.
 | Your finding | What we found when we checked | What changed |
 |---|---|---|
 | §0 lists `fix/panelizer-truth` as “Pushed? **no**”, but you fetched it | **You were right, and the cause is worth writing down.** The branch is on `landracer` at `ddc4d72d`, local == remote. In this clone `origin` is the **read-only upstream** `fritzing/fritzing-app` (push URL disabled on purpose), where it does not exist. The same check gives opposite answers on two remotes with conventional names: your fetch said *pushed*, `git ls-remote origin` here says *not*. That is how a true-looking row ships in a document whose whole thesis is “verify against the source”. | Row corrected to **yes — `landracer/fix/panelizer-truth`**, and the trap is stated directly under the table with the command that checks the right remote. |
-| The 16 / 10 counts “appear to include QtTest boilerplate”; you count 14 and 8 | **Your arithmetic is right; your stated premise is not — and that difference is why it needed a rule.** Runner total = test functions + 2, confirmed across nine suites. But neither file *declares* `initTestCase`/`cleanupTestCase` (`grep -n initTestCase tests/auto/test_panelizer/test_panelizer.cpp` → no match) and there are **no `_data()` tests** anywhere in the PE suites: QtTest puts the *inherited* pair in the test database and counts it regardless. The inflation is invisible to anyone counting functions by grep, which is exactly why this became a rule and not a one-off correction. | Every count restated as **test functions** (runner total in parentheses); the rule written into `AGENTS.md` §5 with the authoritative probe (`grep -c '^PASS   : [A-Za-z]*::[a-zA-Z_0-9]*()'`, minus 2); growth stated where it matters — **`test_panelizer` 4 → 14 (+10)**, **`test_gerberpreview` 6 → 8 (+2)**. That +10 is what Session 13 claimed, so the underlying claim survives its own correction: the bug was the unit, not the work. |
+| The 16 / 10 counts “appear to include QtTest boilerplate”; you count 14 and 8 | **Your arithmetic is right; your stated premise is not — and that difference is why it needed a rule.** Runner total = test functions + 2, confirmed across nine suites. But neither file *declares* `initTestCase`/`cleanupTestCase` (`grep -n initTestCase tests/auto/test_panelizer/test_panelizer.cpp` → no match) and there are **no `_data()` tests** anywhere in the PE suites: QtTest puts the *inherited* pair in the test database and counts it regardless. The inflation is invisible to anyone counting functions by grep, which is exactly why this became a rule and not a one-off correction. | Every count restated as **test functions** (runner total in parentheses); the rule quoted verbatim into `AGENTS.md` §5 — “so **runner total = test functions + 2**” — with the authoritative probe (`grep -c '^PASS   : [A-Za-z]*::[a-zA-Z_0-9]*()'`, minus 2); growth stated where it matters — **`test_panelizer` 4 → 14 (+10)**, **`test_gerberpreview` 6 → 8 (+2)**. That +10 is what Session 13 claimed, so the underlying claim survives its own correction: the bug was the unit, not the work. |
 
 ### 8.2 The merge: done as a rehearsal, and what it actually cost
 
-You blessed *A → develop → B* and said do it. We executed it on a throwaway branch — `rehearsal/merge-a-b`, parents
-`ddc4d72d` + `412f287c` — rather than moving `develop` outright, for one reason: a rehearsal is undoable, and `develop`
-is what other people clone.
+You blessed *A → develop → B* and said do it. We executed it on a branch we called throwaway — `rehearsal/merge-a-b`,
+whose merge commit is **`7d95e648`**, parents `ddc4d72d` + `412f287c` — rather than moving `develop` outright, for one
+reason: a rehearsal is undoable, and `develop` is what other people clone.
+
+**Round three corrected the name; the reviewer is right.** It stopped being a rehearsal the moment work kept landing on
+top of it. `rehearsal/merge-a-b` is the **de-facto merged line**, and the merge now sits **seven commits below a linear
+tip** — so nothing about that merge is reachable from the tip with `HEAD^2`. That is not a nitpick: it is precisely how
+a command that fails on the branch it documents ended up in the appendix whose entire job is trust (§10.2). Pin by SHA.
 
 - **One conflicted file, not four.** `.gitignore` and `docs/internal/panelizer-progress.md` auto-merged (both sides
   appended in different places); the splash asset auto-merged because the blob is identical — **verified, not assumed**:
@@ -603,9 +608,87 @@ instead of going vacuous).
 
 ---
 
+## 10. Round three’s review: what it confirmed, the one thing it caught, and one thing it mis-grepped
+
+**Timeline first, because it matters to the verdict.** The review was written against the tip it fetched — `10388bac`.
+§9’s six goldens and two defect fixes landed *after* that fetch, so parts of the review were stale on arrival — in our
+favour on one item (§5 item 13, which it lists as open and which is the golden we had just written), and against us on
+none. We state that rather than bank the credit: the item it *did* catch is real and still applied at the new tip.
+
+### 10.1 What it confirmed, and how it confirmed it
+
+* Merge topology from a fresh **blobless** clone rather than trusting our prose: `7d95e648`’s parents are exactly
+  `ddc4d72d` + `412f287c`; the first-parent chain below it runs through the three panelizer fixes to `28bf1848`; the
+  splash blob is byte-identical on both parents; `develop` untouched. Diff counts at the merge — **104** and **22**
+  files — matched to the file.
+* It **withdrew two findings of its own**: the `test_pealign` / `test_peunits` “MISMATCH”s, because those two files
+  declare `initTestCase` explicitly and its grep did not subtract it. A reviewer re-checking its own arithmetic is
+  worth as much as a new finding, and it is the reason we re-verified the invariant rather than just accepting the
+  reconciliation: **PASS-lines − 2 holds whether or not the class declares the pair** — re-measured at this tip on
+  exactly those two suites, 26 → 24 and 13 → 11.
+* Our two self-found coverage regressions (§5 items 14, 15) were confirmed in the code, not in our account of it:
+  the `closeSubpath()` with its “missing one side when open” comment, `case 'S'` / `case 'T'` present, and **no `S` or
+  `T` anywhere in the suites’ path data**. The rewrite carried the code and the lesson and lost the golden.
+
+### 10.2 The one real defect: our “reproduce everything” appendix did not reproduce
+
+It is our own failure class, in the one artifact that must never be wrong, so it is worth being precise about it.
+
+* **What failed:** three commands in Appendix A were tip-relative — `git rev-parse HEAD^1 HEAD^2`, and the two
+  `git diff --name-only HEAD^n HEAD` counts. The branch tip is **linear**: the merge is commits *below* it. At the tip
+  it fetched, `HEAD^2` returned `unknown revision`; at this tip it returns `fatal: ambiguous argument 'HEAD^2'`.
+  Either way the command fails, and §8.2’s “parents: `ddc4d72d` + `412f287c`” described `7d95e648` while reading as
+  though it described the branch you had just checked out.
+* **Why our verification missed it:** we *had* run those commands — on the day they were written, when the tip **was**
+  the merge. A repro section is a test with no runner. It rots silently on the first commit after you verify it, and
+  nobody re-reads an appendix as often as a branch moves.
+* **Fixed:** the topology block now derives the merge once — `MERGE=$(git log --merges -1 --format=%H rehearsal/merge-a-b)`
+  — uses `$MERGE^1` / `$MERGE^2` throughout, and prints `git rev-list --count $MERGE..rehearsal/merge-a-b` so “the tree I
+  reviewed” is unambiguous. **Every line in the appendix was re-executed at tip `5d74f175`** (parents `ddc4d72d` /
+  `412f287c`; 104 and 22; 7 on top; remote ref `ddc4d72d…`), and the block says so.
+* **Auditing the rest of the appendix, instead of patching only the reported line, found three more of the same class**
+  — all fixed in the same commit:
+  1. `git ls-remote --heads landracer 'refs/heads/*panelizer*'` matches **three** refs; two of them
+     (`feature/panelizer-gerber-v2-on-develop`, `pr/panelizer`) are not `ddc4d72d`. A glob in a verification command
+     hands a careful reader a *false mismatch* — the exact shape of finding we have been filing against ourselves.
+  2. `grep -c 'void '` on the panelizer test returns **15** where the published count is **4 test functions** — the
+     precise unit confusion this review cycle had just spent two rounds eliminating, still standing in our own
+     reproduce block, unlabelled.
+  3. Three rows of Appendix B were pasted twice.
+* **The branch name, accepted:** §8.2 now says what the branch *is* — the de-facto merged line, merge seven commits
+  below a linear tip — instead of retelling how it was made.
+
+### 10.3 One finding of theirs that does not hold, offered as a two-way lesson
+
+The review reports as a minor gap that the string “runner total = functions + 2” is not in `AGENTS.md`. At the very
+commit reviewed, `AGENTS.md:1155` reads “so **runner total = test functions + 2**” — the rule is there, with the word
+`test` sitting inside the phrase the grep looked for. A negative grep against your own paraphrase is a finding that
+costs the reviewer credibility and the reviewee a wasted half-hour; quote the file or paste the command. We take the
+underlying point — a rule that is hard to grep for is a rule that will be reinvented — so §8.1 now carries the phrase
+verbatim alongside the probe. And the rule itself got its own `AGENTS.md` §5 bullet from §10.2, which is the outcome
+we want from any review.
+
+### 10.4 The three conditions between A- and A
+
+| Its condition | Where it stands |
+|---|---|
+| **1. Land `7d95e648`’s line onto `develop`** | **Still a human decision, deliberately unexercised.** `develop` remains `28bf1848`; the merged line is published and green. Fast-forward or two PRs — say the word and it happens in one command. |
+| **2. Item 13’s golden — “it stays *believed* until it exists”** | **Exists.** `layout_heterogeneousFootprintsStayOwnSource` (`9760ccc3`), mutation-tested from both directions. By its own standard the gate is now closed; the severity claim it was gating no longer rests on reading. §5 items 14 and 15 landed with it. |
+| **3. Fix Appendix A — “the one artifact that must never be wrong”** | **Fixed here**, SHA-pinned and re-executed, plus the three same-class defects the audit surfaced, plus the honesty rule in `AGENTS.md` §5 so the next session re-runs repro instead of trusting it. |
+
+What an A still has to earn, and it is ours to lose rather than theirs to grant: the app binary has not been **relinked
+or GUI-driven** since §9’s fixes (§9.6), the per-instance `.fzz` **emit boundary** is still code-read rather than run,
+and the arrange-canvas preview defect of §4a is untouched. Those, not the checklist, are what the next round should
+break.
+
+---
+
 ## Appendix A — reproduce everything claimed here
 
 ```sh
+# CAVEAT: the ./build*/ paths are local out-of-tree build dirs and are gitignored -- absent from a fresh
+# clone. Item 2 creates one from scratch; the 3b numbers came from a second tree (build-merged).
+
 # 0. topology: two unmerged branches, one merge base
 git log --oneline develop..fix/panelizer-truth            # 4 commits (your register)
 git log --oneline develop..feature/pe-engine-rewrite      # 93 commits (parts editor)
@@ -616,7 +699,7 @@ git rev-list --count fix/panelizer-truth..feature/pe-engine-rewrite   # independ
 git show fix/panelizer-truth:src/autoroute/panelizerengine_emit.cpp | grep -n 'result.success'
 git show fix/panelizer-truth:src/svg/fabexporter.cpp | grep -n 'r.success = realOK'
 git show fix/panelizer-truth:src/autoroute/panelizerengine.cpp | sed -n '108,132p'   # rotation doc
-git show fix/panelizer-truth:tests/auto/test_panelizer/test_panelizer.cpp | grep -c 'void '
+git show fix/panelizer-truth:tests/auto/test_panelizer/test_panelizer.cpp | grep -c 'void '   # 15 -- NOT the function count (4 at A; see 3b)
 
 # 2. build + run all 18 suites (Qt 6.12.0 here; floor 6.5.3)
 mkdir -p build-tests && cd build-tests
@@ -628,18 +711,30 @@ for t in test_panelizer test_gerberpreview test_peviewlayermap test_peunits test
 ./test_peviewwriter/test_peviewwriter          # GUI-less: takes NO -platform arg
 
 # 3. the merge: two blessed lines, one tree, 18 suites
-#      published for review: git fetch landracer rehearsal/merge-a-b
-#      parents: ddc4d72d (panelizer-truth) + 412f287c (pe-engine-rewrite); develop deliberately untouched
-git rev-parse HEAD^1 HEAD^2                                # ddc4d72d 412f287c
-git diff --name-only HEAD^1 HEAD | wc -l                   # 104 files (the PE line arriving)
-git diff --name-only HEAD^2 HEAD | wc -l                   #  22 files (the panelizer line arriving)
-git ls-remote --heads landracer 'refs/heads/*panelizer*'   # ddc4d72d -- it IS pushed; origin is read-only upstream
+#      published for review: git fetch landracer && git switch -c review landracer/rehearsal/merge-a-b
+#      develop deliberately untouched at 28bf1848.
+#      THE PUBLISHED TIP IS LINEAR. The merge is SEVEN COMMITS BELOW it: the branch is the de-facto merged
+#      line, not a rehearsal (see §8.2, §10.2). Pin the merge by SHA -- a HEAD-relative command rots the
+#      instant anything lands on top, which is the defect round three caught in this very appendix.
+#      Everything below is SHA-pinned and was re-executed at tip 5d74f175 on 2026-12-29.
+MERGE=$(git log --merges -1 --format=%H rehearsal/merge-a-b)      # -> 7d95e648...
+git rev-parse --short $MERGE^1 $MERGE^2                     # ddc4d72d 412f287c
+git diff --name-only $MERGE^1 $MERGE | wc -l                # 104 files (the PE line arriving)
+git diff --name-only $MERGE^2 $MERGE | wc -l                #  22 files (the panelizer line arriving)
+git rev-list --count $MERGE..rehearsal/merge-a-b            #   7 commits landed on top of the merge
+git ls-remote --heads landracer refs/heads/fix/panelizer-truth    # ddc4d72d... -- it IS pushed
+#   Explicit ref name, not a glob: 'refs/heads/*panelizer*' also returns
+#   feature/panelizer-gerber-v2-on-develop (3ed9de67) and pr/panelizer (3f29babc), neither of which is
+#   ddc4d72d -- a glob here hands a careful reader a false mismatch on the remote check.
 
 # 3b. count test FUNCTIONS, not runner totals: runner total = functions + 2
 ./build-merged/test_peengine/test_peengine -platform offscreen 2>&1 \
   | grep -c '^PASS   : [A-Za-z]*::[a-zA-Z_0-9]*()'          # 89 runner -> 87 functions
 #     sum the 9 QtTest suites (test_peviewwriter takes NO -platform arg):
 #     88+87+24+15+11+9+8+6+5 = 253 functions / 271 runner passes -- see §0 and §9.1
+#     The invariant is PASS-lines minus 2, and it holds WHETHER OR NOT the class declares the pair: verified
+#     at this tip on the two suites that DO declare initTestCase -- test_pealign 26 -> 24, test_peunits
+#     13 -> 11. Counting 'void' declarations in the source is what does not work (see item 1 above).
 
 # 3c. doc/code drift probe: does every golden named in the docs exist?
 #     clean = exit 0; planting a fake golden name in AGENTS.md makes it name the line and exit 1
@@ -663,6 +758,6 @@ PE_BENCH_TABS=/tmp/bench.txt PE_BENCH_ROUNDS=1 ./build/Fritzing   # per-tab repa
 | Doc retractions | `a4c953e3`, `506f7f45` |
 | Performance guardrails (binding for paint paths) | `docs/design/pe-performance-guardrails.md` |
 | Hands-on QA sheet (and which known gaps not to file) | `docs/internal/pe-qa-checklist.md` |
-| Doc retractions | `a4c953e3`, `506f7f45` |
-| Performance guardrails (binding for paint paths) | `docs/design/pe-performance-guardrails.md` |
-| Hands-on QA sheet (and which known gaps not to file) | `docs/internal/pe-qa-checklist.md` |
+| Round-three goldens + the two defects they found | `a7af08fd` (`S` decode + polygon/`S`/`T` goldens), `9760ccc3` (blend-mode footprint golden), `851c76a8` (`isDirty()` + batch undo-cost reporting) |
+| Round-three docs | `5d74f175` (§9 + items 12–15 closed), and the §10 follow-up that fixes this appendix |
+| Round-three review | received 2026-12-29 against the then-tip `10388bac`; disposition in §10 |

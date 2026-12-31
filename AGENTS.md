@@ -1228,6 +1228,18 @@ a whole session because of it. On `fix/panelizer-truth` (pre-merge) `auto.pro` l
   2026-12-29** -- the probe's first three findings are now real goldens, and two of them (`save_roundTripsThroughDisk`,
   `path_smoothCubicReflectsPriorControl`) turned out to be guarding shipped bugs, not just prose. A drift probe that
   finds only naming problems is working; one that finds none while two bugs ship is not, so keep running it.
+- **A reproduction command is a test with no runner -- pin it to a SHA and re-run it at the coordinate you publish.**
+  The round-three reviewer ran `git rev-parse HEAD^1 HEAD^2` out of the "reproduce everything" appendix of
+  `docs/internal/external-review-2026-12-18-response.md` and it **failed**: the tip had moved seven commits past the
+  merge and is linear, so `HEAD^2` is no revision at all. The commands had been run -- on the day they were written,
+  when the tip still *was* the merge. Pattern that fixes it: derive it once (`MERGE=$(git log --merges -1 --format=%H
+  <branch>)`), use `$MERGE^1` / `$MERGE^2` after that, and publish `git rev-list --count $MERGE..<branch>` so "the tree
+  I reviewed" is unambiguous. Auditing the whole appendix instead of patching the reported line found three more of the
+  same class: a `refs/heads/*panelizer*` glob that matches two unrelated branches (a false mismatch handed to a careful
+  reader), a `grep -c 'void '` that returns 15 where the published count is 4 test functions, and three table rows
+  pasted twice. The two-way lesson: when checking a claim against a doc, **grep the file's wording, not your
+  paraphrase** -- this file says "runner total = **test** functions + 2", so searching for "runner total = functions +
+  2" produces a false gap that reads like a finding.
 - **Grep for a constant in BOTH cases before claiming a behaviour is untested.** `grep 'fdde68' tests/` finds nothing
   and the nested-copper recolour looks unpinned; the tests spell it `#FDDE68`. Case-sensitive greps produce false
   gaps, which are worse than no gaps because they read like findings. Break the line you fixed, rebuild, and
