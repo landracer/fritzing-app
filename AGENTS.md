@@ -1239,7 +1239,12 @@ a whole session because of it. On `fix/panelizer-truth` (pre-merge) `auto.pro` l
   I reviewed" is unambiguous. Auditing the whole appendix instead of patching the reported line found three more of the
   same class: a `refs/heads/*panelizer*` glob that matches two unrelated branches (a false mismatch handed to a careful
   reader), a `grep -c 'void '` that returns 15 where the published count is 4 test functions, and three table rows
-  pasted twice. The two-way lesson: when checking a claim against a doc, **grep the file's wording, not your
+  pasted twice. A fourth came only from **extracting the fenced block and running it in order** instead of
+  re-reading lines: item 2's bare `cd build-tests` left items 3b/3c/4 running from the wrong directory, failing
+  on paths that do exist -- fixed by subshelling the build/run group and anchoring paths to
+  `git rev-parse --show-toplevel`. A block meant to be pasted top to bottom must not leak its cwd, and a
+  per-line re-read cannot see a per-block bug; `bash -n` on the extracted block costs nothing (and catches the
+  mirror mistake -- a `# comment` after a trailing backslash silently kills the continuation). The two-way lesson: when checking a claim against a doc, **grep the file's wording, not your
   paraphrase** -- this file says "runner total = **test** functions + 2", so searching for "runner total = functions +
   2" produces a false gap that reads like a finding.
 - **Grep for a constant in BOTH cases before claiming a behaviour is untested.** `grep 'fdde68' tests/` finds nothing

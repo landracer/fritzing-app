@@ -656,6 +656,14 @@ It is our own failure class, in the one artifact that must never be wrong, so it
      precise unit confusion this review cycle had just spent two rounds eliminating, still standing in our own
      reproduce block, unlabelled.
   3. Three rows of Appendix B were pasted twice.
+* **The step that actually paid: extract the fenced block and run it in order**, rather than re-checking lines.
+  Reading found three; *running* found a fourth that no per-line review can see — item 2 did `cd build-tests`
+  bare, so items 3b / 3c / 4 ran from the wrong directory and failed on paths that do exist (`./build-merged/…`,
+  `docs/internal/check-doc-goldens.py`, `$PWD/parts/…`). Both drafts of this appendix were written line by line and
+  read line by line; nobody had pasted it top to bottom. Item 2 is now subshelled and item 4 is anchored to
+  `git rev-parse --show-toplevel`; the whole block passes `bash -n`. 
+  (The fix nearly shipped a fifth: a `# comment` placed after a trailing backslash silently kills the line
+  continuation. A shell block in a document deserves a syntax check, not just a proofread.)
 * **The branch name, accepted:** §8.2 now says what the branch *is* — the de-facto merged line, merge a growing
   number of commits below a linear tip — instead of retelling how it was made.
 * **And the fix caught itself red-handed:** the first draft of that very correction said “seven commits below”,
@@ -707,13 +715,18 @@ git show fix/panelizer-truth:src/autoroute/panelizerengine.cpp | sed -n '108,132
 git show fix/panelizer-truth:tests/auto/test_panelizer/test_panelizer.cpp | grep -c 'void '   # 15 -- NOT the function count (4 at A; see 3b)
 
 # 2. build + run all 18 suites (Qt 6.12.0 here; floor 6.5.3)
-mkdir -p build-tests && cd build-tests
-qmake6 -o Makefile ../tests/auto/auto.pro boost_root=/usr && make -j"$(nproc)"
-for t in test_gerber test_svg test_textutils test_svg2gerber test_ngspice_simulator \
-         test_project_properties test_breadboard_routing_score test_breadboard_route_graph test_folderutils; do ./$t/$t; done
-for t in test_panelizer test_gerberpreview test_peviewlayermap test_peunits test_pealign \
-         test_pesvgeditor test_pedfault test_peengine; do ./$t/$t -platform offscreen; done
-./test_peviewwriter/test_peviewwriter          # GUI-less: takes NO -platform arg
+#    Deliberately subshelled. This block once read `cd build-tests` bare, which left every later item
+#    running from the wrong directory: 3b's ./build-merged/..., 3c's docs/internal/... and item 4's
+#    $PWD/parts/... all fail from inside build-tests. A block meant to be pasted top to bottom must not
+#    leak its cwd -- the same "runs when I tried it, fails when you do" class as the HEAD-relative lines.
+( mkdir -p build-tests && cd build-tests \
+  && qmake6 -o Makefile ../tests/auto/auto.pro boost_root=/usr && make -j"$(nproc)" )
+( cd build-tests \
+  && for t in test_gerber test_svg test_textutils test_svg2gerber test_ngspice_simulator \
+       test_project_properties test_breadboard_routing_score test_breadboard_route_graph test_folderutils; do ./$t/$t; done \
+  && for t in test_panelizer test_gerberpreview test_peviewlayermap test_peunits test_pealign \
+       test_pesvgeditor test_pedfault test_peengine; do ./$t/$t -platform offscreen; done \
+  && ./test_peviewwriter/test_peviewwriter )   # GUI-less suite: takes NO -platform arg
 
 # 3. the merge: two blessed lines, one tree, 18 suites
 #      published for review: git fetch landracer && git switch -c review landracer/rehearsal/merge-a-b
@@ -736,6 +749,7 @@ git ls-remote --heads landracer refs/heads/fix/panelizer-truth    # ddc4d72d... 
 #   ddc4d72d -- a glob here hands a careful reader a false mismatch on the remote check.
 
 # 3b. count test FUNCTIONS, not runner totals: runner total = functions + 2
+# build-merged is a local build dir, not a repo path -- substitute your own
 ./build-merged/test_peengine/test_peengine -platform offscreen 2>&1 \
   | grep -c '^PASS   : [A-Za-z]*::[a-zA-Z_0-9]*()'          # 89 runner -> 87 functions
 #     sum the 9 QtTest suites (test_peviewwriter takes NO -platform arg):
@@ -749,8 +763,11 @@ git ls-remote --heads landracer refs/heads/fix/panelizer-truth    # ddc4d72d... 
 python3 docs/internal/check-doc-goldens.py
 
 # 4. the parts editor, driven as the app drives it (env-gated bench; inert on a normal launch)
-PE_BENCH_FZP=$PWD/parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp \
-PE_BENCH_TABS=/tmp/bench.txt PE_BENCH_ROUNDS=1 ./build/Fritzing   # per-tab repaint ms + GAP/MODAL lines
+#    Repo-root anchored (not $PWD) so it works from wherever items 0-3c left the shell, and note that
+#    build/Fritzing is a LOCAL app build you must have built -- `make -C build -j"$(nproc)"`.
+ROOT=$(git rev-parse --show-toplevel)
+PE_BENCH_FZP=$ROOT/parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp \
+PE_BENCH_TABS=/tmp/bench.txt PE_BENCH_ROUNDS=1 $ROOT/build/Fritzing   # per-tab repaint ms + GAP/MODAL lines
 ```
 
 ## Appendix B — refs
