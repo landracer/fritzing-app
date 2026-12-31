@@ -1230,7 +1230,9 @@ a whole session because of it. On `fix/panelizer-truth` (pre-merge) `auto.pro` l
   finds only naming problems is working; one that finds none while two bugs ship is not, so keep running it.
 - **A reproduction command is a test with no runner -- pin it to a SHA and re-run it at the coordinate you publish.**
   The round-three reviewer ran `git rev-parse HEAD^1 HEAD^2` out of the "reproduce everything" appendix of
-  `docs/internal/external-review-2026-12-18-response.md` and it **failed**: the tip had moved seven commits past the
+  `docs/internal/external-review-2026-12-18-response.md` and it **failed**: the tip had moved past the merge (three
+  commits at the reviewer's fetch, seven by the time we fixed it -- and the first draft of this bullet said "seven"
+  for the wrong coordinate, the same disease)
   merge and is linear, so `HEAD^2` is no revision at all. The commands had been run -- on the day they were written,
   when the tip still *was* the merge. Pattern that fixes it: derive it once (`MERGE=$(git log --merges -1 --format=%H
   <branch>)`), use `$MERGE^1` / `$MERGE^2` after that, and publish `git rev-list --count $MERGE..<branch>` so "the tree

@@ -431,8 +431,9 @@ whose merge commit is **`7d95e648`**, parents `ddc4d72d` + `412f287c` — rather
 reason: a rehearsal is undoable, and `develop` is what other people clone.
 
 **Round three corrected the name; the reviewer is right.** It stopped being a rehearsal the moment work kept landing on
-top of it. `rehearsal/merge-a-b` is the **de-facto merged line**, and the merge now sits **seven commits below a linear
-tip** — so nothing about that merge is reachable from the tip with `HEAD^2`. That is not a nitpick: it is precisely how
+top of it. `rehearsal/merge-a-b` is the **de-facto merged line**, and the merge sits **some commits below a linear
+tip** — a number this file deliberately stops hard-coding, because writing it down is how the previous draft went
+stale (`git rev-list --count 7d95e648..rehearsal/merge-a-b`: 3 at the reviewed tip, 7 at the Appendix A fix) — so nothing about that merge is reachable from the tip with `HEAD^2`. That is not a nitpick: it is precisely how
 a command that fails on the branch it documents ended up in the appendix whose entire job is trust (§10.2). Pin by SHA.
 
 - **One conflicted file, not four.** `.gitignore` and `docs/internal/panelizer-progress.md` auto-merged (both sides
@@ -655,8 +656,12 @@ It is our own failure class, in the one artifact that must never be wrong, so it
      precise unit confusion this review cycle had just spent two rounds eliminating, still standing in our own
      reproduce block, unlabelled.
   3. Three rows of Appendix B were pasted twice.
-* **The branch name, accepted:** §8.2 now says what the branch *is* — the de-facto merged line, merge seven commits
-  below a linear tip — instead of retelling how it was made.
+* **The branch name, accepted:** §8.2 now says what the branch *is* — the de-facto merged line, merge a growing
+  number of commits below a linear tip — instead of retelling how it was made.
+* **And the fix caught itself red-handed:** the first draft of that very correction said “seven commits below”,
+  which the commit shipping it turned into eight, and `AGENTS.md` mis-stated the *reviewer’s own fetch* as seven
+  when it was three. A count that the document’s own commit can invalidate must be **computed** or pinned to a named
+  coordinate — the same rule as a golden that names a test, one level up. Grep for numbers like this before pushing.
 
 ### 10.3 One finding of theirs that does not hold, offered as a two-way lesson
 
@@ -713,7 +718,8 @@ for t in test_panelizer test_gerberpreview test_peviewlayermap test_peunits test
 # 3. the merge: two blessed lines, one tree, 18 suites
 #      published for review: git fetch landracer && git switch -c review landracer/rehearsal/merge-a-b
 #      develop deliberately untouched at 28bf1848.
-#      THE PUBLISHED TIP IS LINEAR. The merge is SEVEN COMMITS BELOW it: the branch is the de-facto merged
+#      THE PUBLISHED TIP IS LINEAR and the merge is NOT at it -- count it with the rev-list below (3 at the
+#      reviewed tip 10388bac, 7 at this fix, +1 per commit since). The branch is the de-facto merged
 #      line, not a rehearsal (see §8.2, §10.2). Pin the merge by SHA -- a HEAD-relative command rots the
 #      instant anything lands on top, which is the defect round three caught in this very appendix.
 #      Everything below is SHA-pinned and was re-executed at tip 5d74f175 on 2026-12-29.
@@ -721,7 +727,9 @@ MERGE=$(git log --merges -1 --format=%H rehearsal/merge-a-b)      # -> 7d95e648.
 git rev-parse --short $MERGE^1 $MERGE^2                     # ddc4d72d 412f287c
 git diff --name-only $MERGE^1 $MERGE | wc -l                # 104 files (the PE line arriving)
 git diff --name-only $MERGE^2 $MERGE | wc -l                #  22 files (the panelizer line arriving)
-git rev-list --count $MERGE..rehearsal/merge-a-b            #   7 commits landed on top of the merge
+git rev-list --count $MERGE..rehearsal/merge-a-b            #   N commits on top of the merge
+#   Do not hard-code this one: this appendix once published a literal 7 that the commit
+#   adding the comment had already invalidated.
 git ls-remote --heads landracer refs/heads/fix/panelizer-truth    # ddc4d72d... -- it IS pushed
 #   Explicit ref name, not a glob: 'refs/heads/*panelizer*' also returns
 #   feature/panelizer-gerber-v2-on-develop (3ed9de67) and pr/panelizer (3f29babc), neither of which is
