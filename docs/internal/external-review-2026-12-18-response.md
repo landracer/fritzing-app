@@ -66,7 +66,9 @@ runner-reported passes / 0 failures, all 18 suites green.** Per suite: `test_pes
 **87** (89), `test_pealign` **24** (26), `test_panelizer` **15** (17), `test_peunits` **11** (13),
 `test_peviewlayermap` **9** (11), `test_gerberpreview` **8** (10), `test_peviewwriter` **6** (8), `test_pedfault`
 **5** (7). The delta is exactly +6 functions — the six goldens, nothing else added and nothing removed. Every one of
-them was mutation-tested; two of them found shipped bugs (§9.2, §9.3).
+them was mutation-tested; two of them found shipped bugs (§9.2, §9.3). **Round four adds two more** — the
+`confirmClose` pair of §11.1 — taking the tree to **255 test functions / 273 runner-reported passes**, with
+`test_pesvgeditor` at 90 (92).
 
 - **This file is itself the pattern you flagged — and it has now been promoted.** It was written untracked at the
   repo root, which is the sin; it now lives at `docs/internal/external-review-2026-12-18-response.md`, committed, for
@@ -544,6 +546,9 @@ matches and sees the wrong thing. `case 'S'` had no test because **nothing in ei
   20,0` next to both candidate expansions: the fixed reading is **byte-identical to Qt (0 differing pixels, identical
   ink)**; the shipped reading differs by **20,218 pixels**. Same discipline as the arc bug, whose lesson is already in
   `AGENTS.md`: a spec-faithful re-implementation must be diffed against Qt, not against the paragraph.
+  **Round four added the same proof through the shipped render path** — a fixed-vs-mutant pixel diff of a real
+  part in the running app, with schematic/pcb as a zero-difference control (§11.3) — and re-derived the two
+  figures above with a proper `d=` attribute parser, which reproduced 1,909 / 70,356 and 9 / 215 exactly.
 
 ### 9.3 Defect two: a typed edit did not mark the part dirty, so closing lost it
 
@@ -562,8 +567,12 @@ bool isDirty() const { return m_dirty || m_model.dirty(); }
 Typed edits raise the undo stack's flag (`PEUndo::push`); out-of-band raw-DOM writes raise `m_dirty`
 (`reloadFromDocument` / `recordLinkAuthoring`); `saveToPath` clears both. Both clears are now load-bearing —
 deleting **either** one fails `save_roundTripsThroughDisk`, which is why the golden deliberately contains one of each
-kind of unsaved change. No existing golden had to be rewritten: the no-op goldens assert clean, and a no-op pushes
+kind of unsaved change. No existing golden needed rewriting: the no-op goldens assert clean and a no-op pushes
 nothing, so the union stays false for them.
+
+**Superseded in part by §11.1:** this fixed the getter while `confirmClose()` — the gate `closeEvent` actually
+consults — went on reading `m_dirty`, so the data loss survived. The code above is right; the claim that it closed
+the bug was not.
 
 ### 9.4 Item 12, closed on your condition rather than ours
 
@@ -601,11 +610,11 @@ instead of going vacuous).
   not run end to end.
 * `.fzpz` package round-trip (item 9), `.fzp` dirty flag (item 1), duplicate-first prompt (item 2), ruler chrome under
   artwork (item 11), gerbv corpus (item 6), and the rest of the list are unchanged.
-* **Verification limit, stated plainly:** the changed app translation units compile (`release/pemainwindow.o` and the
-  PE/engine objects build clean), and all 18 suites pass, but the application binary was **not relinked and not
-  GUI-driven** in this slice — our app build trees were a day stale and the full relink was not finished here. So the
-  new status-bar sentence and the corrected close prompt have **not been seen on screen**; that is the next check, and
-  we are not claiming it.
+* **Verification limit: closed in round four, and it was not clean.** The application was rebuilt from the pushed
+  tree (`qmake6 ../phoenix.pro && make`, 482 objects, exit 0) and driven on a real X display; the close prompt was
+  watched appearing and the `S` fix was watched changing pixels (§11.2, §11.3). Driving it is what found that the
+  close-prompt fix in §9.3 had not actually fixed the prompt. The status-bar undo-steps sentence is still the one
+  §9 change we have not seen on screen — for a finished part the batch has nothing to report, so it prints nothing.
 
 ---
 
@@ -696,6 +705,101 @@ break.
 
 ---
 
+## 11. Round four: the live verification, and the fix that was not
+
+You made “we did not relink or GUI-drive the app” the honest limit of §9.6, and it cost us the last point of the A.
+Closing it on 2026-12-30 paid for itself immediately: **the `isDirty()` fix in §9.3 was incomplete, and not one golden
+in the tree could have told us.**
+
+### 11.1 The defect the golden could not see
+
+§9.3 fixed the getter — `isDirty()` became `m_dirty || m_model.dirty()` — and named `confirmClose()`’s
+`if (!m_dirty) return true;` as the place where the stale flag cost the user an edit. **The fix changed the getter and
+left the gate.** `confirmClose()` went on reading `m_dirty` directly, so after a numeric edit the editor truthfully
+reported `isDirty() == true` — exactly what `save_roundTripsThroughDisk` asserts — while closing the tab still threw the
+edit away without a word. The user-visible bug survived the change that claimed to close it, and it survived a green
+suite, because every golden we had written asked the *getter*.
+
+Fixed: `confirmClose()` now gates on `isDirty()`, with the near-miss recorded in the comment above the line. Two new
+goldens, mutation-tested:
+
+* `confirmClose_promptsAfterTypedEdit` asserts that closing **raises a dialog at all**. `QMessageBox::question` runs a
+  nested event loop, so a posted zero-timer can inspect `QApplication::activeModalWidget()` from inside it — the only
+  way a headless test can observe “was a human asked?”. The flag is held by `QSharedPointer`, not captured by
+  reference: when no dialog appears the call returns immediately and the timer would otherwise write into a dead stack
+  frame.
+* `confirmClose_staysSilentWhenClean` pins the opposite over-correction (always asking). It **survives MUTANT-A**,
+  which is the evidence that it pins something different from its sibling rather than restating it.
+
+**The rule worth keeping: when you correct a flag, grep for its consumers.** A getter and the gate that bypasses it are
+two separate bugs, and only the second is the one the user can feel.
+
+### 11.2 The live A/B, on a real window
+
+`PE_BENCH_DIRTY` (env-gated, the same idiom as `PE_BENCH_HIGHLIGHT`) opens the editor on a part, selects a leaf with
+the **production hit test** (`handlePress`, what a canvas press calls) and moves it through the **one numeric write
+path** the status-bar X/Y fields use (`setSelectedBox`). It deliberately never calls `confirmClose()` and never closes
+anything: the harness sends a real `_NET_WM_DELETE_WINDOW` — what clicking the window’s X sends — and waits for a
+window carrying `_NET_WM_STATE_MODAL`.
+
+| | fixed binary | MUTANT-A — the gate as it shipped |
+|---|---|---|
+| probe (identical in both) | `sel=body moved=1 x 8.563 → 11.063 dirty1=1 stillselected=1` | identical |
+| WM close on “220 Ω Resistor” | modal **“Unsaved changes”** (372×102 px); Escape → part stays open, edit preserved | **no prompt; window closed; edit discarded** |
+| suite | `test_pesvgeditor` 92 pass | `confirmClose_promptsAfterTypedEdit` **fails**; the clean-case golden still passes |
+
+One part, one probe, one differing line. Restoring the source and rebuilding re-showed the prompt, which is what makes
+the restore part of the measurement rather than an assumption.
+
+### 11.3 The `S` fix, seen through the shipped render path
+
+`PE_BENCH_SHOTS` grabbed every view of `screwshield-v15.fzp` (897 `S` commands in its breadboard svg) from the fixed
+binary and from MUTANT-B (the swapped argument pairs restored), and we diffed the **ring-off** pair so the highlight
+chrome cannot be the difference. Both runs report identical per-tab zoom — 1.1084 / 7.1181 / 2.5704 / 1.4895 — so the
+frames are pixel-comparable rather than merely similar.
+
+| view | differing px | `S`/`s` in the svg that view renders |
+|---|---|---|
+| Breadboard | 3,704 (0.84 %) | 897 |
+| Icon | 5,335 (1.21 %) | the same file — this fzp’s `icon` layer points at the breadboard svg |
+| Schematic | **0** | 0 |
+| PCB | **0** | 0 |
+
+The two zero rows carry the argument: they show the change is surgical rather than a blanket repaint, and they were
+predicted from the sources before the diff was run.
+
+**A correction we refused, which matters more than the table.** Re-deriving the blast radius for this section, our
+first recount came out 4,271 files / 41,540 commands — flatly contradicting the published 1,909 / 70,356. The published
+figure was right and the **new method was wrong**: `re.findall(r'd="…"')` also matches the tail of `id="…"`, so it had
+been counting letters in layer names. With a real attribute boundary and the path-command alphabet, the published
+figures reproduce exactly — **1,909 files / 70,356 `S`/`s`, 9 files / 215 `T`/`t`**. Its sibling trap in the same script
+was `re.match(r'\.svg$')`, which matched no files at all and cheerfully reported a clean scan of nothing. A
+“correction” from a broken probe is worse than no recheck, because it arrives wearing the authority of having been
+measured.
+
+### 11.4 Performance after the fixes, with the control run
+
+Warm (round 3 of 3) on the screwshield — 1,351 items, 364×411 units: breadboard 159 ms, icon 179 ms (it renders the
+breadboard svg), schematic 7, pcb 7, metadata 6, connectors 22, links 27; six heartbeat gaps of 390–651 ms across the
+walk. Same binary, same walk, the guardrails baseline part (`sparkfun-connectors-rj45-8-pth-fix2.fzp`, 156 items):
+**0 gaps**, repaints 2–19 ms, pcb 3 ms — reproducing the documented baseline, which is why we report the screwshield
+numbers as part size rather than as a regression. No claim comes from the cold round alone: cold on the big part showed
+four gaps (351–837 ms) inside the first five seconds, and a cold walk is not comparable to a warm one.
+
+### 11.5 Limits of this round, stated before you ask
+
+* The probe drives the tab that loads first (Breadboard). The close path is per-window and iterates every editor, but
+  per-tab versions of the edit are not scripted.
+* The modal is asserted by **existing** (a `_NET_WM_STATE_MODAL` window appears; Escape/Cancel keeps the part open). We
+  measured its geometry and colour count, and did not OCR its button labels — so “the dialog offers Save / Discard /
+  Cancel” rests on the source line, not on the screenshot.
+* One part for the close case, one for the geometry case. The 1,909-file figure says how wide the `S` surface is; we
+  rendered one of them.
+* Unchanged and still open: the per-instance `.fzz` **emit boundary** is code-read rather than run, and the
+  arrange-canvas preview defect of §4a is untouched.
+
+---
+
 ## Appendix A — reproduce everything claimed here
 
 ```sh
@@ -753,7 +857,7 @@ git ls-remote --heads landracer refs/heads/fix/panelizer-truth    # ddc4d72d... 
 ./build-merged/test_peengine/test_peengine -platform offscreen 2>&1 \
   | grep -c '^PASS   : [A-Za-z]*::[a-zA-Z_0-9]*()'          # 89 runner -> 87 functions
 #     sum the 9 QtTest suites (test_peviewwriter takes NO -platform arg):
-#     88+87+24+15+11+9+8+6+5 = 253 functions / 271 runner passes -- see §0 and §9.1
+#     90+87+24+15+11+9+8+6+5 = 255 functions / 273 runner passes -- see §0, §9.1 and §11.1
 #     The invariant is PASS-lines minus 2, and it holds WHETHER OR NOT the class declares the pair: verified
 #     at this tip on the two suites that DO declare initTestCase -- test_pealign 26 -> 24, test_peunits
 #     13 -> 11. Counting 'void' declarations in the source is what does not work (see item 1 above).
@@ -768,6 +872,21 @@ python3 docs/internal/check-doc-goldens.py
 ROOT=$(git rev-parse --show-toplevel)
 PE_BENCH_FZP=$ROOT/parts/core/sparkfun-connectors-rj45-8-pth-fix2.fzp \
 PE_BENCH_TABS=/tmp/bench.txt PE_BENCH_ROUNDS=1 $ROOT/build/Fritzing   # per-tab repaint ms + GAP/MODAL lines
+#   Control for that sentence: the same walk on the guardrails baseline part must show 0 GAP lines
+#   and single-digit repaints (measured: 2-19 ms, pcb 3 ms, RJ45 @156 items).
+
+# 5. the two LIVE checks of §11 -- both need an X display, so run them detached and read the log after;
+#    a foreground GUI run dies on a harness timeout and leaves an orphan process behind.
+# 5a. close-prompt A/B: the probe makes one numeric edit via handlePress + setSelectedBox, then the
+#     harness sends a real WM close request and looks for a _NET_WM_STATE_MODAL window.
+#     Pick the parts-editor window BY TITLE: the app also opens a blank sketch window, and that one is
+#     bigger and legitimately closes without asking -- measuring it 'proves' the bug is back.
+PE_BENCH_FZP=$ROOT/parts/core/resistor.fzp PE_BENCH_DIRTY=/tmp/dirty.log \
+  FRITZING_UNATTENDED=1 $ROOT/build/Fritzing &      # then: wmctrl -i -c <pe-window-id>
+# 5b. geometry A/B: capture every view twice (fixed build, then the mutant build) and diff the _off pair.
+#     Both runs must report the SAME zoom per tab or the diff means nothing.
+PE_BENCH_FZP=$ROOT/parts/core/screwshield-v15.fzp PE_BENCH_TABS=/tmp/b.log PE_BENCH_ROUNDS=1 \
+  PE_BENCH_HIGHLIGHT=1 PE_BENCH_SHOTS=/tmp/shots FRITZING_UNATTENDED=1 $ROOT/build/Fritzing
 ```
 
 ## Appendix B — refs

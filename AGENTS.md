@@ -423,8 +423,46 @@
 > tail, and the honest repair was `git checkout HEAD -- <test file>` plus re-inserting the two blocks I had
 > snapshotted first — snapshot before any checkout, even of a test file, and prove the diff is additions-only
 > afterwards (195 insertions, 0 deletions). (6) **Recompute aggregates from per-suite numbers**: the
-> reconciled totals are **253 test functions / 271 runner passes** (was 247/265, +6 new goldens), and my first
-> script's 246 was simply `test_peviewwriter` falling into the bare-Boost loop and out of the sum.
+> reconciled totals were **253 test functions / 271 runner passes** (was 247/265, +6 new goldens), and my first
+> script's 246 was simply `test_peviewwriter` falling into the bare-Boost loop and out of the sum. **Round four put
+> the tree at 255 / 273** (the `confirmClose` pair), and it also found that the round-three `isDirty()` fix had not
+> fixed the close prompt -- see the round-four block below.
+>
+>
+> **Round-four meta-lessons (GUI-verify the fix; the flag fix was not a fix).** The reviewer's last outstanding condition
+> was "relink and GUI-drive it", and doing so found a live bug that the round-three work had *claimed* to close.
+> (1) **Correcting a flag is not correcting its consumers.** `isDirty()` became `m_dirty || m_model.dirty()`, while the
+> gate `closeEvent` actually calls -- `PESvgEditor::confirmClose()` -- went on reading `m_dirty` directly. A numeric edit
+> dirtied the model, passed `save_roundTripsThroughDisk` (which asserts the getter), and still closed the tab without a
+> word. Fixed by gating on `isDirty()`; pinned by `confirmClose_promptsAfterTypedEdit`, which asserts a dialog
+> **appears** (a `QMessageBox` runs a nested event loop, so a posted zero-timer can read
+> `QApplication::activeModalWidget()` from inside it; keep the flag in a `QSharedPointer` or a late timer writes into a
+> dead stack frame), plus `confirmClose_staysSilentWhenClean`, which survives that mutant and so pins the opposite
+> over-correction. **Grep the consumers of any flag you correct, and assert at the consumer.**
+> (2) **A golden that asks the getter cannot see the gate.** Every suite stayed green across a shipped data-loss bug. The
+> pattern that closes the gap is an env-gated in-app probe driving production paths: `PE_BENCH_DIRTY` selects with
+> `handlePress` and moves with `setSelectedBox`, and then the *harness* sends a real `_NET_WM_DELETE_WINDOW` and looks for
+> `_NET_WM_STATE_MODAL`. The probe must not call the thing under test or close its own window -- a probe that prompts
+> itself proves nothing.
+> (3) **Pick the parts-editor window by TITLE.** The app also opens a blank "Untitled Sketch.fzz - Fritzing" window that
+> is larger and correctly closes without asking; selecting the biggest window closed that one and made the fixed binary
+> look broken. The PE title is the part name ("220 Ω Resistor"), and `wmctrl -lpG`'s title begins at field 9, not 8 (8 is
+> the host) -- the same off-by-one handed the wrong window twice.
+> (4) **Detach GUI runs.** A foreground GUI verification exceeds the shell tool's ~30 s cap, gets killed mid-run, and
+> leaves an orphaned app holding windows that pollute the next measurement: use `setsid nohup ... &` and read the log
+> afterwards, and clean up by numeric PID with a `[b]uild-verify/Fritzing` bracket class so the pattern cannot match your
+> own shell.
+> (5) **Re-derive a number with a sound method, or not at all.** Re-measuring the `S` blast radius gave 4,271 files /
+> 41,540 commands, contradicting the published 1,909 / 70,356 -- because `re.findall(r'd="..."')` also matches the tail of
+> `id="..."`, so it had been counting letters in layer names; the same script's `re.match(r'.svg$')` matched zero files
+> and reported a clean scan of nothing. With a real attribute boundary and the path-command alphabet, 1,909 / 70,356 and
+> 9 / 215 reproduce exactly. A "correction" from a broken probe is worse than no recheck: it arrives wearing the
+> authority of having been measured.
+> (6) **An A/B needs a zero row.** Diffing fixed-vs-mutant captures of `screwshield-v15.fzp` (897 `S` commands) gave
+> breadboard 3,704 differing px and icon 5,335 -- and **0 px** on schematic and pcb, whose svgs contain no `S` at all (this
+> fzp's icon layer points at the breadboard svg, which is why icon moves too). The zeros were predicted from the sources
+> before the diff ran, and they are what make the non-zeros read as "surgical change" rather than "the rebuild shifted
+> everything". Pin the same zoom in both captures or the comparison is noise.
 >
 >
 > The self-paint / sole-renderer / integration-plan docs below are **historical** — they describe the
@@ -1247,6 +1285,12 @@ a whole session because of it. On `fix/panelizer-truth` (pre-merge) `auto.pro` l
   mirror mistake -- a `# comment` after a trailing backslash silently kills the continuation). The two-way lesson: when checking a claim against a doc, **grep the file's wording, not your
   paraphrase** -- this file says "runner total = **test** functions + 2", so searching for "runner total = functions +
   2" produces a false gap that reads like a finding.
+- **When you correct a flag, grep for its consumers and assert at the consumer.** `PESvgEditor::isDirty()` was fixed
+  to union in the model's dirty bit while `confirmClose()` -- the gate `closeEvent` consults -- kept reading the raw
+  member, so a numeric edit was discarded on close with no prompt and all 18 suites stayed green. The golden that
+  catches this shape asks whether a *dialog appeared*, not whether a getter returned true (see §11.1 of
+  `docs/internal/external-review-2026-12-18-response.md`). Corollary: a claim of the form "fixed X, therefore the
+  user sees Y" is not finished until something has driven Y.
 - **Grep for a constant in BOTH cases before claiming a behaviour is untested.** `grep 'fdde68' tests/` finds nothing
   and the nested-copper recolour looks unpinned; the tests spell it `#FDDE68`. Case-sensitive greps produce false
   gaps, which are worse than no gaps because they read like findings. Break the line you fixed, rebuild, and
