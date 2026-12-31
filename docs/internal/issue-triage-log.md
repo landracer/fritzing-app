@@ -13,6 +13,134 @@
   design, not a bug).
 - Link the mechanism/anchor file+lines so a future reopen starts warm, not cold.
 
+## 2026-12-31 — The same rotation bug we fixed for #4351 was also in our OWN two other fab writers
+**Disposition:** `FIXED` (2 more writers, 3 sign errors) — `src/svg/fabexporter.cpp`, `src/ipc/ipc_d_356.cpp`, + a new guard golden.
+
+**Suspected:** nothing — this was found by the guard, not by a report. After fixing the rotation in
+`GerberGenerator::exportPickAndPlace` I wrote `noFabWriterDerivesRotationOutsideThisUnit`, a slot that
+scans the shipped fab writers for a hand-rolled `atan2` over a transform's first column. It failed on
+its first run, on a file I had not looked at.
+
+**Found.** The bug is not "the pick-and-place writer computes the angle wrong"; it is **a frame mismatch
+between two columns of the same file**: the X/Y columns are deliberately mirrored in Y (`boardBottom - y`,
+because Gerber/CPL/IPC are math-positive Y-up) while the angle column is the scene's clockwise `atan2(m12,
+m11)`. A mirror negates an angle, so every rotated part is reflected. That shape had been copied — by
+comment-sanctioned imitation, the old code literally says `// from GerberGenerator::exportPickAndPlace` —
+into:
+1. **`FabExporter`'s panelizer CPL writer** (`production/cpl/<project>_cpl.csv`, header `Rotation`, the file
+   our fab-upload path generates): one sign error, plus a **second** one downstream — the panel placement
+   code did `rot += 90` for a board pre-rotated CCW 90°, which is adding a counter-clockwise quarter turn
+   to a clockwise-measured number. The two half-cancelled, so the panelised file was wrong in a way that
+   looked plausible in review.
+2. **`ipc_d_356.cpp`** — whose variable is named `ccw_angle`, next to a comment stating Y is mirrored.
+
+Neither writer had any rotation test, which is why both survived.
+
+**Fix.** Both call sites now call the one implementation, `PickAndPlace::rotationDegrees` (negate into
+the exported frame, wrap to [0,360), snap near-zero at both ends of the circle). The panel `rot += 90` is
+kept and is now correct, with a comment saying that its correctness depends on the convention. The known
+mirrored-transform limitation is restated at each site rather than silently inherited: an angle cannot
+describe a mirrored part and the format has no chirality column.
+
+**Proof, and the part worth keeping.** The guard golden fails when a hand-rolled rotation returns
+(mutant M8: `src/ipc/ipc_d_356.cpp derives a placement angle by hand: atan2(transform.m12`), and it had to
+be made **comment-aware** first — on its first run it matched the explanatory comment that quotes the bad
+expression. A guard that cries wolf on English is a guard that gets deleted, so prose is stripped before
+matching. It also hard-fails rather than `QSKIP`-ing when the repo root is not found: a silently opted-out
+guard is the trap this repo has already been bitten by, and building outside the repository is not a
+supported configuration (AGENTS.md 3).
+
+**Generalisable rule:** when you fix a bug that is really a *contract* between two columns of an output
+format, do not stop at the reported call site — grep every writer of that format, and then land a test
+that fails if anyone re-derives the rule. Three of these four bugs were the same two lines copied twice.
+
+**Anchors.** `PickAndPlace::rotationDegrees` (`src/svg/pickandplace.cpp`); call sites
+`src/svg/gerbergenerator.cpp::exportPickAndPlace`, `src/svg/fabexporter.cpp::collectPlacedParts` (+ the
+`rotated90` branch of the CPL writer), `src/ipc/ipc_d_356.cpp::electricalTestRecordFor`; guard golden
+`noFabWriterDerivesRotationOutsideThisUnit` (`tests/auto/test_pickandplace/test_pickandplace.cpp`).
+
+---
+
+---
+
+## 2026-12-31 — Pick-and-place file: wrong rotation sign, THT marked SMT, SMD parts missing (#4351 #4353 #4355)
+**Disposition:** `FIXED` (three real bugs) — `src/svg/pickandplace.{h,cpp}` (new), `src/svg/gerbergenerator.cpp`,
+new suite `tests/auto/test_pickandplace`. Carried the same week as the simulator crash fix (#4344).
+
+**Suspected:** upstream filed all three on 2026-12-30 with three PRs by the same author (krperry,
+#4352/#4354/#4356). Our tree is based on the same commit those PRs patch, so the question was not
+"did upstream break it" but "do we still have it" — and content-wise we did, line for line.
+
+**Found.** `GerberGenerator::exportPickAndPlace()` emitted the raw scene angle
+(`atan2(m12,m11)`) into the `Rotation` column while the same function already mirrors the Y axis for
+the *coordinates* (`bottomLeft.y() - loc.y()`); a mirror negates an angle, so every rotated part was
+reflected about X on the placement machine, and the emitted range was (-180,180] when the file's own
+header comment promises "Rotation in degree (0-360, math. pos.)". **The header and the code were the
+same bug's two halves** — a spec sitting in a string literal that nothing tested. `checkMountTechnology()`
+answered "what package is this" from the package *name* only and fell through to `return "SMT"`, so a
+through-hole part with an unrecognised package string was exported as surface-mount (a reflow oven
+waiting to happen). And parts were listed on `ItemBase::hasConnectors()`, which reads the item's own
+cached connector items — a part whose pins all live on the other copper layer therefore reported
+nothing and was silently dropped from the file.
+
+**Fix.** All three decisions moved into a pure QtCore unit, `PickAndPlace`, because `gerbergenerator.cpp`
+cannot be linked headlessly (it pulls `QSvgRenderer` + the sketch widgets + the item graph). The unit
+owns the rotation conversion, the mount-technology decision, the listing predicate, the `Row` type with
+its column order, the sort order, and the file header itself — so the promise the header makes and the
+numbers written under it can no longer drift, and a golden can assert one against the other. What stays
+in `GerberGenerator` is the scene-graph question (`pinCoverage()`): `onBoard` = a connector realized in
+the PCB view; `everyPinPlated` = every connector carries copper on both Copper0 and Copper1. A part with
+no package at all stays `MANUAL` rather than being guessed at, per the repo rule about invented
+defaults.
+
+**Proof.** 14 test functions (`test_pickandplace`, GUILESS, core+gui only) and **7/7 mutants killed, each
+by its own golden**: drop the negation (2 tests), disable the near-zero snap (1), default an unknown
+package to SMT (1), ignore the THT package name (1), guess a missing package (1), list everything (1),
+drop the sort tie-break (2, including a golden that pins the 24-row file order verbatim). Two of the
+goldens caught mistakes of mine on the way: the near-zero guard I first wrote was **dead code** (after
+`fmod` the residue of a hair-off-zero angle lands just above 0, not just below 360), and my first
+expectation for the sort order assumed THT-before-SMT when the comparator has always sorted the labels
+alphabetically. Both were the test being right and the prose being wrong.
+
+**Not closed.** A mirrored transform (negative determinant — a bottom-side part) has no honest single
+angle and the format has no chirality column; `mirroredTransformPinsItsKnownLimitation` pins today's
+value (the direction of the part's local +x) so nobody changes it blind. Closing it needs a real board
+measured against real fab data. The `pinCoverage()` wiring is covered by the application build and by
+reading, not by a headless test — the follow-up is a `-ftesting` probe that exports a real board and
+diffs the file.
+
+**Anchors.** `PickAndPlace::rotationDegrees` / `mountTechnology` / `listsInFile` / `fileHeader` /
+`sortRows` (`src/svg/pickandplace.cpp`); `pinCoverage()` + the call sites
+(`src/svg/gerbergenerator.cpp::exportPickAndPlace`); goldens in
+`tests/auto/test_pickandplace/test_pickandplace.cpp`.
+
+---
+
+## 2026-12-31 — Simulator aborts the application on a sketch with nothing to simulate (#4344)
+**Disposition:** `FIXED` — `src/simulation/simulator.cpp`, guard only.
+
+**Suspected:** upstream #4344 (2026-11-08) reports Fritzing dying when *Run Simulation* is pressed on
+a sketch with no simulatable parts; PR #4345 (nine lines) and PR #4347 (36 KB) both propose fixes.
+
+**Found.** `Simulator::simulate()` built the netlist, and if nothing in the sketch contributed,
+handed ngspice an empty circuit with the default `.option interp`. ngspice aborts inside the library
+("There are no vectors currently active") and Fritzing loads it **in-process**, so the abort is the
+application's abort. Nothing upstream of it guards on an empty `rawItemBases`.
+
+**Fix.** Take #4345's shape: return before ngspice is asked, log
+`No parts to simulate, skipping ngspice`, and grey out the non-simulatable parts so the user sees why
+nothing happened. Declined #4347 — it rewrites 291 lines of `simulate()` including the transient path
+this fork has its own work in; revisit if that fork is rewritten.
+
+**Verification, honestly bounded.** Compiles and links into the application. **No headless golden is
+possible**: the bug is an abort in an in-process library, so driving it for real would take the test
+binary with it. Manual check that is the actual claim: open a sketch of nothing but wires/connectors,
+press simulate, expect a message and a still-running application.
+
+**Anchors.** `Simulator::simulate()` just after `m_itemBases` is populated
+(`src/simulation/simulator.cpp`); `removeSimItems()` / `greyOutNonSimParts()`.
+
+
 ---
 
 

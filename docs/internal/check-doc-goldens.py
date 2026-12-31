@@ -36,6 +36,11 @@ DEFAULT_DOCS = [
     "docs/design/pe-engine-rewrite.md",
     "docs/design/pe-performance-guardrails.md",
     "docs/internal/pe-qa-checklist.md",
+    # Added 2026-12-31: these two cite golden names in the present tense ("pinned by X"), which is
+    # exactly the shape of claim this probe exists to keep honest. A doc that names a test nobody
+    # wrote is the reason the probe was built, so new present-tense docs join the list.
+    "docs/internal/upstream-sweep-2026-12.md",
+    "docs/internal/accessibility-4350-assessment.md",
 ]
 
 

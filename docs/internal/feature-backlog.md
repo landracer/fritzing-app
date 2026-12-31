@@ -8,6 +8,15 @@
 
 | PR | title (short) | kind | upstream state | vs develop | my read |
 |----|---------------|------|----------------|-----------|---------|
+| **#4350** | **accessibility** (Ken Perry) — keyboard/AT breadboard, speech, part maker | feature | branch `accessible-breadboard`, active | base = upstream tip (2026-07-17) | 114 files, +16,274/**−61**, own tests. **PLAN APPROVED-FOR-REVIEW, not landed** — see `accessibility-4350-assessment.md` (S0→S7) |
+| **#4352 / #4354 / #4356** | pick-and-place: rotation sign, THT marked SMT, parts missing | fix-set | open, no tests | clean (base = our base too) | **ACCEPTED & RE-DERIVED 2026-12-31** as `src/svg/pickandplace.*` + `test_pickandplace` (13 goldens, 7/7 mutants) — see §"the CPL trio" |
+| **#4345** | do not run ngspice on an empty circuit | tiny fix | open | clean | **ACCEPTED 2026-12-31** — guard only (upstream #4344 crash); no golden possible, see triage log |
+| **#4347** | simulation error handling + validation | fix-set | open | overlaps our sim fork | **DECLINED on size** (291 lines of `simulate()`); revisit if that fork is rewritten |
+| **#4343** | **WebAssembly** build for web hosting | infra | open, 4 comments | unknown vs Qt6 | interesting and orthogonal; no wasm toolchain here to verify — **watch** |
+| **#4348** | openSUSE **Qt5** install instructions | docs | open | — | **SUPERSEDED**: our `INSTALL.txt` documents Qt6 per-distro incl. openSUSE |
+| **#3942** | drag bendpoints of 4+ wires (fixes #3006) | fix | open, 7 comments | 3 files, small | not content-reviewed yet; cheap, **BACKLOG** |
+| **#3967** | "In reference to Issue #3767" | fix | open, 0 comments | 3 files | title tells you nothing; **BACKLOG — needs reading** |
+| **#4017** | "Fix leaks" | fix | open, 0 comments | 3 files, 2023 | no evidence attached; **re-derive if a leak is reported** |
 | **#4329** | breadboard **CSV import** w/ column mapping | feature | draft, MERGEABLE | clean | clean + self-contained; top candidate if you want CSV ingest |
 | **#4323** | breadboard **autorouter** | feature | draft, CONFLICTING | needs rebase | **ACCEPTED & ported** — quality was high enough that we re-derived it onto the Qt-6 line (see §10) |
 | **#4076** | **AC/transient sim** (oscilloscope) | feature | draft, CONFLICTING | rebase + parts PR | large, coupled to a *parts* PR; overlaps our sim fork |
@@ -28,6 +37,47 @@
 ---
 
 ## Per-PR detail
+
+### The pick-and-place trio #4352 / #4354 / #4356 (krperry) — **ACCEPTED & RE-DERIVED** (2026-12-31)
+
+Three PRs for three bugs in the centroid/`Pick and Place` file, filed with issues #4351/#4353/#4355 on
+2026-12-30. All three were real in our tree too (their base is our base). We did **not** cherry-pick:
+the repo rule is that a patch to a subsystem we have restructured gets re-derived, and none of the three
+ships a test. What landed instead is the same behaviour as a pure QtCore unit — `PickAndPlace` owns the
+rotation conversion, the mount-technology decision, the listing predicate, the column contract, the sort
+order and the file header — plus `tests/auto/test_pickandplace` (13 functions) where **all 7 mutants are
+killed by their own golden**. Ken's fixes shipped no coverage; ours does, and his authorship is credited
+in the commit messages and in `issue-triage-log.md`.
+
+One thing his patches do not settle either: a mirrored (bottom-side) transform has no honest single angle
+and the format has no chirality column. That is pinned as a known limitation rather than guessed at.
+Details: `upstream-sweep-2026-12.md` §3 and the triage-log entry for #4351/#4353/#4355.
+
+### #4350 — Accessibility (krperry) — **REVIEWED; slice plan, nothing landed yet**
+
+The largest and best-engineered external contribution aimed at this project, and the one the upstream
+maintainer has told the author he will not review ("impossible to review 16k lines"; his counter-proposal
+is to rebuild it from the author's written spec). Measured shape of the branch: 54 of its 114 files and
+397 KB are one new self-contained subsystem behind its own `.pri`; it touches existing files on seams that
+already exist (**61 deleted lines total**); it is written against Qt's own accessibility bridge, not
+hand-rolled UIA; and it ships two wired test suites plus a 38 KB speech-regression harness that also runs
+a control copy to prove sighted behaviour is unchanged.
+
+That last point is the whole argument for taking it here: this fork is the side of the argument with a
+gate that goes red. Read `docs/internal/accessibility-4350-assessment.md` before replying to the thread —
+it contains the per-seam merge friction against our 74 commits on the same base, the honest statement that
+we cannot verify speech on this box (no JAWS/NVDA/Orca in the loop), and the two decisions that must be
+made rather than discovered (who is the acceptance tester; `boardarranger` vs our panelizer as *the* one
+placement engine).
+
+### #4345 / #4347 — empty-circuit ngspice abort (sadra-barikbin) — **ONE ACCEPTED** (2026-12-31)
+
+Upstream #4344: pressing *Run Simulation* on a sketch with nothing simulatable kills Fritzing, because
+ngspice aborts in-process on an empty circuit that still carries `.option interp`. #4345 is the nine-line
+"don't call it with nothing to simulate" guard — taken, with a log line and the parts greyed out so the
+user sees why nothing happened. #4347 rewrites 291 lines of `Simulator::simulate()`, including the
+transient path our own sim fork touches; declined on size, with a note to revisit deliberately rather than
+re-decline from a stale table row.
 
 ### #4323 — Breadboard auto placement + routing (justin-romano) — **ACCEPTED & PORTED**
 - **Scope:** 29 files, +6458/-21. New subsystem under `src/autoroute/breadboard*.cpp` (topology, placement

@@ -1153,6 +1153,15 @@ Top-level:
     + evidence. Read this before assuming a reported issue is a real bug.
   - `docs/internal/feature-backlog.md` — decision-grade triage of deferred upstream feature PRs (what we
     landed vs ditched, and why).
+  - **`docs/internal/upstream-sweep-2026-12.md`** — the standing disposition of the upstream backlog
+    (468 open issues / 41 open PRs) against this tree, tiered, each row naming the measurement behind
+    it. Regenerate the inventory with `bash docs/internal/upstream-sweep.sh` (it counts; it does not
+    decide). Re-run before any release and after any upstream activity — check with
+    `git rev-list --count 5aa56a51..origin/develop` whether there is any.
+  - `docs/internal/accessibility-4350-assessment.md` — upstream #4350 (Ken Perry's accessibility
+    branch) reviewed against our tree: what the 114-file/+16,274/−61 branch really is, the merge
+    friction per seam, and the S0→S7 slice plan. Read before answering that thread or touching
+    accessibility work; the one-placement-engine question in §5.3 is a decision, not a merge artifact.
 
 ## 3. Build & run (out-of-tree, always)
 
@@ -1228,12 +1237,18 @@ make -j"$(nproc)"
 ./test_pedfault/test_pedfault           -platform offscreen
 ./test_peengine/test_peengine           -platform offscreen
 ./test_pealign/test_pealign             -platform offscreen
+# test_pickandplace is also QTEST_GUILESS_MAIN (QtCore + QtTest, QTransform is Gui *math* and needs
+# no window system), so like test_peviewwriter it takes NO -platform arg. Run it bare:
+./test_pickandplace/test_pickandplace
 ```
 
-**18 suites** total (9 Boost + 9 QtTest) once the parts-editor line is merged in. Re-count from `auto.pro`'s
+**19 suites** total (9 Boost + 10 QtTest) as of 2026-12-31, when `test_pickandplace` (the pick-and-place
+file contract) was added. Re-count from `auto.pro`'s
 `SUBDIRS` every time rather than trusting any list — including the one above, and including a count carried
 forward in prose: `test_peengine` and `test_pealign` sat in `SUBDIRS` but off this list once, and went unrun for
-a whole session because of it. On `fix/panelizer-truth` (pre-merge) `auto.pro` lists **10**; a green run there is
+a whole session because of it. Prose elsewhere in this file says "18 suites green" — that was the count at the
+time it was written, not the current total; the same trap as trusting a carried-forward number. On
+`fix/panelizer-truth` (pre-merge) `auto.pro` lists **10**; a green run there is
 "green for everything that exists there", not "18 green" — say which you ran.
 
 - **Boost suites:** "no assertion failures were found" == pass (run bare, no `-platform offscreen`; that arg
@@ -1291,7 +1306,8 @@ a whole session because of it. On `fix/panelizer-truth` (pre-merge) `auto.pro` l
   catches this shape asks whether a *dialog appeared*, not whether a getter returned true (see §11.1 of
   `docs/internal/external-review-2026-12-18-response.md`). Corollary: a claim of the form "fixed X, therefore the
   user sees Y" is not finished until something has driven Y.
-- **Grep for a constant in BOTH cases before claiming a behaviour is untested.** `grep 'fdde68' tests/` finds nothing
+-- **When a bug is really a contract between two columns of an output file, fix every writer of that format and land a guard that fails if anyone re-derives the rule.** The pick-and-place rotation bug (upstream #4351) is the case study: the defect was mirrored-Y coordinates next to an un-mirrored `atan2(m12, m11)` angle, and that exact shape had been copied — with a comment saying `// from GerberGenerator::exportPickAndPlace` — into our own panelizer CPL writer and into the IPC-D-356 exporter, where nothing tested it. Fixing only the reported site leaves the bug in the tree. The guard is a test that greps the shipped writers for the forbidden derivation (`noFabWriterDerivesRotationOutsideThisUnit`); it must strip comments before matching, because a guard that trips on the prose explaining the bug gets deleted, and it must hard-fail rather than `QSKIP` when it cannot find the repo root, because a silently opted-out guard is the trap above.
+ **Grep for a constant in BOTH cases before claiming a behaviour is untested.** `grep 'fdde68' tests/` finds nothing
   and the nested-copper recolour looks unpinned; the tests spell it `#FDDE68`. Case-sensitive greps produce false
   gaps, which are worse than no gaps because they read like findings. Break the line you fixed, rebuild, and
   name the golden that fails. If nothing fails, the test does not cover the fix (and if the mutant
