@@ -222,6 +222,20 @@ void Simulator::simulate() {
 	m_itemBases.clear();
 	for (ItemBase * it : rawItemBases) m_itemBases.append(it);
 
+	if (rawItemBases.isEmpty()) {
+		// Nothing to simulate. Do not run ngspice at all: handed an empty circuit together with the
+		// default ".option interp" it aborts inside the library ("There are no vectors currently
+		// active"), and ngspice is loaded in-process, so that abort took Fritzing down with it -- a
+		// sketch holding nothing but connectors crashed the whole application (upstream #4344).
+		// Say so instead of returning quietly: from the user's chair a silent no-op and a crash look
+		// much the same, and both mean the simulation that was asked for did not happen.
+		// Same shape as upstream PR #4345, credited there.
+		DebugDialog::stream() << "No parts to simulate, skipping ngspice";
+		removeSimItems();
+		greyOutNonSimParts(rawItemBases);
+		return;
+	}
+
 	//TODO: Fix this in the parts
 	m_spiceNetlist.replace("IC=0", "");
 
