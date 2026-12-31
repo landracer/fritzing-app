@@ -1981,7 +1981,11 @@ QString PESvgEditor::uniquePartFile(const QString & currentPath)
 }
 bool PESvgEditor::confirmClose(QWidget * parent)
 {
-	if (!m_dirty) return true;
+	// Gate on isDirty(), NOT on m_dirty. The first cut of the fix corrected isDirty() and left this line
+	// reading the raw flag, so the numeric-edit-does-not-prompt data loss survived the fix that claimed to
+	// close it -- found by driving the real window (PE_BENCH_DIRTY + a WM close request), because every
+	// golden up to that point asserted isDirty() rather than what closeEvent actually consults.
+	if (!isDirty()) return true;
 	auto ret = QMessageBox::question(parent, QObject::tr("Unsaved changes"),
 	                                QObject::tr("You have unsaved changes. Save before closing?"),
 	                                QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);

@@ -48,6 +48,10 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QTemporaryDir>
 #include <QGraphicsView>
 #include <QSettings>
+#include <QTimer>
+#include <QApplication>
+#include <QWidget>
+#include <QSharedPointer>
 
 #include "pesvgpartloader.h"
 #include "pesvgeditor.h"
@@ -149,6 +153,8 @@ private slots:
 	void strokeWidth_setReadBackAndUndo();
 	void numericBox_moveResizeAndUndo();
 	void numericBox_textMovesOnly();
+	void confirmClose_promptsAfterTypedEdit();
+	void confirmClose_staysSilentWhenClean();
 	void rulerToggle_roundTripsPreference();
 	void rulerCursorTickIsThinBlackHairline();
 	// The "clicking another view tab hangs for ages" regression guard: ruler labels must stay a readable
@@ -486,6 +492,64 @@ void TestPESvgEditor::numericBox_moveResizeAndUndo()
 	QCOMPARE(boxOf(ed, "r"), QRectF(40, 50, 20, 20));
 	ed.redo();
 	QCOMPARE(boxOf(ed, "r"), QRectF(40, 50, 30, 25));
+}
+
+// Raise the question confirmClose() asks, answer it, and report whether a dialog actually appeared.
+// QMessageBox::question runs a NESTED event loop, so a posted zero-timer fires inside it -- that is the only
+// way to observe "was the user asked at all" from a headless test. The flag is shared rather than captured by
+// reference: if no dialog appears the call returns immediately and the timer would otherwise write into a
+// dead stack frame. Closing the dialog answers Cancel-equivalent, which is fine here -- nothing is written
+// either way, and the assertion is about being ASKED, not about what the answer does.
+static bool confirmCloseRaisedPrompt(PESvgEditor & ed)
+{
+	auto prompted = QSharedPointer<bool>::create(false);
+	QTimer::singleShot(0, [prompted]() {
+		if (QWidget * modal = QApplication::activeModalWidget()) {
+			*prompted = true;
+			modal->close();
+		}
+	});
+	ed.confirmClose(nullptr);
+	return *prompted;
+}
+
+static void loadOneRectPart(PESvgEditor & ed)
+{
+	QDomDocument d;
+	QVERIFY(d.setContent(QString::fromUtf8(
+		"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+		"<rect id='r' x='10' y='10' width='20' height='20' fill='none' stroke='#000'/>"
+		"</svg>")));
+	ed.setDocument(d, "t");
+}
+
+void TestPESvgEditor::confirmClose_promptsAfterTypedEdit()
+{
+	// What closeEvent ACTUALLY consults, rather than the flag the round-three golden asserted. The first cut
+	// of the isDirty() fix unioned the model's flag into isDirty() while confirmClose() went on reading the
+	// raw m_dirty -- so a numeric edit pushed undo, rewrote the DOM, and closing the tab still threw it away
+	// without a word. Every golden written up to then passed, because none of them asked whether a HUMAN was
+	// prompted. Caught only by driving the real window (see PEMainWindow::startDirtyProbe).
+	PESvgEditor ed;
+	loadOneRectPart(ed);
+	ed.handlePress(QPointF(15, 15));                      // select the rect
+	QVERIFY(ed.setSelectedBox(QRectF(40, 50, 20, 20), false));
+	QVERIFY2(ed.isDirty(), "precondition: a typed edit must dirty the model");
+
+	QVERIFY2(confirmCloseRaisedPrompt(ed),
+	         "closing after a typed edit discarded it silently -- confirmClose() must gate on isDirty(), "
+	         "not on m_dirty");
+}
+
+void TestPESvgEditor::confirmClose_staysSilentWhenClean()
+{
+	// The other direction, so the fix cannot become "always ask": a freshly loaded part has nothing to lose
+	// and must close without a dialog.
+	PESvgEditor ed;
+	loadOneRectPart(ed);
+	QVERIFY2(!ed.isDirty(), "precondition: a freshly loaded part is clean");
+	QVERIFY2(!confirmCloseRaisedPrompt(ed), "a clean part must not prompt");
+	QVERIFY(ed.confirmClose(nullptr));                    // and it must say "yes, close"
 }
 
 void TestPESvgEditor::numericBox_textMovesOnly()
