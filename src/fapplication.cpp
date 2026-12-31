@@ -1514,6 +1514,31 @@ int FApplication::startup()
 	connect(m_updateDialog, SIGNAL(installNewParts()), this, SLOT(installNewParts()));
 	checkForUpdates(false);
 
+	// Parts-editor dirty probe (diagnostic only; env-gated so a normal launch never sees it). Opens the parts
+	// editor on a named .fzp, makes one numeric edit through the production write path, and logs whether the
+	// editor considers itself dirty -- the live half of the isDirty() fix. The app is left OPEN on purpose: the
+	// harness then sends a real WM close request, so the Save/Discard prompt comes from the genuine closeEvent.
+	{
+		const QString dirtyFzp = QString::fromLocal8Bit(qgetenv("PE_BENCH_FZP"));
+		const QString dirtyLog = QString::fromLocal8Bit(qgetenv("PE_BENCH_DIRTY"));
+		if (!dirtyFzp.isEmpty() && !dirtyLog.isEmpty()) {
+			auto * pe = new PEMainWindow(m_referenceModel, nullptr);
+			pe->init(m_referenceModel, false);
+			if (pe->openPartPath(dirtyFzp)) {
+				pe->show();
+				pe->startDirtyProbe(dirtyLog);
+			}
+			else {
+				QFile f(dirtyLog);
+				if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+					f.write(QStringLiteral("dirty probe: could not open %1\n").arg(dirtyFzp).toUtf8());
+				}
+				delete pe;
+				return 1;
+			}
+		}
+	}
+
 	// Parts-editor tab-switch bench (diagnostic only; env-gated so a normal launch never sees it). Opens the
 	// parts editor on a named .fzp and times every view-tab switch through the real event loop, then exits.
 	// See PEMainWindow::startTabBench for why this exists (the symptom is invisible to the offscreen tests).

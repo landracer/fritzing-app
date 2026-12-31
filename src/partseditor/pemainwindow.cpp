@@ -2088,6 +2088,88 @@ void PEMainWindow::startTabBench(const QString & outFile, int rounds)
 	QTimer::singleShot(1200, this, [this]() { benchStep(); });
 }
 
+//
+// PE_BENCH_DIRTY=<logfile> -- the live half of the isDirty() fix (external-review-2026-12-18-response.md §9.3).
+// A golden can prove the flag; it cannot prove that the RUNNING application asks before throwing an edit away,
+// which is the actual user harm that shipped. So this drives only production paths -- the canvas hit test
+// (handlePress, what a mouse press calls) and the ONE numeric write path the status-bar X/Y fields call
+// (setSelectedBox) -- on a real part in a real window, and logs what the editor reports about itself:
+//
+//   dirty0=0 ... dirty1=1 closeprompt=1     fixed binary
+//   dirty0=0 ... dirty1=0 closeprompt=0     pre-fix binary (isDirty() read m_dirty only)
+//
+// It deliberately does NOT close the window and does not call confirmClose(): the caller sends a genuine WM
+// close request (wmctrl -c), so the Save/Discard prompt arrives through the real closeEvent path, and a probe
+// that prompted itself would prove nothing.
+void PEMainWindow::startDirtyProbe(const QString & outFile)
+{
+	auto log = [outFile](const QString & line) {
+		DebugDialog::debug(QStringLiteral("PE dirty probe: %1").arg(line));
+		QFile f(outFile);
+		if (f.open(QIODevice::WriteOnly | QIODevice::Append)) {
+			f.write((line + QLatin1Char('\n')).toUtf8());
+			f.close();
+		}
+	};
+
+	// Let the window map and the view finish its first load, exactly as startTabBench does.
+	QTimer::singleShot(1200, this, [this, log]() {
+		auto * tabs = qobject_cast<QTabWidget *>(m_tabWidget);
+		auto * ed = (tabs != nullptr) ? qobject_cast<PESvgEditor *>(tabs->currentWidget()) : nullptr;
+		if (ed == nullptr || ed->scene() == nullptr) {
+			log(QStringLiteral("probe abort: no active view editor"));
+			return;
+		}
+
+		const bool dirty0 = ed->isDirty();
+
+		// Find something to edit using the production hit test instead of guessing which scene items are
+		// editable leaves: sample a coarse grid over the art and stop at the first press that selects.
+		const QRectF ext = ed->scene()->itemsBoundingRect();
+		QPointF hit;
+		int tries = 0;
+		bool armed = false;
+		for (int iy = 1; !armed && iy < 8; ++iy) {
+			for (int ix = 1; ix < 8; ++ix) {
+				++tries;
+				const QPointF p(ext.left() + ext.width() * ix / 8.0,
+								ext.top() + ext.height() * iy / 8.0);
+				ed->handlePress(p);
+				if (ed->selectedId().isEmpty()) continue;
+				// Stop pressing: a later press in the same row would land on empty canvas and DESELECT,
+				// which is exactly how the first draft of this probe logged a hit with no selection.
+				hit = p;
+				armed = true;
+				break;
+			}
+		}
+		if (hit.isNull()) {
+			log(QStringLiteral("probe abort: no selectable leaf in %1 tries over %2x%3")
+					.arg(tries).arg(ext.width(), 0, 'f', 1).arg(ext.height(), 0, 'f', 1));
+			return;
+		}
+
+		const QRectF before = ed->selectedBox();
+		if (before.isNull()) {
+			log(QStringLiteral("probe abort: selected '%1' reports a null box").arg(ed->selectedId()));
+			return;
+		}
+		const QString sel = ed->selectedId();
+		const bool moved = ed->setSelectedBox(before.translated(2.5, 0.0), false);
+		const QRectF after = ed->selectedBox();
+		const bool dirty1 = ed->isDirty();
+
+		log(QStringLiteral("probe part=%1 view=%2 dirty0=%3 hit=%4,%5 tries=%6 sel=%7 moved=%8")
+				.arg(m_originalFzpPath, tabs->tabText(tabs->currentIndex()))
+				.arg(dirty0)
+				.arg(hit.x(), 0, 'f', 2).arg(hit.y(), 0, 'f', 2)
+				.arg(tries).arg(sel).arg(moved));
+		log(QStringLiteral("probe x %1 -> %2 dirty1=%3 stillselected=%4")
+				.arg(before.x(), 0, 'f', 3).arg(after.x(), 0, 'f', 3)
+				.arg(dirty1).arg(ed->selectedId() == sel ? 1 : 0));
+	});
+}
+
 void PEMainWindow::benchStep()
 {
 	auto * tabs = qobject_cast<QTabWidget *>(m_tabWidget);

@@ -74,6 +74,9 @@ public:
 	// paints the same scene in single-digit milliseconds and cannot see it. Numbers, not guesses, decide
 	// which tab and which cost (event/relayout vs. pure repaint) is the slow one.
 	void startTabBench(const QString & outFile, int rounds = 3);
+	// Env-gated live proof that a numeric edit reaches isDirty() -- see the definition for why a golden
+	// cannot answer the question the user actually asks ("will it ask me before throwing my edit away?").
+	void startDirtyProbe(const QString & outFile);
 
 	// Clean metadata DOM mutations (operate on m_fzpDocument, re-feed PEMetadataView).
 	void changeTags(const QStringList &, bool updateDisplay);
