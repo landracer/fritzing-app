@@ -384,7 +384,15 @@ void TestPickAndPlace::noFabWriterDerivesRotationOutsideThisUnit()
 	const QRegularExpression handRolled(QStringLiteral("atan2\\s*\\([^)]*m1[12]"),
 	                                    QRegularExpression::CaseInsensitiveOption);
 	for (const QString & rel : files) {
-		QFile f(root.absoluteFilePath(rel));
+		const QString abs = root.absoluteFilePath(rel);
+		// A writer that does not exist cannot be deriving the angle, and this list legitimately spans
+		// forks: src/svg/fabexporter.cpp is ours (the panelizer CPL writer) and is absent from upstream.
+		// Skipping a missing file costs the guard nothing -- the repo-root check above is still a hard
+		// failure, which is the only way this slot could ever have silently stopped covering anything.
+		if (!QFileInfo::exists(abs)) {
+			continue;
+		}
+		QFile f(abs);
 		QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(QStringLiteral("cannot read ") + rel));
 
 		// Strip comments before matching. Without this the guard trips on the PROSE that explains
