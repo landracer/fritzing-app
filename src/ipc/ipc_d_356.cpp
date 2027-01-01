@@ -8,6 +8,7 @@
 #include "src/model/modelpart.h"
 #include "src/utils/textutils.h"
 #include "src/utils/graphicsutils.h"
+#include "src/svg/pickandplace.h"
 #include "src/connectors/nonconnectoritem.h"
 #include "src/connectors/connectoritem.h"
 #include "version/version.h"
@@ -159,7 +160,15 @@ QString connectorToRecord(int cmd, ConnectorItem * connectorItem, ItemBase * ite
 	int widthOrDiameter = isDrilled ? diameter : s2ipc(width);
 	int heightOrZero = connectorItem->isEffectivelyCircular() ? 0 : s2ipc(height);
 
-	int ccw_angle = round(atan2(transform.m12(), transform.m11()) * 180.0 / M_PI);  // doesn't account for scaling. from GerberGenerator::exportPickAndPlace.
+	// The variable says CCW and the Y column two lines above is deliberately mirrored
+	// (origin.y() - loc.y(), "Gerber y direction is the opposite of SVG"), so this file is
+	// Y-up -- but atan2(m12, m11) measures the scene's CLOCKWISE angle. Feeding one into the
+	// other reflected every rotated part, which is upstream #4351's bug copied along with
+	// the coordinate math from the old exportPickAndPlace. One rule, one implementation.
+	// Limitation kept from before: this is the direction of the part's local +x axis, so a
+	// mirrored transform (a bottom-side part) has no honest single angle -- see
+	// PickAndPlace::rotationDegrees / mirroredTransformPinsItsKnownLimitation.
+	const int ccw_angle = qRound(PickAndPlace::rotationDegrees(transform));
 
 	QString ipc = electricalTestRecord(cmd, netLabel, title, connectorName, connectorId, isMiddle, isPlated, isDrilled, holeDiameter, x, y, widthOrDiameter, heightOrZero, layer, ccw_angle);
 	return ipc;
