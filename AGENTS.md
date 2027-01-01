@@ -1216,6 +1216,15 @@ make -j"$(nproc)"
 ./Fritzing
 ```
 
+**Build-dir layout: two directories, on purpose.** `build/` is the application and `build-tests/` is the
+test suites; anything else is scratch and is deleted when the session ends. This tree had accumulated
+**eight** `build*` directories (331 MB) across sessions, and the one being *run* held a 13-day-old binary —
+the stale-binary trap in its longest-lived form, because `make` in a fresh dir says nothing while an old
+dir says "up to date". So before concluding a change did nothing: `stat -c '%y' build/Fritzing` against
+`git log -1 --format=%cd`; if the binary is older, `rm -rf build && mkdir build && qmake6 ../phoenix.pro &&
+make -j"$(nproc)"`. **A clean build is the only honest baseline here** — a half-written object tree has
+produced both 0-byte `.o` files and a `make` that no-ops, and neither announces itself.
+
 Runtime libs that must be present: Qt 6 (base/svg/serialport/5compat/tools), QuaZip-Qt6, Boost, libgit2,
 OpenSSL 3, **ngspice shared lib** (searched in standard dirs like `/usr/lib64`, `/usr/lib`), svgpp. See
 `README.md` (per-distro: Ubuntu/Debian, Fedora/RHEL, macOS, Windows) and `INSTALL.txt` for the package list.

@@ -2,9 +2,18 @@
 
 The point of this file is that a give-back should be **assembled once, verified, and then trivial to
 send**, rather than re-derived in a rush every time someone remembers to be a good citizen. Everything
-here is already built and tested; the only thing missing is a working GitHub token on this box
-(`gh auth status` → *The token in default is invalid*), which is also why the accessibility outreach in
-`outreach/ken-4350.md` is unsent.
+here is already built and tested.
+
+**Sending status (2026-12-31): the token authenticates but upstream is read-only.** `gh auth status` now
+logs in as `landracer`, so the earlier *"the token in default is invalid"* is gone — but the token is a
+**fine-grained PAT scoped to `landracer/fritzing-app`**, and on upstream it reports
+`{"admin":false,"maintain":false,"pull":true,"push":false,"triage":false}`. So all three sends fail with
+*"Resource not accessible by personal access token"* (`addComment`, `createPullRequest`). Git is unaffected
+— it goes over SSH, which is why pushes worked all day while the API did not.
+
+**One scope change unblocks everything:** add `fritzing/fritzing-app` to the token's repository access with
+*Issues: read & write* + *Pull requests: read & write* (or switch to a classic `public_repo` token). The
+three bodies are extracted and reproducible; nothing needs re-deriving.
 
 ## State
 
@@ -89,14 +98,32 @@ Two things this exercise caught that the fork-only version could not have:
 
 ```sh
 cd /home/sysadmin/Documents/git/fritzing-app
+# scope the body to the PR-body section -- NOT every blockquote in this file (see the trap below)
+awk '/^### PR body/,/^### Opening it/' docs/internal/upstream-giveback.md \
+  | grep '^> ' | sed 's/^> //' > /tmp/prbody.md
+
 gh pr create --repo fritzing/fritzing-app --base develop \
   --head landracer:upstream/cpl-contract \
   --title "fix(fab): pick-and-place rotation frame, THT detection, missing parts (+tests)" \
-  --body-file <(sed -n '/^> /p' docs/internal/upstream-giveback.md | sed 's/^> //')
+  --body-file /tmp/prbody.md
 ```
 
-`gh` needs a valid token (see the status line above). The branch is already pushed, so the PR is one
-command once authentication exists.
+**Trap found while staging this:** the command documented here used to be
+`--body-file <(sed -n '/^> /p' docs/internal/upstream-giveback.md | sed 's/^> //')`. That grabs **every**
+blockquote in the file — 30 lines, including the #4344 ngspice comment — so the PR would have shipped with
+an unrelated comment pasted into its body. Scoped to the section it is 23 lines. Same family as the
+"capture tool that silently ignores an argument" lesson: a command that looks like it extracts one thing and
+extracts three is worse than one that errors.
+
+**With the current token** `gh pr create` fails on scope, not on auth, so the fallback is one click — the
+branch is already pushed, so GitHub can pre-fill the whole PR:
+
+```
+https://github.com/fritzing/fritzing-app/compare/develop...landracer:upstream/cpl-contract?expand=1
+```
+
+Title: `fix(fab): pick-and-place rotation frame, THT detection, missing parts (+tests)` ·
+Body: `/tmp/prbody.md`.
 
 ## Item 3 — comment on #4344 / #4345 (do not open a competing PR)
 
