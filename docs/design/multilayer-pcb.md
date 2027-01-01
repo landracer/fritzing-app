@@ -10,6 +10,14 @@
 > that a golden exists; not one of these does yet. If you implement one, rename it into backticks in the
 > same commit that lands it, and add this file to the probe's doc list.
 
+> **REVISION 2026-12-31 (owner): LAYERS ARE THE MAIN PRIORITY** — ahead of the parts editor — and the build
+> order is now **standards-first**. The rationale as given: the panelizer work showed the industry's
+> top-down production model, and integration is "just a matter of bringing that industry standard into
+> Fritzing past 2-layer production"; if a fabrication house can produce it, we should be able to nail it
+> out. §15 records the standard and measures our gap against it; §16 re-orders the slices to match and
+> **supersedes §6's ordering where the two differ** (§6's table stays as the slice inventory and cost
+> model — its exit criteria and headless-provability columns are what §16 reuses).
+
 ## 1. The thread, and why it is still open
 
 Upstream **fritzing/fritzing-app#4065** "Support for More Layers in a PCB" (opened 2023-09-17, open,
@@ -337,3 +345,100 @@ the gerber path testable at byte level, and it is the single item here that upst
 a give-back, a bug fix and a prerequisite at once.
 
 *Written 2026-12-31 on `develop` at `dafa973f`. Every number reproducible by the command quoted beside it.*
+
+## 15. The industry standard, precisely (2026-12-31 revision)
+
+"Support more layers" is not the standard. The standard is a **named, ordered, top-down stackup document**
+plus one image file per layer plus a drill set, and the fab's CAM pipeline reads all three. Sources rather
+than memory: Gerber is "one Gerber file for each image layer" and **GerberJob (`.gbrjob`) exists to convey
+information about the entire PCB as opposed to single layers**; **X2** adds per-object/layer metadata
+(attributes), which is how a modern viewer learns a layer's role instead of guessing from a filename;
+KiCad — the de-facto multi-layer reference — "supports PCBs with up to **32 copper layers**". Our own
+`docs/design/gerbview-port-reference.md` already anticipated the job file (its Phase 4 is *".gbrjob
+parsing + print"*), so this is not an invented ambition.
+
+### 15.1 What the standard names, and what we actually have
+
+| The standard says | Where we are | Gap |
+|---|---|---|
+| One file per image layer, **named by layer** | two tables: `kLayers` (10 rows, fab profile suffixes, `fabexporter.cpp:94-105`) and `LayerThing` (11 rows, keyed by `ViewLayer::copperLayers(NewTop/NewBottom)`, `fabexporter.cpp:258-267`) | two sources of truth for one question, and **neither can express an inner layer** — one is keyed by profile, the other by *side* |
+| Layer **role + side** metadata inside the file (X2 `TF.FileFunction`, e.g. `Copper,L1,Top` / `Copper,L2,Inner`) | `grep -rc 'TF.FileFunction'` over emitted gerbers = **0** | our layers are anonymous; a viewer must infer the stack from filenames |
+| Polarity / offsets per layer | `%LPD*%` is emitted **only by the placeholder writer** (`fabexporter.cpp:570-576`); the real writer emits `%OFA0B0*%` + `%FSLAX` only | the two writers disagree about what a layer file contains |
+| The **job file** carries whole-board info: stackup, layer order, materials, thickness | we write a minimal X3 job: Header + a per-file `FileFunction` list (`fabexporter.cpp:581-640`) | **no `Stackup` section** — from our bundle alone nothing can tell a fab the board is 4-layer |
+| The stackup is ordered **top → bottom** (that is how impedance and drill pairs are specified) | `ViewLayerPlacement { NewTop, NewBottom, NewTopAndBottom }` — no third value; 266 refs | the ordering the industry assumes is exactly what we cannot express (§4) |
+| Drill is specified by **pair** (from-layer → to-layer), not one global file | one drill file for everything: `LayerThing("drill", ViewLayer::drillLayers(), …)` | blind vias, through-hole and edge slots all collapse into one file |
+| N copper layers | 2 (and 1) | the issue itself |
+
+### 15.2 The measured code facts, each with the command
+
+These are why the standards work comes *before* the drawing work, not after it:
+
+1. **`GerberGenerator::exportToGerber` is nine `if (sketchWidget->boardLayers() == 2)` guards** wrapped
+   around a linear sequence of `doCopper` / `doMask` / `doPasteMask` / `doSilk` calls
+   (`gerbergenerator.cpp:96-126`). That single function is where "2" stops being a parameter and becomes
+   the *shape of the program*. The fix is one loop over a stack, and that loop is the whole of P2 — so P2
+   is not a refactor for elegance, it is the prerequisite for any layer count at all.
+2. **Two callers of the same converter disagree about the layer count.** `SVG2gerber::convert` takes
+   `bool doubleSided`; the app passes `boardLayers() == 2`, and the panel path passes a **hardcoded
+   `false`** (`fabexporter.cpp:133`) — not even the board's count. Two truths, one file format.
+3. **In the panelizer bundle `Edge_Cuts` and `Drill` are real and every copper/mask/silk/paste layer is a
+   placeholder** (`fabexporter.cpp:1000-1015`): the two synthetic layers are converted from the panel
+   composites (frame, separations, fiducials, tooling), while the per-board SVG fragments arrive null.
+   `docs/panelizer.md` claimed the whole set came from `GerberGenerator` — **corrected in this pass**, see §17.
+4. **The registry is already the shape of the code.** Every call above walks through
+   `ViewLayer::copperLayers(placement)` / `maskLayers` / `silkLayers` / `drillLayers`. P1 is therefore not
+   an abstraction exercise: it is *replacing the argument of functions we already call*, and the guard-test
+   pattern from `PickAndPlace` keeps the two tables from re-forking.
+5. **What the standard costs us is metadata, not drawing.** Names, roles, order, polarity, drill pairs and
+   a stackup document — none of it needs new geometry. That is the argument for S0–S3 before S5, and the
+   strongest form of the owner's point: a fab can produce a 4-layer board we can already *describe*; what
+   we cannot yet do is describe it.
+
+## 16. Standards-first build order (supersedes §6 where they differ)
+
+Same slices and same costs as §6, re-ordered so the artifact the industry consumes leads. Exit criteria are
+§6's; what changed is **what comes first** and **what the first artifact is**.
+
+| S | Slice | = old | Exit criterion | Size |
+|---|---|---|---|---|
+| **S0** | **The stackup document** — one pure unit owning an ordered, top-down layer descriptor (ordinal, role Signal/Plane/Mixed, xmlName, user displayName, colours, side hint, per-profile gerber names, drill pairs), **plus a `.gbrjob` `Stackup` writer** | P1 + part of P5 | widget-free; goldens compare it field-by-field against the live `ViewLayer` tables, and a 2-layer board's job file matches today's bytes | 1–2 |
+| **S1** | **X2 layer attributes** — emit `TF.FileFunction` (role, ordinal, side) and polarity per layer; make the job file carry the stackup | new, from §15.1 | a viewer reads each layer's role **from the file**, not its filename; golden pins the attribute string | 1–2 |
+| **S2** | **One loop over the stack** — replace the nine `== 2` guards, the hardcoded `doubleSided=false`, and both layer tables with the registry | P2 | **byte-identical** gerber/CPL/IPC output for a 2-layer board; 19/19 suites green | 3–4 |
+| **S3** | **Real per-board gerbers in the panelizer bundle** (#G6) — the panelizer's missing half | P0 | the bundle's copper contains apertures and flashes for a known board; the placeholder writer is deleted | 2–3 |
+| **S4** | **The layer UI** — count, names, colours, visibility, active layer, and a top-down stackup view | P3 | a 4-layer board can be created, named and viewed; nothing drawable on inner layers yet | 2–3 |
+| **S5** | **Inner-layer authoring** — wire/pad/via on an inner layer, hit-test, z, `.fz` round-trip, PE support | P4 | a hand-routed inner track survives save/reload and hit-tests | 4–6 |
+| **S6** | **Fab acceptance** — per-profile names pinned, drill pairs, accepted `.gbrjob`, one **real 4-layer order** | P5 | the fab accepts the job; the name table is proven by a real order, not by a reader | 2–3 |
+| **S7** | **DRC + net-aware fill** — inner layers in per-net rasters; the pour gets a net | P6 | a pour bridging two nets is reported (closes the #4338 family) | 3–4 |
+| **S8** | **Compatibility honesty** — layer count stamped in `.fz`, loud report instead of dropping unknown layers, shipped 4-layer sample | P7 | a 2-layer build opening a 4-layer file says so and loses nothing silently | 1–2 |
+| **S9** | **Autorouter on inner layers** | P8 | go/no-go memo after S5; do not start it | ? |
+
+**Why S0 before S3**, when S3 is what the panelizer needs: S0 is the document both consumers read. Doing S3
+first means writing the per-board render against the *side-addressed* model and then rebuilding it when the
+stack arrives. S0 is also the cheapest load-bearing slice in the plan, and it is the one that turns "if a
+fabrication house can produce it, we should nail it out" into a testable claim.
+
+**One honest caveat to carry into S6:** the standard is not one standard. KiCad's inner-layer spelling
+(`In1.Cu`), JLC's expected gerber names and IPC-2581's X2 attribute values are three vocabularies over the
+same board, and a bundle that satisfies one is not automatically readable by the others. S0 must therefore
+resolve `ordinal → filename` **per profile**, and S6's real order is what decides whether our spelling is
+one they accept.
+
+## 17. What this pass corrected in the docs (the "well documented" audit)
+
+The owner's point was that the panelizer work is documented and should carry the case for expansion.
+Checking that claim turned up a false one:
+
+- **`docs/panelizer.md` said `emitPanel()` "renders the placed boards (through the standard SVG normalizer
+  and `GerberGenerator`)" and "writes the Gerber/drill set".** The code says: it writes `panel_separation.svg`
+  and `panel_extras.svg` (real), converts `Edge_Cuts` and `Drill` from the panel composites (real), and
+  writes **every copper / mask / silk / paste layer as `header + M02` placeholders** because the per-board
+  fragments arrive null (`fabexporter.cpp:1000-1015`; `TODO(landracer): full GerberGenerator integration per
+  board` at `panelizerengine_emit.cpp:69`). `docs/panelizer.md` is corrected in this commit, and the
+  correction is the strongest sentence in the case for expansion: **the panelizer already produces the
+  industry's named per-layer bundle — it just has nothing to put in the copper layers yet.** That is S3, and
+  S3 is a prerequisite for every layer slice, not a follow-on.
+
+Lesson recorded here because it generalises: a user-facing doc that describes intent ("writes the
+Gerber/drill set") reads exactly like a doc that describes reality, and only the code distinguishes them.
+The same shape as the panelizer's own `success`-flag lesson — the artifact existed and the content was a
+placeholder, which is why "it exports" was true and "it's ready for a fab" was not.

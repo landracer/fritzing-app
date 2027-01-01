@@ -47,6 +47,11 @@ DEFAULT_DOCS = [
     "docs/design/multilayer-pcb.md",
     "docs/internal/upstream-giveback.md",
     "docs/internal/outreach/ken-4350.md",
+    # Added 2026-12-31 (third pass): the two plan docs from the layers/PE deep-dive session. Both are
+    # plans, so they cite goldens only in the past/present tense for things that exist -- which is
+    # exactly what the probe checks.
+    "docs/design/pe-capability-audit.md",
+    "docs/panelizer.md",
 ]
 
 

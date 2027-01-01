@@ -8,6 +8,13 @@ rectangular outline with fab-ready separations — and exports it as
 RS-274X Gerbers plus an Excellon drill file ready to upload to a board
 house.
 
+> **Read this before trusting the bundle:** today the export writes a
+> **complete, correctly named layer set** (per-profile gerber names, Edge_Cuts,
+> drill, BOM/CPL, `.gbrjob`), but the **copper / mask / silk / paste layers are
+> placeholders** until per-board rendering lands (S3 of
+> `docs/design/multilayer-pcb.md`). See *How it works under the hood* §2 and
+> *Tips & limitations* below.
+
 It is designed for the common small-shop case: "I drew one board, I want
 N of them on a panel my fab can cut apart."
 
@@ -76,9 +83,20 @@ phases:
    into the panel. Pure geometry, no file I/O. The arrange canvas seeds
    itself from this result, and your hand placements override it
    one-for-one on Generate.
-2. **`emitPanel()`** — renders the placed boards (through the standard
-   SVG normalizer and `GerberGenerator`), adds the frame, separations,
-   fiducials, and tooling holes, and writes the Gerber/drill set.
+2. **`emitPanel()`** — writes the panel artifacts and the production bundle. Be precise about what is real
+   today, because the docs here used to claim more than the code does:
+   - **Real:** `panel_separation.svg` and `panel_extras.svg` (V-cut / mouse-bite geometry, fiducials,
+     tooling holes), and the **`Edge_Cuts` and `Drill`** gerbers, which are converted from those
+     composites (`src/svg/fabexporter.cpp:1000-1015`).
+   - **Placeholder:** every **copper / mask / silk / paste** layer is written as
+     `header + %FSLAX + %MOMM + %LPD + M02` by `writePlaceholderGerber`, because this path calls
+     `exportFromPanel(..., /*sketchBoard=*/nullptr, /*sketchWidget=*/nullptr)` and so has no per-board
+     artwork to render. `TODO(landracer): full GerberGenerator integration per board` at
+     `src/autoroute/panelizerengine_emit.cpp:69`.
+   - Consequence, stated as a limitation below: the bundle is **structurally complete and
+     content-empty in its copper layers**. The named-per-layer bundle the industry expects is already
+     produced; what is missing is per-board rendering into it, which is **S3** of
+     `docs/design/multilayer-pcb.md` and a prerequisite for every multi-layer slice.
 
 Everything inside the engine is in **inches**; the dialog presents
 millimetres and converts at the boundary (`kMmToIn` / `kInToMm`).
@@ -107,3 +125,9 @@ millimetres and converts at the boundary (`kMmToIn` / `kInToMm`).
   heterogeneous on-canvas rendering is a known TODO.
 - Always open the **Gerber Preview** tab and eyeball the outline,
   separations, and silk before sending to a fab.
+- **The copper layers in the bundle are placeholders today** (see §2 above): the
+  preview and the outline/separation/drill geometry are real, but copper, mask,
+  silk and paste are written as empty valid RS-274X. Do not treat a successful
+  export as "the fab can run this" until per-board rendering lands — that is the
+  same `success`-means-artifact-is-real lesson the panelizer's own reporting was
+  fixed for.

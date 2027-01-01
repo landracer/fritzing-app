@@ -537,7 +537,9 @@ State-of-record at the time of writing:
   **Qt 6.12.0**, 18/18 suites green). The old `QT_MOST=6.5.10`
   ceiling was removed; only a floor (`QT_LEAST=6.5.3`) remains. The build keys off Qt *major*
   version, so it tracks modern Qt without a hard top-end cap.
-- **Parts Editor (the current front):** renders and edits on the **typed-tree engine**
+- **Parts Editor (the engine is shipped; it is NOT the current product front — multi-layer production is,
+  owner decision 2026-12-31, see `docs/design/multilayer-pcb.md` and `docs/design/pe-capability-audit.md`):**
+  renders and edits on the **typed-tree engine**
   `src/partseditor/peengine/*` — `PEDocument` (typed DOM + one-pass cascade + `style=`-as-CSS) ->
   `PERenderState` (transform chain, paint servers, clip/mask/marker/`use`) -> `PEScene` (hit-test -> live node
   handle) -> `PEEdit` -> `PEUndo`, composed by `PEModel`. `PESvgEditor` is the widget shell; `PEMainWindow`
@@ -1155,6 +1157,20 @@ Top-level:
     (layers are addressed by **side**, not index), the slice sequence P0–P8, and the honest reason nobody
     has done it (the parts library, not the code). **P0 in that plan is panelizer work we owe anyway**:
     the fab bundle's copper is currently a `header + M02` stub.
+    **Revised 2026-12-31 (owner): layers are the MAIN priority**, ahead of the parts editor, and the build
+    order is now **standards-first** — §15 records the industry standard and measures our gap against it
+    (no X2 layer attributes anywhere, no `Stackup` in our `.gbrjob`, two competing layer tables, nine
+    `if (boardLayers() == 2)` guards that are the real shape of "two layers"), §16 re-orders the slices
+    S0–S9 and **supersedes §6's ordering**, §17 records the doc correction that came out of it
+    (`docs/panelizer.md` claimed the bundle's gerbers came from `GerberGenerator`; only Edge_Cuts and
+    Drill do).
+  - **`docs/design/pe-capability-audit.md`** — the parts editor's **capability audit and build plan**
+    (2026-12-31, measured): what the PE *is* (12,602 shell + 4,020 engine lines, 234 goldens across 7
+    suites), what it cannot do (each row names its probe: no path booleans, no clipboard, no library
+    browser UI, no layer panel, no raster import, no `<textPath>`), and the ranked plan PE-1..PE-10. It
+    supersedes the *status* claims of the three older PE docs and keeps them as history and as the parity
+    map. Read it before scoping PE work — the R1–R6 roadmap's "definition of done" is already satisfied,
+    so the remaining gaps are beyond old-PE parity.
   - **`docs/internal/upstream-giveback.md`** — what we owe upstream and how to send it, with the
     pick-and-place PR built and **verified against upstream's own tree** (branch `upstream/cpl-contract`).
     `docs/internal/outreach/ken-4350.md` is the send-ready accessibility outreach. Both are blocked on the
