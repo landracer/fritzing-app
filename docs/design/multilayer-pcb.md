@@ -50,17 +50,23 @@ Splitting them is the only way to get a cost, because they are one order of magn
 |---|---|---|---|
 | **A** | **Fabricate** N layers: emit one gerber per copper layer, correct names, stack up in the viewer | **lowest** — the renderer is already per-layer | the person who draws in KiCad and wants Fritzing to produce the job |
 | **B** | **See and name** N layers: layer list, per-layer colour/visibility, active-layer picker | **low** — UI over an existing table | the issue's own words (dropdown, checklist, names) |
-| **C** | **Draw** on inner layers: routes, pads and vias that terminate inside the stack | **high** — touches addressing, hit-testing, part model | the person who wants a real 4-layer board |
+| **C** | **Draw** on inner layers: routes, pads and **through-vias** that terminate inside the stack | **high** — touches addressing, hit-testing, part model | the person who wants a real 4-layer board |
 | **D** | **Rip up and reroute** inner layers automatically | **research-grade** | nobody in the thread |
 
 A and B are worth doing on their own. A 4-layer **plane** (a pour with no traces on it) needs A + B +
 part of C, and is the single most useful deliverable for the hobbyist 4-layer board — which is most of
 what people actually want when they say "more layers". D is out (§5).
 
+**Feature A's "stack up in the viewer" is owned by S1, not left implicit** (§16): the preview is already
+real and test-backed, so making it render an N-layer stack and read layer roles from X2 `TF.FileFunction`
+is the cheapest way to *see* a 4-layer job during S1–S5 — and, per the items-14/15 lesson, an un-sliced
+promise is an un-tested surface.
+
 ## 3. Measured state of this tree
 
 Every row was produced by the named command on `develop` at `dafa973f` (2026-12-31). Read the last
-column as "what has to change".
+column as "what has to change". **Counts are commit-pinned and drift:** re-measured at `5938946e` during
+the plan review, two of them moved (see §18) — quote the commit with any number from this table.
 
 **The plumbing that already exists (more than the thread assumes):**
 
@@ -79,7 +85,7 @@ column as "what has to change".
 | Layers are addressed as **sides, not indices**: `ViewLayerPlacement { NewTop, NewBottom, NewTopAndBottom, UnknownPlacement }` — there is no third value | `viewlayer.h`; **266 references across 44 files** (`grep -rn 'ViewLayerPlacement' src/ --include=*.cpp --include=*.h`) |
 | The layer set is a **compile-time enum** `ViewLayerID` (…, GroundPlane0, Silkscreen0, Copper0, Copper0Trace, GroundPlane1, Copper1, Copper1Trace, …) used as a `QHash` key and `Q_DECLARE_METATYPE` | `viewlayer.h` |
 | Per-layer metadata lives in **static tables**: `names`, `alternatives` (copper0↔copper1 only), `unconnectables` (a 3×3 cross-product of the two side triples), `xmlHash` | `viewlayer.cpp:130-176` |
-| **296** explicit `Copper0`/`Copper1` mentions across **37 files**; **137** of the `"copper0"`/`"copper1"` string form | `grep -rc 'Copper0\|Copper1' src/` |
+| **296** explicit `Copper0`/`Copper1` mentions across **37 files**; **137** of the `"copper0"`/`"copper1"` string form. **Scope matters:** 291/35 excludes the never-compiled `src/partseditor/obsolete/` cluster — quote the scope with the number (§18) | `grep -rn 'Copper0\|Copper1' src/ --include=*.cpp --include=*.h` (all) · `… \| grep -v '/obsolete/'` (compiled) |
 | Colours are **two constants** (`Copper0Color`, `Copper1Color`, `Copper0WireColor`, `Copper1WireColor`) → N layers need N colours, which is exactly the issue's "colour-coded" ask | `viewlayer.h` |
 | Layer-count logic is **written as booleans**: 26 sites test `== 2` / `doubleSided`, 9 test `> 1` | `grep -rn 'boardLayers() == 2\|m_boardLayers == 2\|layers == 2\|doubleSided' src/ --include=*.cpp` |
 | `setBoardLayers` **shows/hides the top-side layers by comparing to 2**: `layer->action()->setEnabled(layers == 2)` | `pcbsketchwidget.cpp:716-733` |
@@ -141,6 +147,18 @@ of the 26 boolean sites migrates to a registry query in its own commit, with the
 every step. That is the AGENTS rule "when a bug is a contract between columns, put the rule in one unit and
 add a guard that fails if anyone re-derives it", applied to a feature instead of a bug.
 
+**`canConnect` is a rule, and the rule is written here so it can be reviewed before 266 call sites depend on
+it (S0's contract, not P1's discovery):**
+
+> Two layers are connectable **iff a plated feature spans both**. Outers connect through any through-via;
+> an inner layer connects to an outer only through a via that reaches it; **a plane connects only to its
+> own net** (a pour is not a wire — it has no ratsnest edge of its own, which is exactly the #4338 blind
+> spot §8 describes). A layer with no plated feature touching a net is not connectable to anything.
+
+The falsifiable guard is the P1 probe: enumerate every pair for count 1 and 2 and assert the rule reproduces
+today's `unconnectables` cross-product exactly. If the rule cannot express the current table, the registry is
+wrong — and that is cheaper to learn before the migration than after it.
+
 ## 5. Target for the first campaign, and what is deliberately out
 
 **In scope:** a 4-layer board — outer signal, inner plane, inner signal, outer signal — user-named and
@@ -163,8 +181,8 @@ provable in `tests/auto` with the existing suites, which is what makes a slice r
 | **P1** | `PCBLayerStack` pure unit + contract tests, **zero behaviour change** | registry answers match today's tables exactly for count 1 and 2 (a probe that walks the live `ViewLayer` tables and compares) | yes | 1 | — |
 | **P2** | Migrate the 26 boolean + 44 side-addressed sites to the registry, still only ever 1/2 layers | **byte-identical gerber/CPL/IPC output** on the existing goldens; every suite green | yes | 3–4 | P1 |
 | **P3** | Layer stack UI: count, names, colours, visibility, active layer (replacing the two fixed menu actions) — features A + B | a 4-layer board can be created, named, viewed, colour-coded; nothing drawable on inner layers yet | partly | 2–3 | P1 |
-| **P4** | Inner-layer authoring: wire/pad/via that terminates on an inner layer; hit-test + z; inner trace layer triple (feature C) | a hand-routed inner track survives save/reload and hit-tests; a via can stop on an inner layer | partly | 4–6 | P2, P3 |
-| **P5** | Fab data for N layers: per-layer gerber names per profile, `.gbrjob` stackup, preview, IPC access codes (feature A) | a 4-layer job from a real board passes at the fab (final acceptance) and matches the pinned name table | yes + 1 real order | 2–3 | P0, P2 |
+| **P4** | Inner-layer authoring: wire/pad/**through-via** that terminates on an inner layer; hit-test + z; inner trace layer triple; **inner traces carry net membership** (feature C) | a hand-routed inner track survives save/reload and hit-tests; a through-via joins an L2 trace to an L3 trace and the ratsnest treats the stack as ONE connectivity space | partly | 4–6 | P2, P3 |
+| **P5** | Fab data for N layers: per-layer gerber names per profile, `.gbrjob` stackup, **N-layer preview reading X2 roles**, IPC access codes (feature A) | a 4-layer job from a real board passes at the fab (final acceptance), matches the pinned name table, **and the preview shows the stack** | yes + 1 real order | 2–3 | P0, P2 |
 | **P6** | DRC + fill on inner layers; **net-aware** copper fill | inner copper participates in per-net rasters; a pour that bridges two nets is reported | yes | 3–4 | P4 |
 | **P7** | Compatibility & honesty: version stamp, refuse/degrade loudly instead of dropping unknown layers, sample 4-layer board | a 2-layer build opening a 4-layer file says so and loses nothing silently; round-trip golden | yes | 1–2 | P3 |
 | **P8** | Autorouter on inner layers | decide after P4 whether to attempt at all | — | ? | everything |
@@ -239,10 +257,19 @@ the precondition upstream states for *any* layer work, and it would arrive with 
 suite has never had. Two frictions to state now rather than hit later:
 
 - upstream caps Qt at **6.5.3–6.10.10** (`git show origin/develop:phoenix.pro`) while this box runs 6.12, so
-  **their CI, not our build, is the verifier** for anything we send. Say so in the PR body.
+  **their CI, not our build, is the verifier** for anything we send. Say so in the PR body — and better,
+  **build the give-back branch against upstream's own cap in CI**, because a branch that only configures on
+  6.12 fails at configure time on their runner and the goodwill spend is wasted. (The CPL branch already has
+  this discipline: it was built and tested *in a worktree of upstream's own tree*, 16/16 green there.)
 - the `#G6` note in our own tree (`fabexporter.cpp:70-74`) means P0 should open with an upstream question —
   do per-board gerbers belong in `GerberGenerator` or in a new unit — rather than with a patch. Ask, then
   send; that is how the pick-and-place trio went, and it is cheap.
+- **The guard pattern is already ours, so cite it rather than proposing it fresh:** the rule is written in
+  `AGENTS.md` §5 ("fix every writer of that format and land a guard that fails if anyone re-derives it") and
+  implemented once, in `noFabWriterDerivesRotationOutsideThisUnit` (`test_pickandplace.cpp:59`) — comment-aware,
+  skips absent files, hard-fails when the repo root is missing. S0's name-table guard follows that shape
+  exactly, which is a stronger argument than a new pattern. (The plan review counted this as "twice in tree";
+  measured, it is one test plus the rule that mandates it — recorded here so the citation is accurate.)
 
 The most valuable upstream items in this whole plan are **P0** (real gerbers), **P6** (net-aware fill, i.e.
 #4338) and **P7** (stop silently dropping unknown layers). None of them need a layer *feature* to be worth
@@ -262,6 +289,10 @@ merging.
 6. **A layer UI that is invisible to a screen reader** — the layer list #4065 asks for is exactly the surface
    #4350 is about. Mitigation: build P3 as ordinary widgets with real accessible names, not custom-painted
    chrome (the same lesson the ruler labels taught: chrome belongs in the widget tree a reader can walk).
+7. **DRC runtime, added by the review (2026-12-31)** — S7 multiplies per-net raster area by ~2–3× on a
+   subsystem with a known perf history (upstream #3554). Mitigation: per-layer-pair raster caching; measure
+   DRC runtime on the shipped sample board **before and after** S7; and gate S7's exit on a budget (≤ 2× the
+   2-layer baseline). Without the budget, S7 lands and someone notices the checker takes minutes.
 
 ## 12. Decisions needed before P2 (not before P0/P1)
 
@@ -274,6 +305,14 @@ merging.
 4. **Does a panel of 4-layer boards need to mix layer counts per sub-board?** (Affects P5's merge key.)
 5. **Who owns the fab-acceptance test** — a real 4-layer order costs money and a week of latency; it needs a
    named owner and a budget line, or P5's exit criterion is fiction.
+6. **Layer-count DOWNGRADE semantics (added by the review, before S4)** — S4 gives users a count control, so
+   4→2 must decide what happens to inner traces, pours and vias on layers that cease to exist.
+   `ChangeBoardLayersCommand` already does pad flips for 1↔2, so the machinery is adjacent. Three honest
+   options: **refuse-with-explanation** (cheapest, honest), **relocate-to-outer** (lossy but useful), or
+   **preserve-and-warn**. This is the same silent-data-loss family §9/P7 flags. **Minimum viable: a downgrade
+   that would destroy content is refused with a message naming what would be lost.** An
+   upgrade → edit → downgrade → save cycle must never silently delete inner work. Decide before S4, not as
+   S5 discovery.
 
 ## 13. The queue (nothing checked, by design)
 
@@ -301,8 +340,9 @@ decisions are open.
 - [ ] Probe test: build the registry for count 1 and 2 and compare field-by-field against the live
       `ViewLayer` tables (`copperLayers`, `silkLayers`, `maskLayers`, `findAlternativeLayers`,
       `canConnect`) — this is the test that proves the abstraction can express today.
-- [ ] `canConnect` as a *rule*, not a table, and a test that enumerates every pair and asserts it matches
-      today's `unconnectables` for 2 layers.
+- [ ] `canConnect` as a *rule*, not a table — the rule text is already written in §4C, so this slice
+      implements and proves it: a test that enumerates every pair for count 1 and 2 and asserts it matches
+      today's `unconnectables` cross-product exactly.
 
 **P2 — move the callers, prove nothing moved**
 - [ ] `SVG2gerber::convert`'s `doubleSided` → a count/role parameter (start here: it is the single bit that
@@ -320,12 +360,16 @@ decisions are open.
 - [ ] Replace the two fixed View ▸ copper actions with a generated list; persist per-document.
 - [ ] Still no inner-layer drawing — say so in the UI, or ship it behind the same release as P4.
 
-**P4 — inner-layer authoring** · [ ] wire/pad/via on an inner layer · [ ] hit-test + z order ·
+**P4 — inner-layer authoring** · [ ] wire/pad/**through-via** on an inner layer · [ ] hit-test + z order ·
 [ ] inner trace layer triple · [ ] `.fz` round-trip · [ ] PE support for authoring an inner pad
-(`PEViewLayerMap` / `PEFzpUtil` / declared-layer filter) · [ ] a via that terminates on an inner layer.
+(`PEViewLayerMap` / `PEFzpUtil` / declared-layer filter) · [ ] **inner traces carry net membership and the
+ratsnest treats the stack as one connectivity space** (a through-via joining an L2 trace to an L3 trace is
+the test) · [ ] a through-via that terminates on an inner layer. **Blind/buried vias are OUT of this slice**
+(§18 decision 1) — the default drill pair is L1↔LN and that is what S5 ships.
 
 **P5 — N-layer fab data** · [ ] `kLayers` generated from the registry · [ ] per-profile ordinal→filename
-table pinned by test · [ ] `.gbrjob` stackup · [ ] IPC access codes for internal layers · [ ] per-board
+table pinned by test · [ ] `.gbrjob` stackup · [ ] **the gerber preview renders an N-layer stack and names
+layers from X2 `TF.FileFunction`** · [ ] IPC access codes for internal layers · [ ] per-board
 per-layer panel merge · [ ] **one real 4-layer order accepted**.
 
 **P6 — DRC and fill, before any inner plane ships** · [ ] inner layers in per-net rasters ·
@@ -344,7 +388,8 @@ Do **P0**. It is the panelizer's missing half, it is what the fab bundle needs t
 the gerber path testable at byte level, and it is the single item here that upstream also needs — so it is
 a give-back, a bug fix and a prerequisite at once.
 
-*Written 2026-12-31 on `develop` at `dafa973f`. Every number reproducible by the command quoted beside it.*
+*Written 2026-12-31 on `develop` at `dafa973f`; **revised the same day after an external review** (§18) —
+counts re-measured at `5938946e`. Every number reproducible by the command quoted beside it.*
 
 ## 15. The industry standard, precisely (2026-12-31 revision)
 
@@ -373,7 +418,7 @@ parsing + print"*), so this is not an invented ambition.
 
 These are why the standards work comes *before* the drawing work, not after it:
 
-1. **`GerberGenerator::exportToGerber` is nine `if (sketchWidget->boardLayers() == 2)` guards** wrapped
+1. **`GerberGenerator::exportToGerber` is four `if (sketchWidget->boardLayers() == 2)` guards** wrapped
    around a linear sequence of `doCopper` / `doMask` / `doPasteMask` / `doSilk` calls
    (`gerbergenerator.cpp:96-126`). That single function is where "2" stops being a parameter and becomes
    the *shape of the program*. The fix is one loop over a stack, and that loop is the whole of P2 — so P2
@@ -401,14 +446,14 @@ Same slices and same costs as §6, re-ordered so the artifact the industry consu
 
 | S | Slice | = old | Exit criterion | Size |
 |---|---|---|---|---|
-| **S0** | **The stackup document** — one pure unit owning an ordered, top-down layer descriptor (ordinal, role Signal/Plane/Mixed, xmlName, user displayName, colours, side hint, per-profile gerber names, drill pairs), **plus a `.gbrjob` `Stackup` writer** | P1 + part of P5 | widget-free; goldens compare it field-by-field against the live `ViewLayer` tables, and a 2-layer board's job file matches today's bytes | 1–2 |
-| **S1** | **X2 layer attributes** — emit `TF.FileFunction` (role, ordinal, side) and polarity per layer; make the job file carry the stackup | new, from §15.1 | a viewer reads each layer's role **from the file**, not its filename; golden pins the attribute string | 1–2 |
+| **S0** | **The stackup document** — one pure unit owning an ordered, top-down layer descriptor (ordinal, role Signal/Plane/Mixed, xmlName, user displayName, colours, side hint, per-profile gerber names, **drill pairs defaulted to L1↔LN**), **plus a `.gbrjob` `Stackup` writer**, **plus the `canConnect` rule from §4C as executable text** | P1 + part of P5 | widget-free; goldens compare it field-by-field against the live `ViewLayer` tables, a 2-layer board's job file matches today's bytes, **and the `canConnect` rule reproduces today's `unconnectables` cross-product for every pair** | 1–2 |
+| **S1** | **X2 layer attributes** — emit `TF.FileFunction` (role, ordinal, side) and polarity per layer; make the job file carry the stackup; **and make the gerber preview render an N-layer stack, naming/role-ing layers from those attributes** (the review's #3 — feature A's "stack up in the viewer" gets an owner here rather than staying an un-sliced promise) | new, from §15.1 | a viewer reads each layer's role **from the file**, not its filename; golden pins the attribute string; **a 4-layer job renders as a stack in the preview** | 1–2 |
 | **S2** | **One loop over the stack** — replace the nine `== 2` guards, the hardcoded `doubleSided=false`, and both layer tables with the registry | P2 | **byte-identical** gerber/CPL/IPC output for a 2-layer board; 19/19 suites green | 3–4 |
 | **S3** | **Real per-board gerbers in the panelizer bundle** (#G6) — the panelizer's missing half | P0 | the bundle's copper contains apertures and flashes for a known board; the placeholder writer is deleted | 2–3 |
-| **S4** | **The layer UI** — count, names, colours, visibility, active layer, and a top-down stackup view | P3 | a 4-layer board can be created, named and viewed; nothing drawable on inner layers yet | 2–3 |
-| **S5** | **Inner-layer authoring** — wire/pad/via on an inner layer, hit-test, z, `.fz` round-trip, PE support | P4 | a hand-routed inner track survives save/reload and hit-tests | 4–6 |
+| **S4** | **The layer UI** — count, names, colours, visibility, active layer, and a top-down stackup view, **plus the downgrade guard (§12.6): a count change that would destroy inner content is refused with a message naming what would be lost** | P3 | a 4-layer board can be created, named and viewed; nothing drawable on inner layers yet; **4→2 with inner traces is refused, not silently flattened** | 2–3 |
+| **S5** | **Inner-layer authoring** — wire/pad/**through-via** on an inner layer, hit-test, z, `.fz` round-trip, PE support, **and inner traces carry net membership so the ratsnest treats the stack as one connectivity space**. **Blind/buried vias deferred (§18.1)** — the fab-availability reason is recorded there | P4 | a hand-routed inner track survives save/reload and hit-tests; **a through-via joins an L2 trace to an L3 trace and DRC sees both** | 4–6 |
 | **S6** | **Fab acceptance** — per-profile names pinned, drill pairs, accepted `.gbrjob`, one **real 4-layer order** | P5 | the fab accepts the job; the name table is proven by a real order, not by a reader | 2–3 |
-| **S7** | **DRC + net-aware fill** — inner layers in per-net rasters; the pour gets a net | P6 | a pour bridging two nets is reported (closes the #4338 family) | 3–4 |
+| **S7** | **DRC + net-aware fill** — inner layers in per-net rasters; the pour gets a net; **per-layer-pair raster caching, with DRC runtime on the shipped sample board measured before/after and gated at ≤ 2× the 2-layer baseline (§11.7)** | P6 | a pour bridging two nets is reported (closes the #4338 family); **the checker did not become minutes-slow** | 3–4 |
 | **S8** | **Compatibility honesty** — layer count stamped in `.fz`, loud report instead of dropping unknown layers, shipped 4-layer sample | P7 | a 2-layer build opening a 4-layer file says so and loses nothing silently | 1–2 |
 | **S9** | **Autorouter on inner layers** | P8 | go/no-go memo after S5; do not start it | ? |
 
@@ -442,3 +487,58 @@ Lesson recorded here because it generalises: a user-facing doc that describes in
 Gerber/drill set") reads exactly like a doc that describes reality, and only the code distinguishes them.
 The same shape as the panelizer's own `success`-flag lesson — the artifact existed and the content was a
 placeholder, which is why "it exports" was true and "it's ready for a fab" was not.
+## 18. Review response (2026-12-31) — the plan, reviewed against the tree
+
+An external review checked every measured claim in this document against `origin/develop` and then asked for
+seven additions. **All seven are now in the slices above**, and two of the review's findings were about the
+document's own numbers.
+
+### 18.1 Verification of the measured claims
+
+| Claim | Measured | Verdict |
+|---|---|---|
+| 266 `ViewLayerPlacement` refs / 44 files | 266 / 44 | exact |
+| Stub `NOTE(landracer)` at `fabexporter.cpp:70-74`; placeholder writer at `570-576` (`%LPD*%`); placeholder emit branch ~`1000-1015` | all present | exact |
+| `svg2gerber.h convert(..., bool doubleSided, ...)`; panel path passes a hardcoded `false` (`fabexporter.cpp:133`) | exact — **and worse than stated: the panel path does not even pass the board's count** | exact |
+| `viewLayerIDFromXmlString` → silent `UnknownLayer`; `resizableboard` counts only known ids (114, 346-349) | exact | exact |
+| `drc.cpp:392-393, 488-489` removes ground-plane layers from per-net rasters | exact | exact |
+| IPC-D-356 access-code comment at `ipc_d_356.cpp:72` | exact | exact |
+| "19 suites" | `auto.pro` SUBDIRS = 19 | exact |
+| **296 `Copper0`/`Copper1` mentions / 37 files** | **296/37 across all of `src/`; 291/35 excluding the never-compiled `obsolete/`** | **both right — a scope ambiguity, now pinned in §3** |
+| **"nine `if (boardLayers() == 2)` guards"** | **four** (`gerbergenerator.cpp:101, 110, 118, 145`) | **wrong number — my failure class: a figure with a command quoted beside it that the command does not produce. Fixed.** |
+
+The "nine" is the same disease this file keeps writing about: a number asserted with a citation attached,
+where the citation was never run. The conclusion survives — those four guards are one per layer-pair
+(copper, mask, paste, outline-convert) and they are exactly where "2" becomes the shape of the program — but
+the figure was wrong and is now right. **26 sites test `== 2`/`doubleSided` across all of `src/`; the four
+in `exportToGerber` are the load-bearing ones.**
+
+The 296-vs-291 disagreement is not an error on either side: the review measured *compiled* code, I measured
+everything under `src/`, and the difference is `src/partseditor/obsolete/` (4 in `partseditorview.cpp`, 1 in
+`partseditorviewswidget.cpp`) plus `src/testing/FProbeWire.cpp`. **The lesson §3 now carries: a count without
+a scope is not a measurement.**
+
+### 18.2 The seven additions, and where each landed
+
+| # | Review item | Landed as |
+|---|---|---|
+| 1 | **Blind vias scope a feature our target fabs don't sell** — JLCPCB-class standard pools are through-only; blind/buried is a premium laser process | **S5 scoped to through-vias** (§2C, §6 P4, §13 P4, §16 S5); blind/buried recorded as an explicit deferral with the fab-availability reason; drill pair defaults to L1↔LN in S0. *The reviewer's hardest push — and the error that would have surfaced at the worst possible time, at S6's real order.* |
+| 2 | **Layer-count downgrade semantics are absent** — S4 gives a count control, so 4→2 must decide what happens to inner content | **§12.6** (decision, before S4) + S4's exit criterion: *a downgrade that would destroy content is refused, naming what would be lost*. Same silent-data-loss family §9/P7 |
+| 3 | **N-layer gerber preview is un-sliced** — feature A promises "stack up in the viewer" and no slice owns it | **S1** now owns it (§2, §6 P5, §13 P5, §16 S1): render the stack, read roles from X2 `TF.FileFunction`. The items-14/15 lesson applies — un-sliced means un-tested |
+| 4 | **The net model needs an explicit line** — inner traces must carry net membership or S7's rasters are meaningless | **S5's exit criteria** + §6 P4 + §13 P4: the ratsnest treats the stack as ONE connectivity space; the test is a through-via joining an L2 trace to an L3 trace |
+| 5 | **DRC performance is not in the risk list** — S7 multiplies raster area 2–3× on a subsystem with a perf history (#3554) | **§11.7** + S7's exit criterion: per-layer-pair raster caching, measured before/after on the shipped board, **gated at ≤ 2×** |
+| 6 | **`canConnect` as a rule, not a table — write the rule now** so 266 call sites don't migrate to an unread rule | **§4C** now carries the falsifiable text; S0's contract requires it as executable text; the P1 probe is the guard |
+| 7 | **§10 should say CI, not just the PR body, and cite the guard precedent** | **§10** extended: build the give-back branch against upstream's Qt cap in CI; cite the AGENTS §5 rule + `noFabWriterDerivesRotationOutsideThisUnit` as the pattern S0's guard follows |
+### 18.3 What the review confirmed (kept, because it is the part worth re-using)
+
+- §4's **sides-vs-indices** analysis: option B is "a trap that costs the same as C and forecloses it", and
+  registry-as-adapter with the enum kept as legacy aliases is the only path that does not touch 44 files
+  semantically.
+- The **standards-first reorder** (§16), justified by the strongest sentence in the document: *a fab can
+  produce a 4-layer board we can already describe; what we cannot yet do is describe it.*
+- **S6's exit criterion is one real order**, and **§8's "inner planes must not ship before S7"** is the
+  correct safety gate — the one place where shipping the feature without the checker would actively burn
+  users.
+
+**Verdict carried forward: execution-ready for S0–S3 as written; S4/S5 now carry the five decisions the
+review named.** The single action it pushed hardest on — scoping vias to through-only — is taken.
