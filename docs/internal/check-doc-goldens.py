@@ -41,6 +41,12 @@ DEFAULT_DOCS = [
     # wrote is the reason the probe was built, so new present-tense docs join the list.
     "docs/internal/upstream-sweep-2026-12.md",
     "docs/internal/accessibility-4350-assessment.md",
+    # Added 2026-12-31 (second pass). multilayer-pcb.md is a PLAN: it deliberately writes planned golden
+    # names WITHOUT backticks, so anything backticked in it claims to exist today -- scanning it is what
+    # keeps that convention true. The other two cite real goldens in the present tense.
+    "docs/design/multilayer-pcb.md",
+    "docs/internal/upstream-giveback.md",
+    "docs/internal/outreach/ken-4350.md",
 ]
 
 

@@ -550,28 +550,26 @@ State-of-record at the time of writing:
   The three bullets further down tagged "(newest ...)" that describe a "sole-renderer / self-paint" stack
   (`peselfpaintitem`/`peitemplan`/`peprimitivegeom`/`petransform`) are **HISTORICAL** — that stack is
   deleted; keep their lessons, do not treat them as the current architecture or as a TODO list.
-- **BRANCH TRUTH (re-measured 2026-12-31 — read this before choosing where to commit).** The paragraph
-  this bullet used to replace claimed "both lines landed on `develop` on 2026-12-18". **That is not true of
-  the `develop` ref as it stands** — local `develop` and `landracer/develop` both sit at `28bf1848`
-  (2026-10-29) and `git ls-tree develop -- src/partseditor/peengine` returns NOTHING. Measured per file:
-  `pesvgeditor.cpp`, `peengine/pescene.cpp`, `pelinkstatus.cpp` are all ABSENT from `develop`; the
-  panelizer / gerber-preview / welcome work IS there (`src/autoroute/panelizer.cpp` etc. — an earlier probe
-  of mine used a `src/panelizer` path that does not exist and produced a false negative, which is why every
-  number in this bullet names its command). The parts-editor engine line plus the round-three/four review
-  work live on **`rehearsal/merge-a-b`** (pushed to `landracer`), which is a descendant of `develop` and
-  111 commits ahead of it. So:
-  - **Work on the parts editor, or on anything touching it, on `rehearsal/merge-a-b`.** Committing it to
-    `develop` cannot even build — the files it integrates with are not there.
-  - **Promoting `rehearsal/merge-a-b` into `develop` is an OPEN OWNER DECISION, not a merge that already
-    happened.** Until it is made, "our canonical line is `develop`" (§1, §7) is only true for the
-    panelizer half of the work.
-  - Verify in three commands instead of trusting this bullet too:
-    `git ls-tree develop -- src/partseditor/peengine | wc -l` (0 today),
-    `git rev-list --count develop..rehearsal/merge-a-b`,
-    `git --no-pager for-each-ref --sort=-committerdate --format='%(refname:short) %(committerdate:short)' refs/heads/`.
-  - Why the claim existed: the merge was REHEARSED (hence the branch name) and the doc recorded the
-    rehearsal as a landing. Lesson, and it is this file's own repeated lesson: a branch claim must be
-    re-measured, because prose outlives the merge that made it true — or, here, the merge that never came.
+- **BRANCH TRUTH (re-measured and CHANGED 2026-12-31 — verify it, do not trust this bullet either way).**
+  This bullet has been wrong in two opposite directions, which is the whole reason it tells you how to
+  measure. The paragraph it replaced claimed "both lines landed on `develop` on 2026-12-18"; on 2026-12-31
+  that was false — `develop` sat at `28bf1848` (2026-10-29) with **no parts-editor engine at all**
+  (`git ls-tree develop -- src/partseditor/peengine` empty; `pesvgeditor.cpp`, `peengine/pescene.cpp`,
+  `pelinkstatus.cpp` absent) while the engine plus the round-three/four review work lived on
+  **`rehearsal/merge-a-b`**, 118 commits ahead. **The owner then said promote, and it is done** (2026-12-31:
+  `develop` was a strict ancestor, so a fast-forward, `28bf1848..dafa973f`, pushed to `landracer` and
+  tagged `backup/develop-pre-promotion-20261231`). Today:
+  - **`develop` is the canonical line and carries everything** — the parts-editor engine (25 files under
+    `src/partseditor/peengine`), the panelizer, the gerber preview, the welcome tab, the fab-data fixes.
+  - `rehearsal/merge-a-b` still exists and is now identical to `develop`. New work: `develop` or a
+    `feature/*` branch off it (§7).
+  - **Local `develop` used to track the READ-ONLY upstream** (`origin/develop` = fritzing/fritzing-app), so a
+    plain `git push` on the fork's canonical branch aimed at someone else's repository. Retargeted
+    (`git config branch.develop.remote landracer`); check yours with `git branch -vv`.
+  - Measure instead of believing: `git ls-tree -r --name-only develop -- src/partseditor/peengine | wc -l`
+    (25 today) and `git rev-list --count develop..rehearsal/merge-a-b` (0 today). The lesson that produced
+    this bullet survives the promotion: **a branch claim must be re-measured, because prose outlives the
+    merge that made it true — or the merge that never came.**
 - **Feature line:** `feature/qt6-modern-fixed` was promoted (fast-forward) into **`develop`** —
   the canonical line. It carries the Qt-6 float, the **panelizer** wizard + engine, the opt-in
   **Gerber preview**, and a fully green test suite.
@@ -1151,6 +1149,20 @@ Top-level:
     what `paint()` emits. Carries the app-bench command, the current per-tab repaint baseline, and the
     measurement traps (`processEvents` timing lies, a modal looks exactly like a hang, detached GUI
     processes get reaped by the harness).
+  - **`docs/design/multilayer-pcb.md`** — the scoped plan for upstream #4065 (>2 copper layers). Planned,
+    zero code. Read it before any layer work: it has the measured cost (266 side-addressed
+    `ViewLayerPlacement` sites, 296 `Copper0/Copper1` refs in 37 files), the one architectural decision
+    (layers are addressed by **side**, not index), the slice sequence P0–P8, and the honest reason nobody
+    has done it (the parts library, not the code). **P0 in that plan is panelizer work we owe anyway**:
+    the fab bundle's copper is currently a `header + M02` stub.
+  - **`docs/internal/upstream-giveback.md`** — what we owe upstream and how to send it, with the
+    pick-and-place PR built and **verified against upstream's own tree** (branch `upstream/cpl-contract`).
+    `docs/internal/outreach/ken-4350.md` is the send-ready accessibility outreach. Both are blocked on the
+    same thing: this box's `gh` token is invalid.
+  - `docs/internal/upstream-watch.sh` — the staying-current habit, one command with a memory (upstream
+    commits we lack by **patch-id**, PRs merged upstream since the last look, everything updated). Run it
+    weekly and before a release; `--record` stores the marker. Upstream sat frozen for five months, which
+    is exactly when a fork stops looking.
   - `docs/design/vector-editor.md` — *(historical; superseded by `pe-engine-rewrite.md`)* spec that
     scoped the editor's feature surface (library-at-hand + in-app vector editing + SVG round-trip;
     svgedit/Inkscape as references). Keep its feature list as what-to-build; the *how* is the rewrite.
@@ -1323,6 +1335,16 @@ time it was written, not the current total; the same trap as trusting a carried-
   `docs/internal/external-review-2026-12-18-response.md`). Corollary: a claim of the form "fixed X, therefore the
   user sees Y" is not finished until something has driven Y.
 -- **When a bug is really a contract between two columns of an output file, fix every writer of that format and land a guard that fails if anyone re-derives the rule.** The pick-and-place rotation bug (upstream #4351) is the case study: the defect was mirrored-Y coordinates next to an un-mirrored `atan2(m12, m11)` angle, and that exact shape had been copied — with a comment saying `// from GerberGenerator::exportPickAndPlace` — into our own panelizer CPL writer and into the IPC-D-356 exporter, where nothing tested it. Fixing only the reported site leaves the bug in the tree. The guard is a test that greps the shipped writers for the forbidden derivation (`noFabWriterDerivesRotationOutsideThisUnit`); it must strip comments before matching, because a guard that trips on the prose explaining the bug gets deleted, and it must hard-fail rather than `QSKIP` when it cannot find the repo root, because a silently opted-out guard is the trap above.
+- **A give-back is not a `git cherry-pick` in the right direction: build it against the other tree.**
+  Before offering anything upstream, `git worktree add /tmp/ub origin/develop`, apply the change there,
+  and **run the tests in that tree** — then say in the PR body what you could not verify (e.g. "upstream
+  caps `QT_MOST=6.10.10`, my box runs 6.12, so CI is the verifier for the app target"). Doing this found
+  two real problems that reading the diff could not: our rotation-guard test *fails* on upstream unless the
+  `ipc_d_356.cpp` fix ships in the same PR (their copy still hand-rolls the angle), and the guard itself
+  hard-failed on a writer that legitimately does not exist upstream (`src/svg/fabexporter.cpp` is
+  fork-only). Related and general: **a guard that scans shipped files must skip a file that is absent and
+  still hard-fail when the repo root cannot be found** — an absent file cannot contain the pattern, while
+  an unresolved root is the silent-opt-out trap this file already documents.
  **Grep for a constant in BOTH cases before claiming a behaviour is untested.** `grep 'fdde68' tests/` finds nothing
   and the nested-copper recolour looks unpinned; the tests spell it `#FDDE68`. Case-sensitive greps produce false
   gaps, which are worse than no gaps because they read like findings. Break the line you fixed, rebuild, and

@@ -201,16 +201,64 @@ parts-editor engine rewrite at all** — `git ls-tree develop -- src/partseditor
 never performed, while `AGENTS.md` recorded it as done. Both the bullet and this section now say what is
 measurably true.
 
-**Consequence for the roadmap:** the fork's canonical branch does not currently carry the thing the fork
-is most known for. Promoting `rehearsal/merge-a-b` → `develop` is an owner decision (§8), and the upstream
-"become mainline" story depends on it, because a reviewer who clones `develop` today sees neither the parts
-editor nor the fab-data fixes shipped here.
+**Consequence for the roadmap:** the fork's canonical branch did not carry the thing the fork is most known
+for, and the upstream "become mainline" story depended on fixing that, because a reviewer who cloned
+`develop` saw neither the parts editor nor the fab-data fixes.
 
-## 8. Owner decisions now open
+> **RESOLVED 2026-12-31 — promoted.** The owner said promote. `develop` was a strict ancestor of the
+> rehearsal line (0 behind / 118 ahead), so this was a fast-forward, not a merge:
+>
+> ```sh
+> git tag backup/develop-pre-promotion-20261231 develop        # and pushed the tag
+> git checkout develop && git merge --ff-only rehearsal/merge-a-b
+> git push landracer develop          # 28bf1848..dafa973f
+> git config branch.develop.remote landracer   # local develop tracked the READ-ONLY upstream
+> ```
+>
+> `git ls-tree -r --name-only develop -- src/partseditor/peengine | wc -l` is now **25** and
+> `pesvgeditor.cpp` is present. Two things worth keeping from the episode: local `develop` had been
+> tracking **`origin/develop`** (upstream, push-disabled) rather than `landracer`, so a plain
+> `git push` on the fork's canonical branch aimed at someone else's repo; and the claim that the merge
+> had happened survived because prose outlives the merge that made it true — re-measure a branch claim
+> before repeating it, which is what the §7 paragraph did its job by doing.
 
-1. **Promote `rehearsal/merge-a-b` into `develop`?** Everything else in the roadmap is downstream of this.
-2. **S0 of the accessibility plan** — contact Ken Perry and offer the build (his fixes are now in ours; his
-   spec is the contract; our gate is what upstream cannot give him).
-3. **`boardarranger` vs the panelizer** — pick the one placement engine before landing any of #4350.
-4. **Push the four fixes back upstream** as small, tested PRs (#4351/#4353/#4355/#4344) — cheap goodwill,
-   and it is the only answer to "this cannot be reviewed" that is not a fork quarrel.
+## 8. Owner decisions — answered 2026-12-31
+
+1. **Promote `rehearsal/merge-a-b` into `develop`?** → **Yes, done** (fast-forward, §7). `develop` is the
+   canonical line again; `rehearsal/merge-a-b` remains as the branch the rehearsal was named for.
+2. **S0 — contact Ken Perry?** → **Yes.** Message written and send-ready at
+   `docs/internal/outreach/ken-4350.md`. **Not sent: this box's `gh` token is invalid** (`gh auth status`
+   → "The token in default is invalid"), so anything needing the GitHub API — the comment, and every PR
+   below — is one `gh auth login` away, not more work.
+3. **`boardarranger` vs the panelizer?** → **The panelizer, first and foremost.** `boardarranger` comes
+   second and must be reconciled with it rather than shipped beside it, so the one remaining question for
+   Ken is whether his `boardarranger`/`boardfiles` is a *workflow* or a *placement engine*
+   (`outreach/ken-4350.md`, question 2).
+4. **Push the fixes back upstream?** → **Yes, where genuinely possible** — assembled as a verified pack,
+   see §9.
+
+## 9. The give-back pack, and staying current
+
+`docs/internal/upstream-giveback.md` holds it. Headline: the pick-and-place contract PR is not a patch
+file in a drawer — it is branch **`upstream/cpl-contract`** (`bf5d19a4`, pushed), one commit on upstream's
+current tip, **built and 16/16 green against upstream's own tree** in a throwaway worktree.
+
+Three findings came out of assembling it rather than from writing it:
+
+- **The IPC-D-356 fix must travel with the guard test.** Upstream's `ipc_d_356.cpp:162` still hand-rolls
+  the placement angle, so a PR carrying our guard without that fix fails its own guard.
+- **Our guard had a real portability bug** — it hard-failed on a writer that does not exist upstream
+  (`src/svg/fabexporter.cpp` is fork-only). Fixed to skip an absent file while still hard-failing when the
+  repo root is missing; re-mutation-tested (plant the bug, the named test fails).
+- **Nothing is missing from our tree right now**: `git cherry -v HEAD origin/develop | awk '$1=="+"'`
+  prints **0**. That is the baseline for the standing watch.
+- **PR #4347** (exceptions escaping into `FApplication::notify()`, ngspice symbol validation) is a
+  *different* failure class from #4345/#4344 and not a duplicate; not landed here, because its +357/−316
+  shape is a whole-file re-indent wrapped in `try/catch`. The ask, if we ever want it, is to split the
+  reformat from the behaviour.
+
+The staying-current habit is now a command with a memory — **`docs/internal/upstream-watch.sh`** — because
+upstream sitting frozen for five months is precisely the condition under which a fork stops looking. It
+diffs upstream commits by **patch-id** (so a merged cherry-pick is not re-read as new work), lists PRs
+merged upstream since the last look, and lists what moved; `--record` stores the marker so the next run is
+a delta. Run it weekly and before any release.

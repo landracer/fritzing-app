@@ -178,40 +178,19 @@ offer Ken that upstream currently cannot is a gate that goes red.
 4. **Do we push S7 back upstream** even while the maintainer relationship is cold? Recommend yes, in
    small slices with tests — it is the only answer to "this cannot be reviewed" that is not a fork
    quarrel.
-## 8. Draft outreach (S0) — paste-ready, edit to taste
+## 8. S0 outreach — status and rationale
 
-Written so it can go on the upstream thread or as a direct message. It concedes the review-capacity point
-(the thing the maintainer is actually right about), states what we can offer that upstream currently cannot
-(a gate that goes red, and a build he can run), and asks the one question only he can answer: which readers
-and platforms he can test on.
+The send-ready copy moved to `docs/internal/outreach/ken-4350.md` so there is exactly one version of
+the text (it was being duplicated between this file and the send-pack). That file also records the
+blocking detail: **this box cannot post it** -- `gh auth status` reports an invalid token, so the
+message, and every PR in `docs/internal/upstream-giveback.md`, waits on `gh auth login`.
 
-> Ken — I read #4350 and your spec (ALL-1..ALL-17, GRID-1..GRID-10), and I went through the
-> `accessible-breadboard` branch in detail rather than skimming the diffstat. Two things worth saying
-> publicly: the shape is good — the subsystem is self-contained behind its own `.pri`, it is written against
-> Qt's accessibility bridge rather than hand-rolled UIA, it removes 61 lines of existing code in total, and
-> it ships tests including a speech harness that runs a control copy to prove sighted behaviour is
-> unchanged. And your point about what a spec cannot carry is correct: the reason a step must *not* be read
-> is knowledge, and it lives in `quietaccessible.cpp`, not in prose.
->
-> I have taken the three pick-and-place fixes you filed (#4351/#4353/#4355) and the empty-circuit ngspice
-> crash (#4344) into my fork — re-derived rather than cherry-picked, with 14 goldens, and every fix
-> mutation-tested (break it, watch the specific test fail). Your authorship is credited in the commits. In
-> the process your rotation bug turned out to be in two more writers than the one you reported, which the
-> guard test caught.
->
-> What I would like to do is land the accessibility line the same way, one behaviour per slice, so no one
-> has to review 16,000 lines at once: pure layout/arranger logic first, then the speech plumbing behind a
-> `screenReaderRunning()` gate, then the breadboard grid, then simulation speech. Each slice green on its
-> own, and **you as the acceptance tester**, because I am on Linux with no JAWS/NVDA/Orca in the loop and
-> I am not going to pretend otherwise — CI can prove the accessible tree and the event stream; only a
-> person can prove `ALL-10`.
->
-> Two questions: (1) which screen readers and platforms can you test on, so I can tell you what a slice
-> needs before I ship it to you? (2) is `boardarranger`/`boardfiles` intended as a workflow, or as a
-> placement engine? I have a panelizer and I would rather pick one engine than ship two.
->
-> If you want to poke at my build first to see whether the slices would even land on a Qt 6.12 tree, say
-> the word and I will get you a branch.
+Summary of what it does, so this section still reads on its own: it concedes the review-capacity
+point, offers what upstream lacks (a gate that goes red, a build he can run), proposes the slice order
+with him as acceptance tester, states plainly that we cannot verify speech here, and asks the two
+questions that gate the design -- which readers/platforms he can test on, and whether
+`boardarranger`/`boardfiles` is a workflow or a placement engine (we have a panelizer and would rather
+pick one engine than ship two).
 
 Tone check before sending: it is deliberately not a recruitment pitch and it does not mention the
 maintainer quarrel. The fork argument is not worth the thread; the work is the argument.
