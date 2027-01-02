@@ -41,6 +41,7 @@ along with Fritzing.  If not, see <http://www.gnu.org/licenses/>.
 #include <QScopedPointer>
 #include <QPainter>
 #include <QGraphicsScene>
+#include <QGraphicsView>
 #include <QGraphicsLineItem>
 #include <QGraphicsRectItem>
 #include "pealign.h"
@@ -156,6 +157,7 @@ private slots:
 	void confirmClose_promptsAfterTypedEdit();
 	void confirmClose_staysSilentWhenClean();
 	void rulerToggle_roundTripsPreference();
+	void chrome_tabSwitchRepinsThePinnedChrome();
 	void rulerCursorTickIsThinBlackHairline();
 	// The "clicking another view tab hangs for ages" regression guard: ruler labels must stay a readable
 	// size and a bounded paint cost at high zoom (they used to be drawn at 7.5/zoom pt = 0.36 pt at PCB
@@ -620,6 +622,47 @@ void TestPESvgEditor::rulerToggle_roundTripsPreference()
 	if (pinWas.isValid()) pin.setValue(QLatin1String(PESvgEditor::kRulersPreferenceKey), pinWas);
 	else pin.remove(QLatin1String(PESvgEditor::kRulersPreferenceKey));
 	pin.sync();
+}
+
+void TestPESvgEditor::chrome_tabSwitchRepinsThePinnedChrome()
+{
+	// PE-11a (docs/internal/pe-issue-list-2027-01.md, item 1): the reported "top few inches of the
+	// measurement system don't render properly, showing the tab from pages past; a window resize fixes it
+	// and changing tabs regresses it". Root cause: the dim overlay -- and the ruler bands pinned to it --
+	// is a plain child with an EXPLICIT geometry set ONCE at construction, and only resizeEvent re-pinned
+	// the link chip. A tab switch SHOWS a page without resizing it, so the incoming tab kept the rectangle
+	// and the pixels it was built with. refreshChrome() now carries the whole re-pin contract (link chip,
+	// overlay geometry, ruler bands, viewport repaint) and is called from showEvent, resizeEvent and the
+	// tab-change path. This golden pins that contract three ways, because each is a separate mechanism:
+	// construction-size pinning, resize-while-shown, and the hide/resize/show cycle a tab switch performs.
+	QDomDocument d;
+	d.setContent(QStringLiteral(
+		"<svg xmlns='http://www.w3.org/2000/svg' width='15' height='13' viewBox='0 0 15.4 13.2'>"
+		"<g id='copper0'><circle id='p' cx='7' cy='6' r='0.7' fill='#f7bd13'/></g></svg>"));
+
+	PESvgEditor ed;
+	ed.setDocument(d, "pcb");
+	ed.resize(600, 400);
+	ed.show();
+	QApplication::processEvents();
+
+	QGraphicsView * view = qobject_cast<QGraphicsView *>(ed.findChild<QGraphicsView *>());
+	QVERIFY2(view != nullptr, "no QGraphicsView under the editor -- the golden would be vacuous");
+	QCOMPARE(ed.dimOverlayGeometry(), view->rect());     // pinned to the view at construction size
+
+	// A resize while shown must move the overlay with it. Without the re-pin it stays at 600x400 and
+	// the top strip keeps the old rectangle -- the stale strip, in geometry form.
+	ed.resize(900, 600);
+	QApplication::processEvents();
+	QCOMPARE(ed.dimOverlayGeometry(), view->rect());
+
+	// hide -> resize -> show is exactly what a TAB SWITCH does to the incoming page: the pinned children
+	// get no resize event in the order that would save them, so show must re-pin. Without it this is stale.
+	ed.hide();
+	ed.resize(700, 500);
+	ed.show();
+	QApplication::processEvents();
+	QCOMPARE(ed.dimOverlayGeometry(), view->rect());
 }
 
 void TestPESvgEditor::rulerLabelsStayLegibleAndBoundedAtHighZoom()

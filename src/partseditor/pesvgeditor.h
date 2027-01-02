@@ -167,6 +167,14 @@ public:
 	// copper1 and makes the tabs "not their own workspace".
 	void setDefaultVisibleLayers(const QStringList & layerGroupIds) { m_visibleLayers = layerGroupIds; }
 	void fitToWindow();
+	// PE-11a: force the measurement chrome to re-pin and the viewport to repaint. The ruler bands and the
+	// link chip are DEVICE-PINNED children: they are re-positioned from resizeEvent only, so a tab switch
+	// (which SHOWS without resizing) leaves them holding the previous page's geometry/pixels in the top
+	// strip until something else forces a resize. Called from showEvent and from the tab-change path.
+	void refreshChrome();
+	// PE-11a golden seam: the overlay's live geometry, so a test can assert the chrome is re-pinned to
+	// the view rather than holding the rectangle it was constructed with.
+	QRect dimOverlayGeometry() const;
 	// Fit only if a first-fit is still pending (the doc was set before the view had a real size). Called by
 	// the view's showEvent/resizeEvent so a part is framed the first time the window is actually laid out.
 	// A no-op once fitted, so it never throws away the user's manual zoom. (Defined in the .cpp near fitToWindow.)

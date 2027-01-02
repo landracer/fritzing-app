@@ -296,6 +296,10 @@ public:
 	// The view pushes its frame-margin offset so the overlay's scene->view mapping lands on the viewport.
 	void setViewOffset(int dx, int dy) { if (m_dx == dx && m_dy == dy) return; m_dx = dx; m_dy = dy; update(); }
 
+	// PE-11a: re-pin the bands and repaint NOW, not on the next resize. The bands are children and are
+	// only re-laid-out from setBands' deferred timer and resizeEvent; a show/switch fires neither.
+	void forceRelayout() { relayoutBands(); update(); }
+
 protected:
 	// Re-pin the opaque ruler bands to the current overlay size whenever it resizes with the view.
 	void resizeEvent(QResizeEvent *) override { relayoutBands(); }
@@ -1951,14 +1955,34 @@ void PESvgEditor::fitToWindowIfPending()
 void PESvgEditor::resizeEvent(QResizeEvent * event)
 {
 	QWidget::resizeEvent(event);
-	relayoutLinkChip();   // a device-pinned child must follow the viewport or it drifts off the edge
+	// PE-11a: refreshChrome carries the whole re-pin contract (link chip, overlay geometry, ruler bands,
+	// viewport repaint). Calling only relayoutLinkChip here left the overlay -- and everything pinned to
+	// it -- holding the rectangle it was constructed with, which is the stale top strip.
+	refreshChrome();
 	if (m_needInitialFit && m_view->viewport()->width() > 1 && m_view->viewport()->height() > 1) fitToWindow();
 }
 void PESvgEditor::showEvent(QShowEvent * event)
 {
 	QWidget::showEvent(event);
+	// PE-11a: a tab switch SHOWS this widget without resizing it, so everything resizeEvent re-pins --
+	// the device-pinned link chip and the ruler bands -- must be re-pinned here too, and the viewport
+	// forced to repaint. Without this the incoming tab keeps the previous page's pixels in its top
+	// strip until a window resize happens to fix it, and the next tab switch brings it back. That is
+	// exactly the reported "resize fixes it, changing tabs regresses it".
+	refreshChrome();
 	if (m_needInitialFit && m_view->viewport()->width() > 1 && m_view->viewport()->height() > 1) fitToWindow();
 }
+void PESvgEditor::refreshChrome()
+{
+	relayoutLinkChip();                                  // same contract as resizeEvent, on the show path
+	// PE-11a: the overlay is a plain child with an EXPLICIT geometry set once at construction, so after
+	// any resize (or a tab switch into a differently-sized page) it -- and the ruler bands pinned to it --
+	// keep the rectangle they were built with. Re-pin it to the view, then re-lay-out the bands.
+	if (m_view && m_dimOverlay) m_dimOverlay->setGeometry(m_view->rect());
+	if (m_dimOverlay) m_dimOverlay->forceRelayout();     // re-pin the ruler bands to the current viewport
+	if (m_view) { m_view->viewport()->update(); m_view->update(); }
+}
+QRect PESvgEditor::dimOverlayGeometry() const { return m_dimOverlay ? m_dimOverlay->geometry() : QRect(); }
 
 // ---- file --------------------------------------------------------------------
 QString PESvgEditor::uniquePartFile(const QString & currentPath)

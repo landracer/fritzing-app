@@ -2265,6 +2265,10 @@ void PEMainWindow::tabWidget_currentChanged(int index) {
 	if (PESvgEditor * editor = qobject_cast<PESvgEditor *>(w)) {
 		m_currentViewId = editorViewId(w);
 		editor->fitToWindow();
+		// PE-11a: the incoming tab's device-pinned chrome (ruler bands, link chip) is re-pinned on
+		// resize only; a tab switch shows without resizing, so force it here or the strip keeps the
+		// previous page's pixels until the window is resized.
+		editor->refreshChrome();
 	}
 	// The linker follows the tab. Leaving it pointed at the view you just left is the classic stale-panel
 	// bug: you press "Place pin here" and write a pin into the schematic while staring at the pcb.
