@@ -1171,6 +1171,11 @@ Top-level:
     supersedes the *status* claims of the three older PE docs and keeps them as history and as the parity
     map. Read it before scoping PE work — the R1–R6 roadmap's "definition of done" is already satisfied,
     so the remaining gaps are beyond old-PE parity.
+  - **`docs/internal/pe-issue-list-2027-01.md`** — the user's 2027-01-01 drive: nine reported PE gaps with a
+    screenshot (`docs/internal/images/pe-labelissue-2027-01.png`, versioned because it was invisible in
+    `~/Pictures`), each mapped to the code that produces it and to a slice (PE-11a/11b chrome repaint on
+    tab switch, PE-12 creation dialog, PE-13 the footprint toolbox dock, PE-14 persistent alignment bars).
+    **Start PE work here**, then `pe-capability-audit.md` for the ranked backlog.
   - **`docs/internal/upstream-giveback.md`** — what we owe upstream and how to send it, with the
     pick-and-place PR built and **verified against upstream's own tree** (branch `upstream/cpl-contract`).
     `docs/internal/outreach/ken-4350.md` is the send-ready accessibility outreach. Both are blocked on the
