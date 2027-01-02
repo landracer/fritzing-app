@@ -131,6 +131,9 @@ public:
 	// Drop this connector's terminal locator in this view (the old PE's removeTerminalPoint), returning the
 	// link to AnchorMissing so it can be placed again.
 	bool clearTerminalFor(const QString & cid);
+	// PE-11c golden seam: how many scene leaf items point at a node the model no longer owns. Zero is the
+	// contract after every authoring path; a non-zero count is a dangling pointer waiting for a paint.
+	int sceneStaleNodeCount() const;
 
 	// ---- interactive link placement (the per-view linker's "click for click") ----------
 	// Arm placement for one connector in THIS view: the next canvas click realizes the link EXACTLY
@@ -512,6 +515,10 @@ protected:
 	// shown, so the fit has to be honoured on the first resize OR show that finds a real viewport.
 	void showEvent(QShowEvent * event) override;
 	void rebuildScene();
+	// PE-11c: reload the typed tree AND rebuild the scene over it, in that order. Every authoring path
+	// that re-reads the tree must go through this: reload() frees the old nodes, and a PELeafItem left
+	// holding one paints a dynamic_cast over freed memory (the SIGSEGV hit while dragging an anchor).
+	void reloadTree();
 	void resizeEvent(QResizeEvent * event) override;
 
 private:

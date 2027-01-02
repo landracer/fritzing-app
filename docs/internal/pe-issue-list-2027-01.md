@@ -42,6 +42,27 @@ a measurement system you can trust). **PE-12** third (a dialog is a day, not a s
 biggest — the toolbox is a feature, not a fix, and it reuses two proven patterns (the linker dock and
 `insertGraphic`), which is why it is safe to leave until the others land.
 
+## PE-11c — the crash, found in the core dump (same day)
+
+The user crashed the editor; `coredumpctl` had it: **SIGSEGV, `build/Fritzing`, 2027-01-01 21:11**, stack
+`__dynamic_cast` ← `PELeafItem::boundingRect()` ← `QGraphicsView::paintEvent`. Root cause, three sites,
+one class:
+
+- `recordAuthoring()` **reloads the typed tree internally** (`pemodel.cpp:234`), and the terminal-drag and
+  clear-anchor paths also called `m_model.reload()` directly — **without `rebuildScene()`**. `reload()`
+  frees the old nodes; every `PELeafItem` in the scene was left pointing at freed memory, and the next
+  paint's `dynamic_cast` in `localHitGeometry()` died on it.
+- The gesture that triggered it was **dragging a terminal anchor with Terminal Mode on** — which the
+  screenshot above shows checked. Three sites had the bug: `clearTerminalFor`, the drag's no-op rollback,
+  and the drag's settle.
+
+Fix: `PESvgEditor::reloadTree()` (`reload()` + `rebuildScene()` in that order) is now the only way an
+authoring path re-reads the tree, and all three sites go through it or an explicit `rebuildScene()`.
+Guard: `sceneStaleNodeCount()` counts scene leaf items whose node the model no longer owns; golden
+`terminalAuthoring_leavesNoDanglingLeafNodes` drives the real press/move/release and the clear, asserts
+zero stale nodes, then forces a scene render. **Mutation-tested by a crash**: removing the rebuild makes
+the test segfault — the reproduction, not a proxy for it.
+
 ## Standing note: the give-back is blocked, permanently
 
 There is no token for `fritzing/fritzing-app` and none is coming: the fine-grained PAT covers

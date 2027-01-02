@@ -205,6 +205,7 @@ private slots:
 	void place_terminalDragIsUndoableAsOneStep();
 	void place_terminalDragBackToItsStartPushesNothing();
 	void clearTerminalFor_undoRestoresTheAnchorLocator();
+	void terminalAuthoring_leavesNoDanglingLeafNodes();
 	void realizeAll_batchUndoRestoresTheWholeView();
 	// The batch can write two views at once, and the shell hands each view's records to THAT view's editor.
 	// Replaying tab A's records against tab B would delete or resurrect art the user never touched, so the
@@ -3932,6 +3933,59 @@ void TestPESvgEditor::clearTerminalFor_undoRestoresTheAnchorLocator()
 	ed.redo();
 	QVERIFY2(byId(ed.document(), QStringLiteral("connector0terminal")).isNull(),
 	         "redo left a restored anchor -- the cell must go back to needing placement");
+}
+
+void TestPESvgEditor::terminalAuthoring_leavesNoDanglingLeafNodes()
+{
+	// PE-11c: THE CRASH. With Terminal Mode on, dragging an anchor (or clearing one) re-reads the typed
+	// tree -- and recordAuthoring reloads it internally -- so every PELeafItem in the scene was left
+	// pointing at a FREED node. The next paint called localHitGeometry()'s dynamic_cast over that freed
+	// memory and died inside __dynamic_cast (coredumpctl, SIGSEGV, build/Fritzing, 2027-01-01 21:11).
+	// This golden pins the contract: after every authoring path, no scene leaf points outside the model.
+	const QString fzpPath = QStringLiteral(SRC_ROOT "/parts/core/resistor.fzp");
+	QMap<QString, QDomDocument> docs = loadViewDocs(fzpPath);
+	QDomDocument doc = docs.value(QStringLiteral("schematicView"));
+
+	PESvgEditor ed;
+	ed.setDefaultVisibleLayers(QStringList() << QStringLiteral("schematic"));
+	ed.setDocument(doc, QStringLiteral("schematicView"));
+	ed.setConnectors(QStringList() << QStringLiteral("connector0"));
+	ed.setTerminalEditing(true);
+	ed.resize(600, 400);
+	ed.show();
+	QApplication::processEvents();
+	QCOMPARE(ed.sceneStaleNodeCount(), 0);          // a freshly loaded scene is clean by construction
+
+	// THE DRAG: press the anchor handle, move it, release. This is the gesture that crashed.
+	QPointF handle;
+	QVERIFY2(ed.terminalHandlePos(QStringLiteral("connector0"), &handle),
+	         "the shipped resistor schematic must expose a connector0 anchor handle");
+	ed.handlePress(handle);
+	ed.handleMove(handle + QPointF(3.0, 2.0));
+	ed.handleRelease(handle + QPointF(3.0, 2.0));
+	QApplication::processEvents();
+	const int staleAfterDrag = ed.sceneStaleNodeCount();
+	QVERIFY2(staleAfterDrag == 0,
+	         qPrintable(QStringLiteral("a terminal drag reloaded the tree but left %1 scene item(s) on "
+	                                   "freed nodes -- the SIGSEGV").arg(staleAfterDrag)));
+
+	// And the clear path (the other reload-without-rebuild site).
+	QVERIFY(ed.clearTerminalFor(QStringLiteral("connector0")));
+	const int staleAfterClear = ed.sceneStaleNodeCount();
+	QVERIFY2(staleAfterClear == 0,
+	         qPrintable(QStringLiteral("clearing an anchor reloaded the tree but left %1 scene item(s) on "
+	                                   "freed nodes").arg(staleAfterClear)));
+
+	// Force a real paint over the rebuilt scene: a dangling item would die HERE, in the paint, exactly as
+	// it did on screen -- so this line is the reproduction, and the two asserts above are the diagnosis.
+	QImage img(600, 400, QImage::Format_ARGB32);
+	img.fill(Qt::white);
+	QPainter p(&img);
+	// Scene render, not widget render: the items under test live in the scene, and this is the paint that
+	// would touch a dangling leaf node exactly as the on-screen paint did.
+	ed.scene()->render(&p, QRectF(0, 0, 600, 400));
+	p.end();
+	QVERIFY2(!img.isNull(), "the post-authoring render produced nothing");
 }
 
 void TestPESvgEditor::realizeAll_batchUndoRestoresTheWholeView()

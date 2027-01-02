@@ -982,6 +982,39 @@ void PESvgEditor::rebuildScene()
 	updateSelectionVisual();
 }
 
+// PE-11c: the one place a typed-tree re-read and its scene rebuild happen together. reload() frees the old
+// nodes; an authoring path that reloads without rebuilding leaves every PELeafItem pointing at freed
+// memory, and the next paint's dynamic_cast in localHitGeometry() segfaults -- the crash hit while
+// dragging a terminal anchor with Terminal Mode on.
+void PESvgEditor::reloadTree()
+{
+	m_model.reload();
+	rebuildScene();
+}
+
+int PESvgEditor::sceneStaleNodeCount() const
+{
+	// Guard seam: every PELeafItem in the scene must point at a node the model STILL owns.
+	QSet<const PEGraphicsElement *> live;
+	std::function<void(const PEElement *)> walk = [&](const PEElement * e) {
+		for (auto & c : e->children()) {
+			const auto * ce = dynamic_cast<const PEElement *>(c.get());
+			if (ce == nullptr) continue;
+			if (const auto * g = dynamic_cast<const PEGraphicsElement *>(ce)) live.insert(g);
+			walk(ce);
+		}
+	};
+	if (m_model.root() != nullptr) walk(m_model.root());
+
+	int stale = 0;
+	const QList<QGraphicsItem *> items = m_scene->items();
+	for (QGraphicsItem * it : items) {
+		const auto * leaf = dynamic_cast<const PELeafItem *>(it);
+		if (leaf != nullptr && !live.contains(leaf->node())) ++stale;
+	}
+	return stale;
+}
+
 
 // ---- selection readout -------------------------------------------------------
 // The selected leaf's scene bounds / kind / text / font / fill / stroke read through PEModel (typed tree).
@@ -1243,6 +1276,9 @@ bool PESvgEditor::clearTerminalFor(const QString & cid)
 	// never be left pointing at a DOM that no longer has the rect.
 	if (!m_model.recordAuthoring({ change })) m_model.reload();
 	else { m_dirty = true; emit dirtyChanged(true); }
+	// PE-11c: recordAuthoring reloads the typed tree internally and the fallback reloads too, so either
+	// way the old nodes are gone -- rebuild the scene over the new tree before anything paints them.
+	rebuildScene();
 	drawTerminalHandles();
 	emit linkStateChanged();
 	emit undoRedoChanged();
@@ -1667,7 +1703,7 @@ void PESvgEditor::handleRelease(const QPointF & scenePos)
 				PETerminal::setTerminalRect(m_model.documentMut(), group.attribute("id"),
 				                            PETerminal::terminalIdForConnector(cid), from);
 			}
-			m_model.reload(); syncSelection(); updateSelectionVisual();
+			reloadTree(); syncSelection();
 			emit linkStateChanged();   // the dashboard re-reads PELink::build off this
 			return;
 		}
@@ -1678,8 +1714,10 @@ void PESvgEditor::handleRelease(const QPointF & scenePos)
 		// start point settles to no change and pushes nothing -- a seed must not look like an edit.
 		settleDom(&dragChange, m_model.document());
 		const bool recorded = m_model.recordAuthoring({ dragChange });
-		if (!recorded) m_model.reload();
-		else m_dirty = true;                 // the anchor moved in the raw svg; the close prompt must fire
+		// PE-11c: recorded OR not, the typed tree was re-read (recordAuthoring reloads internally), so the
+		// scene must be rebuilt over it before a paint touches the old items' freed nodes.
+		if (!recorded) reloadTree();
+		else { m_dirty = true; rebuildScene(); }   // the anchor moved in the raw svg; the close prompt must fire
 		syncSelection(); updateSelectionVisual();
 		if (recorded) emit dirtyChanged(true);
 		emit undoRedoChanged();
